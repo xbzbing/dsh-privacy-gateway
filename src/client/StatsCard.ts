@@ -93,6 +93,9 @@ function Card(props: CardProps): ReactNode {
         : null,
       ready && (!props.sessionId || !ready.active) ? h(Tag, { tone: ready.active ? 'success' : 'warning' }, t(ready.active ? 'card.on' : 'card.off')) : null,
       props.sessionId && ready && ready.sessionMasking === undefined ? h(Tag, { tone: 'outline' }, t('panel.session')) : null,
+      // the experimental layer is named where the counts come from: a switch that
+      // does not apply there is otherwise only visible in the log (docs/adr/0040)
+      ready?.intercept === 'stream' ? h(Tag, { tone: 'warning', title: t('card.layerStreamHint') }, t('card.layerStream')) : null,
       // the value table is shared by every session, so it is told on the plugin's own card only
       ready && !props.panel ? h('span', { className: 'pgw-meta', title: t('card.valuesHint') }, t('card.values', { n: ready.values })) : null,
       ready && !ready.record ? h('span', { className: 'pgw-meta' }, t('card.memoryOnly')) : null,

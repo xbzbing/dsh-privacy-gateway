@@ -307,11 +307,13 @@ export function readOverview(o: unknown): Overview | undefined {
   const week = readTotals(o.stats.week)
   const month = readTotals(o.stats.month)
   if (!today || !week || !month) return undefined
-  const { restoreLog: rawRestoreLog, ...rest } = o
+  const { restoreLog: rawRestoreLog, intercept: rawIntercept, ...rest } = o
   return {
     ...(rest as unknown as Overview),
     // a host of this version says; an older one has no such field, and the card shows the count as it is
     ...(typeof rawRestoreLog === 'boolean' ? { restoreLog: rawRestoreLog } : {}),
+    // a host of this version says where it intercepts (docs/adr/0040); an older one leaves the card without a layer
+    ...(rawIntercept === 'stream' || rawIntercept === 'dispatcher' ? { intercept: rawIntercept } : {}),
     values: count(o.values),
     stats: { today, week, month, failStreak: count(o.stats.failStreak) },
     recent: o.recent.filter(isRecord).map(readRecord),

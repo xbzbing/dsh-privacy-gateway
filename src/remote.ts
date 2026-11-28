@@ -20,6 +20,8 @@ export interface OverviewRequest {
 export interface Overview {
   /** Masking is effectively on: the run switch (`/privacy on|off`) and the configuration both say so. */
   active: boolean
+  /** Where the gateway intercepts on this host (config intercept, docs/adr/0040); absent on a host too old to say. */
+  intercept?: 'stream' | 'dispatcher'
   secrets: boolean
   personal: boolean
   /** Records go to disk too. */

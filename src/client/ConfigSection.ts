@@ -24,7 +24,7 @@ import { choiceValue, countValue, FIELDS, GROUPS, groupSummary, inline, listValu
 import type { Key, T } from './locales.ts'
 import { configForms, findNamespace } from './panelConfig.ts'
 import { excludeChoices, toggleExcluded } from './providerChoice.ts'
-import { fetchProviders, type ClientCtx, type ProviderEntry } from './rpc.ts'
+import { fetchOverview, fetchProviders, type ClientCtx, type ProviderEntry } from './rpc.ts'
 import { panelFailure, panelFailureText } from './sidebar.ts'
 import { WriteQueue, type QueueState } from './writeQueue.ts'
 
@@ -140,6 +140,7 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
   const failure = useSyncExternalStore(panelFailure.subscribe, panelFailure.get)
   const ids = useId()
   const [providers, setProviders] = useState<ProviderEntry[] | null>(null)
+  const [layer, setLayer] = useState<'stream' | 'dispatcher' | undefined>(undefined)
   const [unavailable, setUnavailable] = useState(false)
   const [tries, setTries] = useState(0)
   const [open, setOpen] = useState<GroupId[]>(readOpen)
@@ -162,6 +163,13 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
       setUnavailable(!r.ok)
       setProviders(r.ok ? r.value : [])
     })
+    // Where the host intercepts decides whether two switches here can do
+    // anything: under llm/stream neither key names nor a copy of the body are
+    // seen (docs/adr/0040). One record is asked for and none of it is drawn.
+    void fetchOverview(ctx, 1, abort.signal).then((r) => {
+      if (abort.signal.aborted) return
+      setLayer(r.ok ? r.value.intercept : undefined)
+    })
     return () => abort.abort()
   }, [ctx, tries])
   if (!form) return h('div', { className: 'pgw-empty' }, t('cfg.unavailable'))
@@ -169,6 +177,8 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
   // shows defaults that are not the saved ones: say it is still being read
   const loading = ready ? null : h('div', { className: 'pgw-cfg__desc', role: 'status' }, t('cfg.loading'))
   const disabled = !ready || !writable
+  /** A switch the stream half cannot honour: it stays where it is, and says so. */
+  const inert = (f: FieldSpec): boolean => layer === 'stream' && (f.key === 'maskKeys' || f.key === 'vendorView')
   const providerName = (id: string): string => providers?.find((p) => p.id.toLowerCase() === id.toLowerCase())?.name ?? id
   /** Writes `next` to `f`, asking first when the change is a risky one; resolves with whether it was written. */
   const write = (f: FieldSpec, next: unknown): Promise<boolean> => {
@@ -196,7 +206,7 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
     const title = t(key(`cfg.f.${f.key}`))
     switch (f.kind) {
       case 'switch':
-        return h(SwitchControl, { label: title, checked: switchValue(value(f.key), f.default), disabled, onChange: (next) => void write(f, next) })
+        return h(SwitchControl, { label: title, checked: switchValue(value(f.key), f.default), disabled: disabled || inert(f), onChange: (next) => void write(f, next) })
       case 'choice': {
         const now = choiceValue(value(f.key), f.choices, f.default)
         return h(Select, {
@@ -249,6 +259,8 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
       )
     return undefined
   }
+  /** What replaces a field's hint where the current layer makes the field inert. */
+  const showHint = (f: FieldSpec): ReactNode => (inert(f) ? h('div', { className: 'pgw-cfg__desc' }, t(key(`cfg.inert.${f.key}`))) : note(f))
   const shown = Object.fromEntries(FIELDS.map((f) => [f.key, value(f.key)]))
   const group = (g: GroupId): ReactNode => {
     const fields = FIELDS.filter((f) => f.group === g)
@@ -266,7 +278,7 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
       Fold,
       { key: g, title: name, summary, open: isOpen, toggleLabel: t(isOpen ? 'cfg.collapse' : 'cfg.expand', { name }), onToggle: () => toggle(g) },
       fields.map((f) =>
-        h(Row, { key: f.key, title: t(key(`cfg.f.${f.key}`)), titleId: `${ids}${f.key}`, hint: t(key(`cfg.f.${f.key}.hint`)), note: note(f), inline: inline(f), half: f.half === true }, control(f)),
+        h(Row, { key: f.key, title: t(key(`cfg.f.${f.key}`)), titleId: `${ids}${f.key}`, hint: t(key(`cfg.f.${f.key}.hint`)), note: showHint(f), inline: inline(f), half: f.half === true }, control(f)),
       ),
     )
   }

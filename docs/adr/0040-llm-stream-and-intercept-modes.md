@@ -32,3 +32,15 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - 模式切换以一次新调用为边界，不强行中断在途回复；在途回复保留各自请求时的 restorer 与配置快照。
 - **宿主兼容限制**：当前 DSH 的 waterfall `next()` 不接收替换后的 options，因此重跑 `llm.stream()` 会重放排在本插件之前的 listener；浅拷贝也不会继承宿主按对象身份保存的 agent-loop 标记，prepared call 会重新解析 adapter/model。真实 `@deepseek-ai/dsh-llm` 集成验证中，一次 prepared call 表现为两次 waterfall 访问、两次 resolve，第二次 LOOP 身份丢失。默认 dispatcher 不受影响；在宿主提供可替换 options 的官方 transform/next 语义前，stream 只能作为受限的实验能力，不能宣称与宿主中间件语义完全等价。因此 `intercept` 的配置描述与随包文档都标「实验」，并写明只覆盖 `llm/stream`、会二次派发、`maskKeys` 与 `vendorView` 不生效；切回 `dispatcher` 即可回退，无需重启。
 - **真实链路验证**：本 PR 只在单测里覆盖了结构化半与两种模式的切换，尚未在真实 dsh 实例上跑过 stream 模式；已验证的宿主版本与调用组合待补，不把 `llm/stream` 接口存在当作兼容的证明。
+
+## 更新（2026-11-29）
+
+合入后的遗留问题按下述处理，之前与本更新冲突的段落以本更新为准。
+
+- **`stop` 与 `dispatcher` 一致脱敏**：上文的「出站」清单没有单列 `stop`，代码一直按普通文本处理。复核时考虑过放行（停止序列按原样由厂商匹配，占位符永远匹配不到），最后仍保留脱敏：放行等于把一个被识别出来的值原样交给厂商，这与 ADR-0005 的取向相反；只有停止序列里真的含被识别的值时才可能改变行为，而那种写法本身就在把凭据交给厂商。代价显式化：日志里 warn 一次（每进程一条，不含值），说明该停止序列不再匹配；记录里照常保留 `stop.<i>` 这一处。`stop` 里没有值可换时请求与原来逐字节相同。
+- **delta-only 工具调用不再看占位符文本**：原先用 `args.includes('_')` 判断「这段参数里有没有占位符」，而占位符的 kind 与 hash 之间恰好是下划线——协议一改就漏，`shape` 模式下的同形假 key 里没有占位符，也不会计入。改为由还原器自己判断：用一次不计数（scratch tally）的 `restoreText` 看会不会有值被换回，没有就不合成 `block-end`，让宿主用它已经累积的增量自行组装；有才合成，并在这时把计数并入请求的 tally。占位符与 `shape` 假 key 都覆盖，也不必再依赖协议文本。
+- **记录与 dispatcher 半对齐**（ADR-0039）：结构化请求的记录现在同样带 `detection`（`settings` 与 `unknown`、`exfil` 两条路径的 `executed`/`skipped`/`partial` 及固定原因）和匿名的 `unknown[]`（`id` 为 `unknown-<n>`，只留已知 kind、次数与是否发生在工具参数里）。`finish(partial)` 由回复迭代器判断：正常读完才算 `executed`，异常、取消或认不出的形状记 `partial`（`incomplete-reply`）。`detection` 的 `restoreLog`/`toolGuard` 是请求发出时的快照，与 dispatcher 相同。
+- **记录的 host**：stream 半在 adapter 选端点之前运行，拿不到 host，记录沿用 `host` 字段写 provider 路由（`isLoopback` 因此不会误判 relay）。这一处是已知的语义近似，没有为它新增字段：字段标注与文档写明这一点，统计卡的「按 host」在 stream 模式下实际按 provider 分组。
+- **模式可见**（取代上文「内部开关，界面不联动」一条）：一个开着的开关看起来正在生效、而它其实做不到，比多读一次 `overview` 更糟。`overview` 增加 `intercept`，统计卡在 stream 下显示「llm/stream（实验）」标记（悬停说明覆盖范围与回退方式），`/privacy status` 增加一行「拦截层」，配置页在挂载时读一次 `overview` 并在 stream 下把 `maskKeys`、`vendorView` 置灰、在原处写明原因。`intercept` 本身仍不进 FIELDS、配置页仍不提供切换，只在 `cordis.patch.yml` 里改。
+
+未变的判断：真实 `@deepseek-ai/dsh-llm` 上的 prepared call / agent-loop 身份二次派发问题仍需宿主提供可替换 options 的语义才能根治；在下一次实测之前，本 ADR 的「真实链路验证」一段仍然有效。

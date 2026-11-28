@@ -291,6 +291,9 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     get restoreLog() {
       return current().restoreLog
     },
+    get intercept() {
+      return current().intercept
+    },
     get values() {
       return engine.values
     },
@@ -347,6 +350,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
         const shownSession = session ? sessionLabel(session, recent) : undefined
         return {
           active: engine.active && c.enabled,
+          intercept: c.intercept,
           secrets: c.secrets,
           personal: c.personal,
           record: c.record,

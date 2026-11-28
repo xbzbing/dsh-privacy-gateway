@@ -5,6 +5,7 @@
  */
 import { RequestBlocked, type RequestInfo, type StructuredExchange, type StructuredMaskMeta, type StructuredMaskResult, type StructuredRecordFields } from './engine.ts'
 import { placeOf, type Hit, type Place } from './redact/mask.ts'
+import { hasPlaceholder } from './redact/placeholder.ts'
 import { mergeTally, newTally, type Restorer, type Tally } from './redact/restore.ts'
 import { isExcluded } from './providers.ts'
 
@@ -78,7 +79,10 @@ export interface StreamOutcome {
   restorer: Restorer
   tally: Tally
   restoring: boolean
-  finish(): void
+  /** A stop sequence held a masked value, so it no longer matches what the model writes. */
+  stopMasked: boolean
+  /** Writes the request's record once; `partial` says the reply was cut off. */
+  finish(partial?: boolean): void
 }
 
 export interface StreamEngine {
@@ -102,6 +106,9 @@ export class UnhandledShape extends Error {
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
 function infoOf(route: string, session: string | undefined): RequestInfo {
+  // A structured call has no endpoint yet: an adapter picks the host after this
+  // half has run, so the record keeps the provider route where a host would go
+  // (docs/adr/0040).
   return { host: route, path: 'llm/stream', ...(session ? { session } : {}) }
 }
 
@@ -139,6 +146,7 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
   let nextTools: readonly WireTool[] | undefined
   let nextToolHistory: readonly WireTool[] | undefined
   let nextStop: readonly unknown[] | undefined
+  let stopMasked = false
   try {
     const walkBlocks = (blocks: readonly WireBlock[], path: string, env: boolean): readonly WireBlock[] => {
       let touched = false
@@ -295,6 +303,11 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
       if (touched) nextToolHistory = out
     }
 
+    // `stop` is a control field: the vendor halts when the model writes one of
+    // these strings, and a placeholder is not that string. It is masked all the
+    // same, as the dispatcher masks it, because the alternative sends a value
+    // this gateway exists to keep out; the listener says once that the call no
+    // longer stops on that sequence (docs/adr/0040).
     if (Array.isArray(options.stop)) {
       let touched = false
       const out = options.stop.map((entry, i) => {
@@ -304,7 +317,10 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
         touched = true
         return next
       })
-      if (touched) nextStop = out
+      if (touched) {
+        nextStop = out
+        stopMasked = true
+      }
     }
   } catch (err) {
     engine.recordStructuredRequest({ info, what, model, session, n, warned, hits, started, failed: true })
@@ -323,7 +339,7 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
       }
     : options
   const exchange = engine.recordStructuredRequest({ info, what, model, session, n, warned, hits, started })
-  return { request, changed, restorer: exchange.restorer, tally: exchange.tally, restoring: exchange.restoring, finish: exchange.finish }
+  return { request, changed, restorer: exchange.restorer, tally: exchange.tally, restoring: exchange.restoring, stopMasked, finish: exchange.finish }
 }
 
 const MASKED_REQUESTS = new WeakSet<object>()
@@ -354,11 +370,16 @@ type ReplyExchange = Pick<StreamOutcome, 'restorer' | 'tally' | 'restoring' | 'f
  */
 export function restoreWireStream(source: AsyncIterable<WireChunk>, exchange: ReplyExchange): AsyncIterable<WireChunk> {
   return (async function* () {
+    // Whether the source ended on its own: a reply cut off by an error, a
+    // cancellation or a shape this half refuses is recorded as partial
+    // (docs/adr/0039).
+    let complete = false
     if (!exchange.restoring) {
       try {
         for await (const chunk of source) yield chunk
+        complete = true
       } finally {
-        exchange.finish()
+        exchange.finish(!complete)
       }
       return
     }
@@ -401,8 +422,13 @@ export function restoreWireStream(source: AsyncIterable<WireChunk>, exchange: Re
     const closeOpen = function* (): Generator<WireChunk> {
       for (const [index, call] of [...open].sort((a, b) => a[0] - b[0])) {
         open.delete(index)
-        if (call.args === '' || !call.args.includes('_')) continue
+        if (call.args === '') continue
         const name = typeof call.name === 'string' ? call.name : ''
+        // Count nothing for a call that goes out as it came: the host assembles
+        // it from the deltas it already has. What would be put back is decided
+        // by the restorer itself, so a made-up key under `shape` counts too and
+        // no placeholder's own text is read as a sign of one (docs/adr/0037).
+        if (restorer.restoreText(call.args, true, newTally(), true) === call.args && !hasPlaceholder(call.args)) continue
         if (name === '') throw new UnhandledShape('a tool call that only arrived as deltas and cannot be named')
         const args = restorer.restoreTool(call.args, tally)
         yield { type: 'block-end', index, block: { type: 'tool-call', id: typeof call.id === 'string' ? call.id : '', name, arguments: args } } as WireChunk
@@ -480,12 +506,13 @@ export function restoreWireStream(source: AsyncIterable<WireChunk>, exchange: Re
       }
       for (const pending of drain()) yield pending
       for (const closed of closeOpen()) yield closed
+      complete = true
     } finally {
       kinds.clear()
       held.clear()
       open.clear()
       settle()
-      exchange.finish()
+      exchange.finish(!complete)
     }
   })()
 }
@@ -525,6 +552,7 @@ function thrown(err: unknown): AsyncIterable<WireChunk> {
 /** The structured listener; all bypasses are explicit and re-entry is marked. */
 export function makeStreamListener(o: StreamGatewayOptions): WireListener {
   const warnedProviders = new Set<string>()
+  let warnedStop = false
   return (options, next) => {
     if (isMaskedRequest(options)) return next()
     const session = typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : undefined
@@ -551,6 +579,10 @@ export function makeStreamListener(o: StreamGatewayOptions): WireListener {
       const name = err instanceof Error ? err.name : typeof err
       o.logger.warn(`dsh-privacy-gateway: masking failed (${name}), request not sent`)
       return failed(err)
+    }
+    if (outcome.stopMasked && !warnedStop) {
+      warnedStop = true
+      o.logger.warn('dsh-privacy-gateway: a stop sequence held a masked value and went to the vendor as its placeholder; generation no longer halts on that sequence. This is said once for this process')
     }
     let source: AsyncIterable<WireChunk>
     try {

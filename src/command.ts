@@ -22,6 +22,8 @@ export interface PrivacyFace {
   readonly personal: boolean
   /** Whether a reply's placeholders are put back before the session log is written (config restoreLog, docs/adr/0003). */
   readonly restoreLog: boolean
+  /** Where the gateway intercepts: the global dispatcher, or the experimental llm/stream half (docs/adr/0040). */
+  readonly intercept: 'stream' | 'dispatcher'
   /** Values the table holds. */
   readonly values: number
   stats(): Stats
@@ -43,6 +45,7 @@ const TEXT = {
     wouldGo: '会发出：',
     values: (n: number) => `${n} 个值：`,
     state: (on: boolean) => `状态：${on ? '开启' : '已关闭（/privacy on 恢复）'}`,
+    layer: (mode: 'stream' | 'dispatcher') => `拦截层：${mode === 'stream' ? 'llm/stream（实验：只覆盖经过水瀑的调用、会二次派发，maskKeys 与 vendorView 不生效）' : 'dispatcher（undici 全局 dispatcher）'}`,
     covers: (secrets: boolean, personal: boolean) => `范围：密钥 ${secrets ? '开' : '关'}，个人信息 ${personal ? '开' : '关'}`,
     log: (on: boolean) => `日志：${on ? '还原（回复里的占位符换回真值，写进会话日志）' : '不还原（回复里的占位符原样进会话日志）'}`,
     table: (n: number) => `值表：${n} 个值`,
@@ -71,6 +74,7 @@ const TEXT = {
     wouldGo: 'Would go as:',
     values: (n: number) => `${n} value${n === 1 ? '' : 's'}:`,
     state: (on: boolean) => `State: ${on ? 'on' : 'off (/privacy on turns it back on)'}`,
+    layer: (mode: 'stream' | 'dispatcher') => `Layer: ${mode === 'stream' ? 'llm/stream (experimental: only calls that go through the waterfall, redispatches, and leaves maskKeys and vendorView off)' : 'dispatcher (undici global dispatcher)'}`,
     covers: (secrets: boolean, personal: boolean) => `Masks: secrets ${secrets ? 'on' : 'off'}, personal data ${personal ? 'on' : 'off'}`,
     log: (on: boolean) => `Log: ${on ? 'restored (a reply’s placeholders become the real values in the session log)' : 'not restored (a reply’s placeholders go into the session log as they are)'}`,
     table: (n: number) => `Value table: ${n} values`,
@@ -106,7 +110,7 @@ function status(face: PrivacyFace, lang: Lang): string {
   const s = face.stats()
   const out = [T.state(face.active)]
   if (!face.configured) out.push(T.configOff)
-  out.push(T.covers(face.secrets, face.personal), T.log(face.restoreLog), T.table(face.values), '', T.line(T.today, s.today), T.line(T.week, s.week), T.line(T.month, s.month))
+  out.push(T.layer(face.intercept), T.covers(face.secrets, face.personal), T.log(face.restoreLog), T.table(face.values), '', T.line(T.today, s.today), T.line(T.week, s.week), T.line(T.month, s.month))
   if (Object.keys(s.today.kinds).length > 0) out.push(T.kinds + counts(s.today.kinds))
   if (Object.keys(s.today.finders).length > 0) out.push(T.finders + counts(s.today.finders))
   if (s.today.warned > 0 || s.today.blocked > 0) out.push(T.actedToday(s.today.warned, s.today.blocked))

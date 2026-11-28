@@ -89,7 +89,11 @@ export interface MaskRecord {
   time: string
   tookMs: number
   what: What
-  /** host or host:port it went to. */
+  /**
+   * host or host:port it went to. A call masked before an adapter picked an
+   * endpoint (stream mode) has no host yet and keeps the provider route here
+   * (docs/adr/0040).
+   */
   host: string
   /** It went to a loopback relay. */
   relay?: true

@@ -11,7 +11,7 @@ src/
   index.ts        插件入口：读配置、装网关、注册 /privacy、挂 Remote 服务、llm/stream 监听
   config.ts       schemastery 配置；volatile 字段、LIVE_FIELDS、liveMark、resolveConfig、defaults
   dispatcher.ts   MaskingDispatcher：改写请求 body、流式还原回复；脱敏失败则不发（fail closed）
-  stream.ts       llm/stream 半：adapter 序列化前脱敏结构化请求，回复块在工具执行前还原；认不出的形状不发
+  stream.ts       llm/stream 半：adapter 序列化前脱敏结构化请求，回复块在工具执行前还原；认不出的形状不发；记录与 dispatcher 半同样带 detection 与匿名 unknown
   engine.ts       PrivacyEngine：Masker/Restorer/值表/记录的组合；reconfigure 热替换规则
   providers.ts    AsyncLocalStorage 上下文：把 llm/stream 的 provider 与会话 id 带到 dispatcher
   sessions.ts     关闭了脱敏的会话名单（状态目录的 sessions.json）

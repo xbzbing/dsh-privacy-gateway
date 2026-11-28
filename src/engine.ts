@@ -62,8 +62,8 @@ export interface StructuredExchange {
   readonly tally: Tally
   /** The restoreLog setting this request went out with. */
   readonly restoring: boolean
-  /** Writes restored, unknown-placeholder, tool and exfiltration counts once. */
-  finish(): void
+  /** Writes restored, unknown-placeholder, tool and exfiltration counts once. `partial` says the reply was cut off. */
+  finish(partial?: boolean): void
 }
 
 export interface StructuredRecordFields {
@@ -303,12 +303,16 @@ export class PrivacyEngine implements RedactionEngine {
     // the same condition the dispatcher's restoring() answers: with the log restore
     // switch off, or with no value to put back, the reply passes through untouched
     const restoring = this.#restoreLog && this.#table.size > 0
+    // the reply goes through the guard and the log restore switch this request
+    // was sent under, whatever reconfigure does meanwhile (docs/adr/0021)
+    const restoreLog = this.#restoreLog
+    const guard = this.#guard
     let done = false
     return {
       restorer,
       tally,
       restoring,
-      finish: () => {
+      finish: (partial = false) => {
         if (done) return
         done = true
         let restored = 0
@@ -326,6 +330,14 @@ export class PrivacyEngine implements RedactionEngine {
           unmapped: tally.unmapped,
           ...(tally.exfil > 0 ? { exfil: tally.exfil, exfilHosts: hosts } : {}),
           ...(tally.exfilBlocked > 0 ? { exfilBlocked: tally.exfilBlocked } : {}),
+          detection: {
+            settings: { restoreLog, toolGuard: guard },
+            unknown: this.#activity(restoreLog, tally, partial, 'unknown'),
+            exfil: this.#activity(restoreLog, tally, partial, 'exfil'),
+          },
+          ...(tally.unknown.length > 0
+            ? { unknown: tally.unknown.map((u, i) => ({ id: `unknown-${i + 1}`, kind: u.kind, n: u.n, ...(u.tool ? { tool: true as const } : {}) })) }
+            : {}),
         }, fields.session)
       },
     }
