@@ -17,8 +17,9 @@ import { createElement as h, Fragment, useEffect, useId, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import type { MaskRecord, Totals } from '../records.ts'
+import type { QuerySummary } from '../query.ts'
 import type { Key, T } from './locales.ts'
-import { failureText, resetData, setSessionMasking, type ClientCtx } from './rpc.ts'
+import { failureText, fetchRecord, resetData, setSessionMasking, type ClientCtx } from './rpc.ts'
 import { bars, elsewhereText, filterValues, finderHintKey, hintOf, kindHintKey, namesOf, placeKey, placeLabel, quiet, stepLabel, stepOf, timeLabel, took, type WarningKey } from './view.ts'
 import { VendorView } from './VendorView.ts'
 
@@ -195,8 +196,112 @@ function FilterHead(props: { t: T; field: 'kind' | 'finder'; names: readonly str
   })
 }
 
-/** One record: a row that opens onto its values and, when kept, the vendor view. */
-export function RecordRow(props: { ctx: ClientCtx; r: MaskRecord; open: boolean; toggle: () => void; t: T; viewable: boolean }): ReactNode {
+/** One record line, whether or not the record behind it is in hand: the disk query hands out summaries. */
+export interface RecordLine {
+  /** Stable within the list: a record's key, or a query row's ref. */
+  id: string
+  time: string
+  turn?: number
+  step?: number
+  model?: string
+  what?: string
+  host: string
+  from: string
+  n: number
+  restored: number
+  unmapped: number
+  exfil?: boolean
+  failed?: boolean
+  blocked?: boolean
+}
+
+/** The line a record already in hand draws. */
+export function lineOfRecord(r: MaskRecord): RecordLine {
+  return {
+    id: String(r.key),
+    time: r.time,
+    ...(r.turn === undefined ? {} : { turn: r.turn }),
+    ...(r.step === undefined ? {} : { step: r.step }),
+    ...(r.model === undefined ? {} : { model: r.model }),
+    what: r.what,
+    host: r.host,
+    from: [r.workspace, r.title ?? r.session].filter((x): x is string => typeof x === 'string' && x !== '').join(' · '),
+    n: r.n,
+    restored: r.restored,
+    unmapped: r.unmapped,
+    ...((r.exfil ?? 0) > 0 ? { exfil: true } : {}),
+    ...(r.failed ? { failed: true } : {}),
+    ...(r.blocked ? { blocked: true } : {}),
+  }
+}
+
+/** The line a query summary draws, before its record is read back. */
+export function lineOfSummary(s: QuerySummary): RecordLine {
+  return {
+    id: s.ref,
+    time: s.time,
+    ...(s.turn === undefined ? {} : { turn: s.turn }),
+    ...(s.step === undefined ? {} : { step: s.step }),
+    ...(s.model === undefined ? {} : { model: s.model }),
+    host: s.host,
+    from: s.from,
+    n: s.n,
+    restored: s.restored,
+    unmapped: s.unmapped,
+    ...(s.exfil > 0 ? { exfil: true } : {}),
+    ...(s.failed ? { failed: true } : {}),
+  }
+}
+
+/** The row's name, read column by column with its head, as the visual heads above it say them. */
+function rowName(line: RecordLine, t: T): string {
+  const at = stepOf(line)
+  const placesWords = line.failed ? t('recent.failed') : line.blocked ? t('recent.blocked') : line.n.toLocaleString()
+  return [
+    [t('recent.col.time'), timeLabel(line.time)],
+    [t('recent.col.step'), at ? t('recent.stepAt', at) : ''],
+    [t('recent.col.where'), [line.model ?? line.what, line.host].filter(Boolean).join(' · ')],
+    [t('recent.col.from'), line.from],
+    [t('recent.col.places'), placesWords],
+    [t('recent.col.restored'), line.unmapped > 0 ? `${line.restored.toLocaleString()} (+${line.unmapped})` : line.restored.toLocaleString()],
+  ]
+    .filter(([, v]) => v !== '')
+    .map(([k, v]) => t('recent.cell', { name: k as string, value: v as string }))
+    .join(t('recent.cellSep'))
+}
+
+/** The seven cells of a line, the same grid the heads above them use. */
+function rowCells(line: RecordLine, t: T): ReactNode[] {
+  const at = stepOf(line)
+  const stepWords = at ? t('recent.stepAt', at) : ''
+  const places = line.failed
+    ? h(Tag, { tone: 'danger' }, t('recent.failed'))
+    : line.blocked
+      ? h(Tag, { tone: 'danger' }, t('recent.blocked'))
+      : h('span', { className: line.exfil ? 'pgw-rec__bad' : undefined }, line.n.toLocaleString())
+  return [
+    h(IconChevronRightOutlineRegular, { key: 'chevron', size: 12, className: 'pgw-rec__chevron' }),
+    h('span', { key: 'time', className: 'pgw-rec__time' }, timeLabel(line.time)),
+    h('span', { key: 'step', className: 'pgw-rec__step', title: stepWords || undefined }, at ? stepLabel(at) : ''),
+    h(
+      'span',
+      { key: 'where', className: 'pgw-rec__where', title: [line.model, line.host].filter(Boolean).join(' · ') },
+      h('span', { className: 'pgw-rec__model' }, line.model ?? line.what ?? ''),
+      h('span', { className: 'pgw-rec__host' }, line.host),
+    ),
+    h('span', { key: 'from', className: 'pgw-rec__from', title: line.from }, line.from),
+    h('span', { key: 'places', className: 'pgw-rec__num' }, places),
+    h(
+      'span',
+      { key: 'restored', className: 'pgw-rec__num pgw-rec__dim' },
+      line.restored.toLocaleString(),
+      line.unmapped > 0 ? h('span', { key: 'unknown', className: 'pgw-rec__unknown', title: t('recent.unmapped', { n: line.unmapped }) }, ` ?${line.unmapped}`) : null,
+    ),
+  ]
+}
+
+/** The details behind a line: what was replaced, where it went and, when kept, the vendor view. */
+export function RecordDetail(props: { ctx: ClientCtx; t: T; r: MaskRecord; viewable: boolean }): ReactNode {
   const { r, t } = props
   const [viewing, setViewing] = useState(false)
   // the values table narrowed to one kind and one finder, as its column heads pick them (docs/adr/0035)
@@ -205,32 +310,109 @@ export function RecordRow(props: { ctx: ClientCtx; r: MaskRecord; open: boolean;
   const shown = filterValues(r.values, { ...(kind === undefined ? {} : { kind }), ...(finder === undefined ? {} : { finder }) })
   const kindNames = namesOf(r.values, 'kind')
   const finderNames = namesOf(r.values, 'finder')
-  const detailId = useId()
-  // where the request sat in its session: the turn and step the trajectory names it by (docs/adr/0030)
-  const at = stepOf(r)
-  const stepWords = at ? t('recent.stepAt', at) : ''
   // the details say it in full: the step the request went out in, not the step a value came from
+  const at = stepOf(r)
   const stepLine = at ? t('recent.stepSent', at) : ''
-  // who it came from: the workspace and the session, by name where the host could tell them (docs/adr/0020)
-  const from = [r.workspace, r.title ?? r.session].filter((x): x is string => typeof x === 'string' && x !== '').join(' · ')
-  const places = r.failed
-    ? h(Tag, { tone: 'danger' }, t('recent.failed'))
-    : r.blocked
-      ? h(Tag, { tone: 'danger' }, t('recent.blocked'))
-      : h('span', { className: r.exfil ? 'pgw-rec__bad' : undefined }, r.n.toLocaleString())
-  const placesWords = r.failed ? t('recent.failed') : r.blocked ? t('recent.blocked') : r.n.toLocaleString()
-  // the row's name reads each column with its head, as the visual heads above it say them
-  const name = [
-    [t('recent.col.time'), timeLabel(r.time)],
-    [t('recent.col.step'), stepWords],
-    [t('recent.col.where'), [r.model ?? r.what, r.host].filter(Boolean).join(' · ')],
-    [t('recent.col.from'), from],
-    [t('recent.col.places'), placesWords],
-    [t('recent.col.restored'), r.unmapped > 0 ? `${r.restored.toLocaleString()} (+${r.unmapped})` : r.restored.toLocaleString()],
-  ]
-    .filter(([, v]) => v !== '')
-    .map(([k, v]) => t('recent.cell', { name: k as string, value: v as string }))
-    .join(t('recent.cellSep'))
+  return h(
+    Fragment,
+    null,
+      r.exfil ? h('div', { className: 'pgw-notice pgw-notice--error' }, h(IconWarningOutlineRegular, { size: 14, className: 'pgw-notice__icon' }), t('recent.exfil', { hosts: (r.exfilHosts ?? []).join(', ') })) : null,
+      r.unmapped > 0
+        ? h('div', { className: 'pgw-notice pgw-notice--warn' }, h(IconWarningOutlineRegular, { size: 14, className: 'pgw-notice__icon' }), h('span', null, t('recent.unmapped', { n: r.unmapped })))
+        : null,
+      at ? h('div', { className: 'pgw-meta' }, stepLine) : null,
+      r.values.length === 0
+        ? h('div', { className: 'pgw-empty' }, t('recent.noValues'))
+        : h(
+            'table',
+            { className: 'pgw-values' },
+            h(
+              'thead',
+              null,
+              h(
+                'tr',
+                null,
+                h('th', { key: 'col.placeholder' }, t('col.placeholder')),
+                h(
+                  'th',
+                  { key: 'col.kind' },
+                  h(FilterHead, { t, field: 'kind', names: kindNames, value: kind, hint: h(HintCard, { t, field: 'kind' }), onChange: setKind }),
+                ),
+                h(
+                  'th',
+                  { key: 'col.finder' },
+                  h(FilterHead, { t, field: 'finder', names: finderNames, value: finder, hint: h(HintCard, { t, field: 'finder' }), onChange: setFinder }),
+                ),
+                h('th', { key: 'col.head' }, t('col.head')),
+                h('th', { key: 'col.len' }, t('col.len')),
+                h('th', { key: 'col.n' }, t('col.n')),
+                h('th', { key: 'col.action' }, t('col.action')),
+              ),
+            ),
+            h(
+              'tbody',
+              null,
+              shown.length === 0
+                ? h('tr', { key: 'none', className: 'pgw-values__empty' }, h('td', { colSpan: 7 }, t('filter.none')))
+                : shown.flatMap((v) => {
+                  const elsewhere = elsewhereText(v, t)
+                  // a value this run sent before says where it first went (docs/adr/0030)
+                  const firstText = v.first ? t('recent.valueFirst', { turn: v.first.turn, step: v.first.step }) : at ? t('recent.valueFirstHere') : ''
+                  // the row shows where the value went and what was around it: either alone is worth a line
+                  const placed = v.at !== undefined || v.before !== undefined || v.after !== undefined || elsewhere !== '' || firstText !== ''
+                  return [
+                    h(
+                      'tr',
+                      { key: v.placeholder, className: v.before !== undefined || v.after !== undefined ? 'pgw-values__has' : undefined },
+                      h('td', { className: 'pgw-mono' }, v.placeholder),
+                      h('td', null, v.kind),
+                      h('td', null, v.finder),
+                      h('td', { className: 'pgw-mono' }, hintOf(v)),
+                      h('td', null, v.len),
+                      h('td', null, v.n),
+                      h('td', null, v.action ? t(v.action === 'warn' ? 'action.warn' : 'action.block') : ''),
+                    ),
+                    placed
+                      ? h(
+                          'tr',
+                          { key: `${v.placeholder}:ctx`, className: 'pgw-values__ctx' },
+                          h(
+                            'td',
+                            { colSpan: 7 },
+                            h(
+                              'div',
+                              { className: 'pgw-ctx' },
+                              h(
+                                'div',
+                                { className: 'pgw-ctx__line' },
+                                v.at
+                                  ? h(Tag, { tone: 'neutral', className: 'pgw-ctx__place', title: v.at.path }, t(placeKey(v.at)), h('span', { className: 'pgw-ctx__path pgw-mono' }, `· ${placeLabel(v.at.path)}`))
+                                  : null,
+                                v.before !== undefined || v.after !== undefined
+                                  ? h('span', { className: 'pgw-ctx__text', title: t('recent.contextHint') }, v.before ?? '', h('mark', { className: 'pgw-ctx__mark pgw-mono' }, v.placeholder), v.after ?? '')
+                                  : null,
+                              ),
+                              elsewhere !== '' ? h('div', { className: 'pgw-ctx__more' }, elsewhere) : null,
+                              firstText !== '' ? h('div', { className: 'pgw-ctx__more' }, firstText) : null,
+                            ),
+                          ),
+                        )
+                      : null,
+                  ]
+                }),
+            ),
+          ),
+      r.valuesOmitted ? h('div', { className: 'pgw-meta' }, t('recent.omitted', { n: r.valuesOmitted.toLocaleString() })) : null,
+      props.viewable && !viewing ? h('div', null, h(Button, { variant: 'outline', size: 'sm', onClick: () => setViewing(true) }, t('view.open'))) : null,
+      props.viewable && viewing ? h(VendorView, { ctx: props.ctx, t, record: r, onClose: () => setViewing(false) }) : null,
+  )
+}
+
+/** One record: a row that opens onto its details. Its line and its details say the same thing. */
+export function RecordRow(props: { ctx: ClientCtx; r: MaskRecord; open: boolean; toggle: () => void; t: T; viewable: boolean }): ReactNode {
+  const { t } = props
+  const line = lineOfRecord(props.r)
+  const detailId = useId()
   return h(
     'li',
     { className: 'pgw-recs__item' },
@@ -238,118 +420,62 @@ export function RecordRow(props: { ctx: ClientCtx; r: MaskRecord; open: boolean;
       'button',
       {
         type: 'button',
-        className: `pgw-rec${quiet(r) ? ' pgw-rec--zero' : ''}${props.open ? ' pgw-rec--open' : ''}`,
+        className: `pgw-rec${quiet(line) ? ' pgw-rec--zero' : ''}${props.open ? ' pgw-rec--open' : ''}`,
         'aria-expanded': props.open,
         'aria-controls': props.open ? detailId : undefined,
-        'aria-label': name,
+        'aria-label': rowName(line, t),
         onClick: props.toggle,
       },
-      h(IconChevronRightOutlineRegular, { size: 12, className: 'pgw-rec__chevron' }),
-      h('span', { className: 'pgw-rec__time' }, timeLabel(r.time)),
-      h('span', { className: 'pgw-rec__step', title: stepWords || undefined }, at ? stepLabel(at) : ''),
-      h('span', { className: 'pgw-rec__where', title: [r.model, r.host].filter(Boolean).join(' · ') }, h('span', { className: 'pgw-rec__model' }, r.model ?? r.what), h('span', { className: 'pgw-rec__host' }, r.host)),
-      h('span', { className: 'pgw-rec__from', title: from }, from),
-      h('span', { className: 'pgw-rec__num' }, places),
-      h(
-        'span',
-        { className: 'pgw-rec__num pgw-rec__dim' },
-        r.restored.toLocaleString(),
-        r.unmapped > 0 ? h('span', { className: 'pgw-rec__unknown', title: t('recent.unmapped', { n: r.unmapped }) }, ` ?${r.unmapped}`) : null,
-      ),
+      rowCells(line, t),
+    ),
+    props.open ? h('div', { className: 'pgw-detail', id: detailId }, h(RecordDetail, { ctx: props.ctx, t, r: props.r, viewable: props.viewable })) : null,
+  )
+}
+
+/**
+ * A row the disk query handed out: the page carries only the line, so the
+ * record behind it is read when the row opens, and a file rewritten since the
+ * scan shows as gone rather than as another row (docs/adr/0039).
+ */
+export function SummaryRow(props: { ctx: ClientCtx; t: T; s: QuerySummary; open: boolean; toggle: () => void; viewable: Set<number> }): ReactNode {
+  const { t, s } = props
+  const line = lineOfSummary(s)
+  const detailId = useId()
+  const [detail, setDetail] = useState<MaskRecord | null | undefined>(undefined)
+  useEffect(() => {
+    if (!props.open || detail !== undefined) return
+    let live = true
+    void fetchRecord(props.ctx, s.ref).then((r) => {
+      if (live) setDetail(r.ok && r.value ? r.value : null)
+    })
+    return () => {
+      live = false
+    }
+  }, [props.open, detail, props.ctx, s.ref])
+  return h(
+    'li',
+    { className: 'pgw-recs__item' },
+    h(
+      'button',
+      {
+        type: 'button',
+        className: `pgw-rec${quiet(line) ? ' pgw-rec--zero' : ''}${props.open ? ' pgw-rec--open' : ''}`,
+        'aria-expanded': props.open,
+        'aria-controls': props.open ? detailId : undefined,
+        'aria-label': rowName(line, t),
+        onClick: props.toggle,
+      },
+      rowCells(line, t),
     ),
     props.open
       ? h(
           'div',
           { className: 'pgw-detail', id: detailId },
-          r.exfil ? h('div', { className: 'pgw-notice pgw-notice--error' }, h(IconWarningOutlineRegular, { size: 14, className: 'pgw-notice__icon' }), t('recent.exfil', { hosts: (r.exfilHosts ?? []).join(', ') })) : null,
-          r.unmapped > 0
-            ? h('div', { className: 'pgw-notice pgw-notice--warn' }, h(IconWarningOutlineRegular, { size: 14, className: 'pgw-notice__icon' }), h('span', null, t('recent.unmapped', { n: r.unmapped })))
-            : null,
-          at ? h('div', { className: 'pgw-meta' }, stepLine) : null,
-          r.values.length === 0
-            ? h('div', { className: 'pgw-empty' }, t('recent.noValues'))
-            : h(
-                'table',
-                { className: 'pgw-values' },
-                h(
-                  'thead',
-                  null,
-                  h(
-                    'tr',
-                    null,
-                    h('th', { key: 'col.placeholder' }, t('col.placeholder')),
-                    h(
-                      'th',
-                      { key: 'col.kind' },
-                      h(FilterHead, { t, field: 'kind', names: kindNames, value: kind, hint: h(HintCard, { t, field: 'kind' }), onChange: setKind }),
-                    ),
-                    h(
-                      'th',
-                      { key: 'col.finder' },
-                      h(FilterHead, { t, field: 'finder', names: finderNames, value: finder, hint: h(HintCard, { t, field: 'finder' }), onChange: setFinder }),
-                    ),
-                    h('th', { key: 'col.head' }, t('col.head')),
-                    h('th', { key: 'col.len' }, t('col.len')),
-                    h('th', { key: 'col.n' }, t('col.n')),
-                    h('th', { key: 'col.action' }, t('col.action')),
-                  ),
-                ),
-                h(
-                  'tbody',
-                  null,
-                  shown.length === 0
-                    ? h('tr', { key: 'none', className: 'pgw-values__empty' }, h('td', { colSpan: 7 }, t('filter.none')))
-                    : shown.flatMap((v) => {
-                      const elsewhere = elsewhereText(v, t)
-                      // a value this run sent before says where it first went (docs/adr/0030)
-                      const firstText = v.first ? t('recent.valueFirst', { turn: v.first.turn, step: v.first.step }) : at ? t('recent.valueFirstHere') : ''
-                      // the row shows where the value went and what was around it: either alone is worth a line
-                      const placed = v.at !== undefined || v.before !== undefined || v.after !== undefined || elsewhere !== '' || firstText !== ''
-                      return [
-                        h(
-                          'tr',
-                          { key: v.placeholder, className: v.before !== undefined || v.after !== undefined ? 'pgw-values__has' : undefined },
-                          h('td', { className: 'pgw-mono' }, v.placeholder),
-                          h('td', null, v.kind),
-                          h('td', null, v.finder),
-                          h('td', { className: 'pgw-mono' }, hintOf(v)),
-                          h('td', null, v.len),
-                          h('td', null, v.n),
-                          h('td', null, v.action ? t(v.action === 'warn' ? 'action.warn' : 'action.block') : ''),
-                        ),
-                        placed
-                          ? h(
-                              'tr',
-                              { key: `${v.placeholder}:ctx`, className: 'pgw-values__ctx' },
-                              h(
-                                'td',
-                                { colSpan: 7 },
-                                h(
-                                  'div',
-                                  { className: 'pgw-ctx' },
-                                  h(
-                                    'div',
-                                    { className: 'pgw-ctx__line' },
-                                    v.at
-                                      ? h(Tag, { tone: 'neutral', className: 'pgw-ctx__place', title: v.at.path }, t(placeKey(v.at)), h('span', { className: 'pgw-ctx__path pgw-mono' }, `· ${placeLabel(v.at.path)}`))
-                                      : null,
-                                    v.before !== undefined || v.after !== undefined
-                                      ? h('span', { className: 'pgw-ctx__text', title: t('recent.contextHint') }, v.before ?? '', h('mark', { className: 'pgw-ctx__mark pgw-mono' }, v.placeholder), v.after ?? '')
-                                      : null,
-                                  ),
-                                  elsewhere !== '' ? h('div', { className: 'pgw-ctx__more' }, elsewhere) : null,
-                                  firstText !== '' ? h('div', { className: 'pgw-ctx__more' }, firstText) : null,
-                                ),
-                              ),
-                            )
-                          : null,
-                      ]
-                    }),
-                ),
-              ),
-          r.valuesOmitted ? h('div', { className: 'pgw-meta' }, t('recent.omitted', { n: r.valuesOmitted.toLocaleString() })) : null,
-          props.viewable && !viewing ? h('div', null, h(Button, { variant: 'outline', size: 'sm', onClick: () => setViewing(true) }, t('view.open'))) : null,
-          props.viewable && viewing ? h(VendorView, { ctx: props.ctx, t, record: r, onClose: () => setViewing(false) }) : null,
+          detail === undefined
+            ? h('div', { className: 'pgw-empty' }, t('query.loading'))
+            : detail === null
+              ? h('div', { className: 'pgw-empty' }, t('query.recordGone'))
+              : h(RecordDetail, { ctx: props.ctx, t, r: detail, viewable: s.key !== undefined && props.viewable.has(s.key) }),
         )
       : null,
   )
