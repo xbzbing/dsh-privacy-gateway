@@ -58,7 +58,7 @@ flowchart LR
 
 ## 工作模式
 
-网关有两种互斥的工作模式，同一时间只装一种；由内部实验开关 `intercept` 选择（仅 profile 的 `cordis.patch.yml` 里可改，配置页不提供切换），从下一次模型调用起生效，不用重启（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)）。当前生效的是哪一层，`/privacy status` 会写明，`stream` 下统计卡上另有一个「llm/stream（实验）」标记：
+网关有两种互斥的工作模式，同一时间只装一种；由配置页的「拦截层」（配置项 `intercept`，也可以在 profile 的 `cordis.patch.yml` 里写）选择，从下一次模型调用起生效，不用重启（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)）。当前生效的是哪一层，配置页折起时的摘要与 `/privacy status` 都会写明，`stream` 下统计卡上另有一个「llm/stream（实验）」标记：
 
 | | `dispatcher`（默认） | `stream`（实验） |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ flowchart LR
 | 回复 | 同一条连接上的 SSE 流与整段 JSON | `llm/stream` 的回复块，在工具执行前还原参数 |
 | 已知限制 | 需要 AsyncLocalStorage 把 provider 带到 dispatcher | 改写过的请求会由本插件重新派发一次：prepared call 与宿主按对象身份标记的 agent-loop 身份不随浅拷贝走 |
 
-默认安装的行为与此前逐字节一致。切到 `stream` 后日志里会有一条一次性的实验能力提示，配置页把 `maskKeys` 与 `vendorView` 两个开关置灰并在原处说明原因（它们在这一层做不到，不想让一个开着的开关看起来正在生效）；把 `intercept` 改回 `dispatcher` 即恢复默认覆盖，无需重启。
+默认安装的行为与此前逐字节一致。切到 `stream` 后日志里会有一条一次性的实验能力提示，配置页把 `maskKeys` 与 `vendorView` 两个开关置灰并在原处说明原因（它们在这一层做不到，不想让一个开着的开关看起来正在生效）；把「拦截层」选回 `dispatcher` 即恢复默认覆盖，无需重启。
 
 两处与 `dispatcher` 相同的处理按同样的理由保留：`stop`（停止序列）和其他文本一样脱敏——不这样的话，一个被识别出来的值会原样发往厂商；代价是被替换的那条停止序列厂商再也匹配不到，日志里为此提示一次。工具调用只以增量到达时，是否补一条 `block-end` 由还原器自己判断（占位符与 `shape` 的同形假 key 都算），不再从参数文本里找下划线。
 
@@ -175,7 +175,7 @@ someone@gmail.com                                                    → EMAIL
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `intercept` | `dispatcher` | 工作模式：`dispatcher`（默认，装在 undici 全局 dispatcher 前面）或 `stream`（实验，在 `llm/stream` 结构化层脱敏）。切到 `stream` 覆盖变窄：只有经过 `llm/stream` 的调用被脱敏，`maskKeys` 与「保留发出内容」不生效，改写过的请求由本插件重新派发一次；改回 `dispatcher` 即恢复默认（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)） |
+| `intercept` | `dispatcher` | 工作模式，配置页的「拦截层」：`dispatcher`（默认，装在 undici 全局 dispatcher 前面）或 `stream`（实验，在 `llm/stream` 结构化层脱敏）。切到 `stream` 覆盖变窄：只有经过 `llm/stream` 的调用被脱敏，`maskKeys` 与「保留发出内容」不生效，改写过的请求由本插件重新派发一次；选回 `dispatcher` 即恢复默认（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)） |
 | `enabled` | `true` | 总开关；关掉后网关仍在，但所有请求原样放行，不还原、不记录 |
 | `secrets` | `true` | 脱敏密钥、令牌、密码、私钥、cookie |
 | `personal` | `false` | 脱敏邮箱、手机号、身份证号、银行卡号 |
@@ -231,7 +231,7 @@ someone@gmail.com                                                    → EMAIL
 - 从 0.1.x 升级上来：默认不再还原，agent 拿到的是占位符。需要旧行为（agent 与日志都拿到真值）时，在配置页打开 `restoreLog`（「会话日志写入真值」）。
 - 会话日志默认是占位符：`restoreLog` 关闭（默认）时，回复里的占位符原样进日志，不会将回复里的占位符还原成真值，agent 拿到的也是占位符；打开后还原发生在日志落盘之前，日志与 agent 都是真值，会话同步、备份、分享、导出带走的也是真值（[ADR-0003](docs/adr/0003-restore-before-session-log.md)）。
 - 压缩的请求先解压再脱敏；`restoreLog` 打开时压缩的回复也先解码再还原，关闭时压缩的回复原样穿过网关、由适配器按 `content-encoding` 自己解压（用 `undici.request` 直连的 adapter 要自己解压，`fetch` 会自动解）。请求里认不出的 `content-encoding` 不发（[ADR-0025](docs/adr/0025-compression-and-upgrades.md)）。模型调用里的 `upgrade` 握手（WebSocket）与 `CONNECT` 隧道也不发：Codex 第一次被拒后回落到 SSE，之后同一会话直接走 SSE；模型调用之外的升级与隧道（别的组件自己的连接）放行，消息不脱敏，每个 host 提示一次（[ADR-0032](docs/adr/0032-upgrade-scoped-to-masked-calls.md)）——这是 fail-closed 往 fail-open 的取舍，代价见 ADR；需要整条链路放行的 host 仍可加进 `excludeHosts`。
-- 工作模式是内部实验开关 `intercept`，只在 `cordis.patch.yml` 里改（配置页不提供切换，只把 `stream` 下用不上的两个开关置灰）。切到 `stream` 后只有经过 `llm/stream` 的调用被脱敏，`maskKeys` 与「保留发出内容」不生效，日志里会有一条一次性的实验能力提示，`/privacy status` 与统计卡会写明当前层；切回 `dispatcher` 立即恢复默认覆盖。
+- 工作模式由配置页的「拦截层」（`intercept`，也可直接写进 `cordis.patch.yml`）切换，不用重启；切到 `stream` 后只有经过 `llm/stream` 的调用被脱敏，`maskKeys` 与「保留发出内容」不生效并把这两个开关置灰，日志里会有一条一次性的实验能力提示，`/privacy status`、配置页摘要与统计卡会写明当前层；切回 `dispatcher` 立即恢复默认覆盖。
 - 脱敏出错时请求不会发出，报错 `dsh-privacy-gateway: masking failed, request not sent`（[ADR-0005](docs/adr/0005-fail-closed.md)）。止血办法是 `/privacy off`，或在插件页停用本插件、把配置 `enabled` 设为 `false`。
 
 ## 开发

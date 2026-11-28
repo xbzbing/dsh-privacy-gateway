@@ -20,9 +20,8 @@ test('every field the page edits is volatile, so the settings service lets it be
   }
 })
 
-test('the gateway rebuilds from every volatile field the page edits, with intercept read at the call boundary', () => {
+test('the gateway rebuilds from every volatile field the page edits, the layer among them', () => {
   const page: string[] = FIELDS.map((f) => f.key).filter((k) => k !== 'showPanel' && k !== 'excludeProviders')
-  page.push('intercept')
   assert.deepEqual([...page].sort(), [...LIVE_FIELDS].sort())
 })
 
@@ -81,6 +80,7 @@ test('a folded group says its state in words both languages have', () => {
   const all = [
     {},
     { enabled: false },
+    { intercept: 'stream' },
     { secrets: false, personal: false, shape: true, toolGuard: 'block', restoreLog: true },
     { personal: true, toolGuard: 'warn', words: ['a', 'b'], allow: ['c'] },
     { record: false, vendorView: true, showPanel: true, excludeProviders: ['x', 'y'] },
@@ -95,11 +95,13 @@ test('a folded group says its state in words both languages have', () => {
 
 test('a folded group’s summary follows the settings, falling back to the defaults', () => {
   const keys = (g: Parameters<typeof groupSummary>[0], v: Record<string, unknown>) => groupSummary(g, v).map((p) => p.key)
-  assert.deepEqual(keys('mask', {}), ['cfg.s.secrets', 'cfg.s.toolGuard.off'])
+  assert.deepEqual(keys('mask', {}), ['cfg.s.intercept.dispatcher', 'cfg.s.secrets', 'cfg.s.toolGuard.off'])
   assert.deepEqual(groupSummary('mask', { enabled: false }), [{ key: 'cfg.s.maskOff', off: true }])
-  assert.deepEqual(keys('mask', { secrets: false }), ['cfg.s.maskKeysOnly', 'cfg.s.toolGuard.off'])
-  assert.deepEqual(keys('mask', { secrets: false, maskKeys: false }), ['cfg.s.maskNothing', 'cfg.s.toolGuard.off'])
-  assert.deepEqual(keys('mask', { personal: true, shape: true, toolGuard: 'warn', restoreLog: true }), ['cfg.s.secrets', 'cfg.s.personal', 'cfg.s.shape', 'cfg.s.toolGuard.warn', 'cfg.s.restoreLog'])
+  assert.deepEqual(keys('mask', { secrets: false }), ['cfg.s.intercept.dispatcher', 'cfg.s.maskKeysOnly', 'cfg.s.toolGuard.off'])
+  assert.deepEqual(keys('mask', { secrets: false, maskKeys: false }), ['cfg.s.intercept.dispatcher', 'cfg.s.maskNothing', 'cfg.s.toolGuard.off'])
+  assert.deepEqual(keys('mask', { personal: true, shape: true, toolGuard: 'warn', restoreLog: true }), ['cfg.s.intercept.dispatcher', 'cfg.s.secrets', 'cfg.s.personal', 'cfg.s.shape', 'cfg.s.toolGuard.warn', 'cfg.s.restoreLog'])
+  // the layer is said first, for under llm/stream two of the switches below do nothing
+  assert.deepEqual(keys('mask', { intercept: 'stream' }), ['cfg.s.intercept.stream', 'cfg.s.secrets', 'cfg.s.toolGuard.off'])
   assert.deepEqual(groupSummary('lists', { words: ['a', 'b'] }), [
     { key: 'cfg.s.words', params: { n: 2 } },
     { key: 'cfg.s.allow', params: { n: 0 } },

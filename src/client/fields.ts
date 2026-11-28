@@ -35,7 +35,7 @@ interface Base<K extends string> {
 
 export type FieldSpec =
   | (Base<'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreLog' | 'maskKeys' | 'record' | 'recordContext' | 'vendorView' | 'showPanel'> & { kind: 'switch'; default: boolean })
-  | (Base<'toolGuard'> & { kind: 'choice'; choices: readonly string[]; default: string })
+  | (Base<'toolGuard' | 'intercept'> & { kind: 'choice'; choices: readonly string[]; default: string })
   | (Base<'words' | 'allow'> & { kind: 'list'; default: readonly string[]; anyCase: boolean; risky: 'add' | 'remove' })
   | (Base<'keepDays'> & { kind: 'count'; min: number; default: number })
   | (Base<'excludeProviders'> & { kind: 'providers'; default: readonly string[] })
@@ -44,6 +44,9 @@ export const GROUPS: readonly GroupId[] = ['mask', 'lists', 'record', 'view']
 
 export const FIELDS: readonly FieldSpec[] = [
   { key: 'enabled', group: 'mask', kind: 'switch', default: true, risk: 'send' },
+  // the layer is structural: it decides what is covered at all, so it is a
+  // choice rather than a switch (docs/adr/0040)
+  { key: 'intercept', group: 'mask', kind: 'choice', choices: ['dispatcher', 'stream'], default: 'dispatcher' },
   { key: 'secrets', group: 'mask', kind: 'switch', default: true, half: true, risk: 'send' },
   { key: 'personal', group: 'mask', kind: 'switch', default: false, half: true, risk: 'send' },
   { key: 'shape', group: 'mask', kind: 'switch', default: false, half: true },
@@ -144,8 +147,11 @@ export function groupSummary(g: GroupId, value: Record<string, unknown>): Summar
   switch (g) {
     case 'mask': {
       if (!on('enabled')) return [{ key: 'cfg.s.maskOff', off: true }]
+      // the layer comes first: under llm/stream two of the switches below do nothing
+      const layer = spec('intercept', 'choice')
+      const parts: SummaryPart[] = [{ key: `cfg.s.intercept.${choiceValue(value.intercept, layer.choices, layer.default)}` }]
       const kinds = (['secrets', 'personal'] as const).filter(on)
-      const parts: SummaryPart[] = kinds.length === 0 ? [{ key: on('maskKeys') ? 'cfg.s.maskKeysOnly' : 'cfg.s.maskNothing', off: true }] : kinds.map((k) => ({ key: `cfg.s.${k}` }))
+      parts.push(...(kinds.length === 0 ? [{ key: on('maskKeys') ? 'cfg.s.maskKeysOnly' : 'cfg.s.maskNothing', off: true as const }] : kinds.map((k) => ({ key: `cfg.s.${k}` }))))
       if (on('shape')) parts.push({ key: 'cfg.s.shape' })
       const guard = spec('toolGuard', 'choice')
       parts.push({ key: `cfg.s.toolGuard.${choiceValue(value.toolGuard, guard.choices, guard.default)}` })

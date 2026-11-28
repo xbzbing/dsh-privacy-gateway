@@ -140,7 +140,7 @@ export interface PrivacyGatewayConfig {
 // the cast: a volatile field's input is a boolean and its output a live reference, which Schema<T> has one type for
 export const Config = Schema.object({
   enabled: Schema.boolean().default(true).volatile(),
-  intercept: Schema.union(['stream', 'dispatcher'] as const).default('dispatcher').volatile().description('内部实验工作模式，仅在 cordis.patch.yml 配置：dispatcher（默认）或 stream（仅覆盖 llm/stream，会二次派发；docs/adr/0040）/ Internal experimental mode, cordis.patch.yml only: dispatcher (default) or stream (llm/stream calls only, redispatches masked requests; docs/adr/0040)'),
+  intercept: Schema.union(['stream', 'dispatcher'] as const).default('dispatcher').volatile().description('工作模式，配置页的「拦截层」：dispatcher（默认，装在 undici 全局 dispatcher 前面）或 stream（实验，只覆盖 llm/stream，脱敏后的请求会二次派发，maskKeys 与 vendorView 不生效；docs/adr/0040）/ Working mode, the page’s “Layer”: dispatcher (default, in front of the undici global dispatcher) or stream (experimental, llm/stream calls only, redispatches masked requests, maskKeys and vendorView do not apply; docs/adr/0040)'),
   secrets: Schema.boolean().default(true).volatile(),
   personal: Schema.boolean().default(false).volatile(),
   words: Schema.array(Schema.string()).default([]).volatile(),
