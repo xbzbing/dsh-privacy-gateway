@@ -31,7 +31,7 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - text delta 与 block-end 是同一份模型内容的两种宿主表达，二者都要还原；计数只取权威的那一处（block-end），delta-only 的 index 在结束时补计，一条含一个占位符的回复恒记 `restored: 1`。
 - 模式切换以一次新调用为边界，不强行中断在途回复；在途回复保留各自请求时的 restorer 与配置快照。
 - **宿主兼容限制**：当前 DSH 的 waterfall `next()` 不接收替换后的 options，因此重跑 `llm.stream()` 会重放排在本插件之前的 listener；浅拷贝也不会继承宿主按对象身份保存的 agent-loop 标记，prepared call 会重新解析 adapter/model。真实 `@deepseek-ai/dsh-llm` 集成验证中，一次 prepared call 表现为两次 waterfall 访问、两次 resolve，第二次 LOOP 身份丢失。默认 dispatcher 不受影响；在宿主提供可替换 options 的官方 transform/next 语义前，stream 只能作为受限的实验能力，不能宣称与宿主中间件语义完全等价。因此 `intercept` 的配置描述与随包文档都标「实验」，并写明只覆盖 `llm/stream`、会二次派发、`maskKeys` 与 `vendorView` 不生效；切回 `dispatcher` 即可回退，无需重启。
-- **真实链路验证**：本 PR 只在单测里覆盖了结构化半与两种模式的切换，尚未在真实 dsh 实例上跑过 stream 模式；已验证的宿主版本与调用组合待补，不把 `llm/stream` 接口存在当作兼容的证明。
+- **真实链路验证**：本 PR 只在单测里覆盖了结构化半与两种模式的切换，尚未在真实 dsh 实例上跑过 stream 模式；已验证的宿主版本与调用组合待补，不把 `llm/stream` 接口存在当作兼容的证明。2026-11-29 在 DSH 0.2.3-alpha.2 上切过一次：所有带工具历史的调用都在 `toolHistory` 处 fail closed（见文末更新，形状按数组处理是错的），修正后还没有再跑通一次完整调用。
 
 ## 更新（2026-11-29）
 
@@ -44,3 +44,6 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - **模式可见**（取代上文「内部开关，界面不联动」一条）：一个开着的开关看起来正在生效、而它其实做不到，比多读一次 `overview` 更糟。`overview` 增加 `intercept`，统计卡在 stream 下显示「llm/stream（实验）」标记（悬停说明覆盖范围与回退方式），`/privacy status` 增加一行「拦截层」，配置页在挂载时读一次 `overview` 并在 stream 下把 `maskKeys`、`vendorView` 置灰、在原处写明原因。`intercept` 本身仍不进 FIELDS、配置页仍不提供切换，只在 `cordis.patch.yml` 里改。
 
 未变的判断：真实 `@deepseek-ai/dsh-llm` 上的 prepared call / agent-loop 身份二次派发问题仍需宿主提供可替换 options 的语义才能根治；在下一次实测之前，本 ADR 的「真实链路验证」一段仍然有效。
+
+- **`toolHistory` 是对象，不是数组**（2026-11-29 实测修正）：上文「出站」一段只说「`toolHistory` 里同一份工具定义」，代码却按数组遍历，并把「不是数组」当成认不出的形状 fail closed。DSH 的 `GenerateOptions.toolHistory` 是 `{ tools, updates: [{ messageId, additions }] }`：在真实实例上把 `intercept` 切到 `stream` 后，所有带工具历史的调用（含本会话自己的）都在 `maskStructuredRequest` 里抛 `UnhandledShape`，记录为 `failed: true`，模型调用报 `masking failed, request not sent`，会话随即暂停。已改为按对象遍历 `tools` 与每个 `updates[].additions`，形状不对仍 fail closed；并补了一条按 `GenerateOptions` 与全部内容块类型构造请求的回归测试，避免再拿想象的形状做单测。
+- **认不出的形状经错误原样上报**：这类错误的文案只点名字段（如 `a toolHistory whose tools are not an array`），不含任何值，过去却被换成统一的 `masking failed, request not sent`，现场只剩日志里的错误名。现在 `UnhandledShape` 原样抛出，fail closed 的语义不变（ADR-0005）。

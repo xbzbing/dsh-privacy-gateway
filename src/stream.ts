@@ -144,7 +144,7 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
   let nextMessages: readonly WireMessage[] | undefined
   let nextSystem: string | readonly WireBlock[] | undefined
   let nextTools: readonly WireTool[] | undefined
-  let nextToolHistory: readonly WireTool[] | undefined
+  let nextToolHistory: unknown
   let nextStop: readonly unknown[] | undefined
   let stopMasked = false
   try {
@@ -290,17 +290,37 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
     }
 
     // Some adapters rebuild the tools from `toolHistory`: leave it unmasked and
-    // the masked `tools` above is not what the model reads.
+    // the masked `tools` above is not what the model reads. DSH hands it over
+    // as one object, `{ tools, updates: [{ messageId, additions }] }`, so every
+    // declaration under it is masked here the way `tools` is (docs/adr/0040).
     const history = options.toolHistory
-    if (history !== undefined && !Array.isArray(history)) throw new UnhandledShape('toolHistory that is not an array')
-    if (Array.isArray(history)) {
+    if (history !== undefined) {
+      if (!isObject(history)) throw new UnhandledShape('a toolHistory that is not an object')
+      const declared = history.tools
+      const updates = history.updates
+      if (!Array.isArray(declared)) throw new UnhandledShape('a toolHistory whose tools are not an array')
+      if (!Array.isArray(updates)) throw new UnhandledShape('a toolHistory whose updates are not an array')
       let touched = false
-      const out = history.map((tool, i): WireTool => {
-        const next = maskTool(tool as WireTool, `toolHistory.${i}`)
+      const outTools = declared.map((tool, i): WireTool => {
+        const next = maskTool(tool as WireTool, `toolHistory.tools.${i}`)
         if (next !== tool) touched = true
         return next
       })
-      if (touched) nextToolHistory = out
+      const outUpdates = updates.map((update, i): unknown => {
+        if (!isObject(update)) throw new UnhandledShape(`a toolHistory update that is not an object (updates.${i})`)
+        const additions = update.additions
+        if (!Array.isArray(additions)) throw new UnhandledShape(`a toolHistory update whose additions are not an array (updates.${i})`)
+        let changed = false
+        const outAdditions = additions.map((tool, k): WireTool => {
+          const next = maskTool(tool as WireTool, `toolHistory.updates.${i}.additions.${k}`)
+          if (next !== tool) changed = true
+          return next
+        })
+        if (!changed) return update
+        touched = true
+        return { ...update, additions: outAdditions }
+      })
+      if (touched) nextToolHistory = { ...history, tools: outTools, updates: outUpdates }
     }
 
     // `stop` is a control field: the vendor halts when the model writes one of
@@ -538,6 +558,10 @@ function providerOf(options: WireRequest): string {
 function failed(err: unknown): AsyncIterable<WireChunk> {
   return (async function* () {
     if (err instanceof RequestBlocked) throw err
+    // A shape this half cannot read names the field it could not walk and never
+    // a value, so passing it on is safe and turns "masking failed" into
+    // something a maintainer can act on (docs/adr/0005).
+    if (err instanceof UnhandledShape) throw err
     throw new Error('masking failed, request not sent')
   })()
 }

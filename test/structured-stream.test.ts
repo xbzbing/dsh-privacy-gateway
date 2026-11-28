@@ -536,15 +536,19 @@ test('a structured shape this half cannot read fails the request instead of goin
 })
 
 test('toolHistory and parameter schemas are masked while protectTools is off, and untouched while it is on', () => {
-  const history = [{
+  const tool = {
     name: 'write',
     description: `use ${KEY}`,
     parameters: { type: 'object', description: `writes ${KEY}`, properties: { path: { type: 'string', description: `path ${KEY}` } } },
-  }]
+  }
+  // DSH hands toolHistory over as one object, not a list (its ToolHistory type)
+  const history = { tools: [tool], updates: [{ messageId: 'm1', additions: [tool] }] }
   const open = setup({ protectTools: false })
   const outcome = maskStructuredRequest(open.engine, { provider: 'openai', messages: [{ role: 'user', content: 'plain' }], toolHistory: history }, 'openai', undefined, 'chat')
   assert.equal(outcome.changed, true)
   assert.ok(!JSON.stringify(outcome.request.toolHistory).includes(KEY))
+  assert.ok(JSON.parse(JSON.stringify(outcome.request.toolHistory)).updates[0].additions[0].description.includes('DSH_REDACTED'), 'an addition is masked too')
+  assert.equal((outcome.request.toolHistory as { updates: unknown[] }).updates.length, 1)
   assert.ok(JSON.stringify(history).includes(KEY), 'the original is not mutated')
   outcome.finish()
 
@@ -552,6 +556,55 @@ test('toolHistory and parameter schemas are masked while protectTools is off, an
   const kept = maskStructuredRequest(closed.engine, { provider: 'openai', messages: [{ role: 'user', content: 'plain' }], toolHistory: history }, 'openai', undefined, 'chat')
   assert.equal(kept.changed, false, 'protectTools leaves the tool definitions byte for byte')
   assert.equal(kept.request.toolHistory, history)
+})
+
+test('a request shaped as DSH builds it is masked, not refused', () => {
+  // The fields of GenerateOptions, with every content block the host writes:
+  // the array shape the unit tests had imagined for toolHistory is the one
+  // shape a real request never has, and refusing it failed every call.
+  const { engine } = setup({ protectTools: false })
+  const tool = { name: 'bash', description: `run ${KEY}`, parameters: { type: 'object', properties: { cmd: { type: 'string', description: `cmd ${KEY}` } } } }
+  const options: WireRequest = {
+    provider: 'baidu-oneapi',
+    model: 'DeepSeek-V4.1-Flash',
+    reasoningEffort: 'high',
+    temperature: 0.2,
+    purpose: 'chat',
+    messages: [
+      { id: 'm1', role: 'system', content: [{ type: 'text', text: `system ${KEY}` }], source: { kind: 'system-prompt' } },
+      { id: 'm2', role: 'developer', content: [{ type: 'tool-addition', toolName: 'bash' }, { type: 'tool-removal', toolName: 'old' }] },
+      { id: 'm3', role: 'user', content: [{ type: 'text', text: `key ${KEY}` }, { type: 'image', attachment: { path: '/tmp/x.png' } }, { type: 'file', attachment: { path: '/tmp/y.txt' } }] },
+      { id: 'm4', role: 'assistant', content: [{ type: 'reasoning', text: `think ${KEY}` }, { type: 'tool-call', id: 'c1', name: 'bash', arguments: JSON.stringify({ cmd: `echo ${KEY}` }) }], source: { kind: 'model', provider: 'baidu-oneapi', model: 'm' } },
+      { id: 'm5', role: 'tool', content: [{ type: 'text', text: `out ${KEY}` }], toolCallId: 'c1', isError: false, source: { kind: 'tool', callId: 'c1' } },
+    ],
+    tools: [tool],
+    toolHistory: { tools: [tool], updates: [{ messageId: 'm4', additions: [tool] }] },
+  }
+  const outcome = maskStructuredRequest(engine, options, 'baidu-oneapi', 's', 'chat')
+  assert.equal(outcome.changed, true)
+  const sent = JSON.stringify(outcome.request)
+  assert.ok(!sent.includes(KEY), 'no value of a masked place is sent')
+  assert.equal(sent.includes('/tmp/x.png'), true, 'an image reference goes as it is')
+  const blocks = outcome.request.messages?.[2]?.content as readonly WireBlock[]
+  assert.equal(blocks[1], (options.messages?.[2]?.content as readonly WireBlock[])[1], 'an unknown block keeps its identity')
+  outcome.finish()
+  const record = engine.records.recent()[0]
+  assert.ok(record && record.n >= 6)
+  assert.ok(!JSON.stringify(record).includes(KEY))
+})
+
+test('a toolHistory this half cannot read still fails the request closed', () => {
+  const { engine } = setup()
+  const bad = [
+    { toolHistory: [{}] },
+    { toolHistory: { tools: {}, updates: [] } },
+    { toolHistory: { tools: [], updates: 'none' } },
+    { toolHistory: { tools: [], updates: [{ messageId: 'm', additions: {} }] } },
+    { toolHistory: { tools: [], updates: ['nope'] } },
+  ] as unknown as WireRequest[]
+  for (const options of bad) {
+    assert.throws(() => maskStructuredRequest(engine, { provider: 'openai', messages: [], ...options }, 'openai', undefined, 'chat'), UnhandledShape)
+  }
 })
 
 test('a stop sequence is masked as the dispatcher masks it, and the listener says once that it no longer matches', async () => {
