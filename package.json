@@ -80,8 +80,8 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.6-alpha.1",
-    "@deepseek-ai/dsh-typert-protocol": "0.2.2-alpha.2",
+    "@deepseek-ai/cordis": "4.2.0-alpha.2",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.3-alpha.3",
     "@types/node": "^24.0.0",
     "@types/react": "18.3.31",
     "esbuild": "0.28.2",
