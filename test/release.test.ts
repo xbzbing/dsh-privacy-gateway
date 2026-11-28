@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { devNull, tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { assertArtifactIntegrity, assertTagSource } from '../scripts/release-source.mjs'
+import { assertArtifactIntegrity, assertTagSource, tagSourceState } from '../scripts/release-source.mjs'
 
 const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
 
@@ -28,6 +28,27 @@ test('lightweight and annotated release tags bind to the checkout commit, not th
   assert.equal(assertTagSource(HEAD, `${OTHER}\t${TAG}\n${HEAD}\t${TAG}^{}\n`, '0.3.1'), true)
   assert.throws(() => assertTagSource(HEAD, `${OTHER}\t${TAG}\n`, '0.3.1'), /does not name this checkout/)
   assert.throws(() => assertTagSource(HEAD, `${HEAD}\t${TAG}\n${OTHER}\t${TAG}^{}\n`, '0.3.1'), /does not name this checkout/)
+})
+
+test('a version tagged on another commit is elsewhere: the push did not bump it', () => {
+  assert.equal(tagSourceState(HEAD, '', '0.3.1'), 'absent')
+  assert.equal(tagSourceState(HEAD, `${HEAD}\t${TAG}\n`, '0.3.1'), 'done')
+  assert.equal(tagSourceState(HEAD, `${OTHER}\t${TAG}\n${HEAD}\t${TAG}^{}\n`, '0.3.1'), 'done')
+  // a manifest edit that keeps the version names no version to release
+  assert.equal(tagSourceState(HEAD, `${OTHER}\t${TAG}\n`, '0.3.1'), 'elsewhere')
+  assert.equal(tagSourceState(HEAD, `${OTHER}\t${TAG}\n${HEAD}\t${TAG}^{}\n`, '0.3.1'), 'done')
+  for (const remote of [`bad\t${TAG}`, `${HEAD}\t${TAG}\n${HEAD}\t${TAG}`, `${HEAD}\trefs/heads/main`]) {
+    assert.throws(() => tagSourceState(HEAD, remote, '0.3.1'))
+  }
+  assert.throws(() => tagSourceState(HEAD, '', '0.3.1;echo unsafe'))
+})
+
+test('the release job skips rather than fails when the version is already tagged elsewhere', () => {
+  const state = workflow.slice(workflow.indexOf('- id: state'), workflow.indexOf('- id: notes'))
+  assert.ok(state.indexOf("if [ \"$TAG_STATE\" = \"tag=elsewhere\" ]") > 0, 'the state step must tell the two apart')
+  assert.ok(state.indexOf('skip=true') > 0 && state.indexOf('skip=true') < state.indexOf('exit 0'), 'and skip the rest of the release')
+  const tag = workflow.slice(workflow.indexOf('- name: Tag'), workflow.indexOf('- name: Publish to npm'))
+  assert.match(tag, /tag=elsewhere[\s\S]*exit 1/, 'a tag that appears elsewhere mid-run must stop, not retag')
 })
 
 test('a missing release tag is allowed only before creating the tag', () => {
@@ -84,7 +105,11 @@ test('the CLI rejects a later same-version checkout against a real local annotat
   git(['push', 'origin', 'refs/tags/v0.3.1'], checkout)
   const script = fileURLToPath(new URL('../scripts/release-source.mjs', import.meta.url))
   const verify = () => execFileSync(process.execPath, [script, 'published-tag', '0.3.1'], { cwd: checkout, encoding: 'utf8', stdio: 'pipe' })
+  const lookup = () => execFileSync(process.execPath, [script, 'tag', '0.3.1'], { cwd: checkout, encoding: 'utf8', stdio: 'pipe' }).trim()
   assert.equal(verify().trim(), 'tag=done')
+  assert.equal(lookup(), 'tag=done')
   commit()
   assert.throws(verify, /does not name this checkout/)
+  // the later commit did not bump the version: nothing to release, and the run says so instead of failing
+  assert.equal(lookup(), 'tag=elsewhere')
 })

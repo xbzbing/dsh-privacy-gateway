@@ -41,3 +41,11 @@
 - workflow 需要 `contents: write`（打 tag、建 Release）与 `id-token: write`（provenance / OIDC）。
 - 前提：仓库在 GitHub 上（`xbzbing/dsh-privacy-gateway`，与 `package.json` 的 `repository` 一致，provenance 要求两者匹配），并在 npmjs.com 登记 trusted publisher 或配置 `NPM_TOKEN`。
 - 在网页上手改稳定 Release 正文而不改文件，下次重跑会被文件覆盖；文件是唯一来源。
+
+## 补充（2026-11-29）：改了 package.json 但没升版本，不该失败
+
+`release.yml` 以「push 到 main 且改动 `package.json`」为触发条件，任何一次 manifest 编辑都会进这条流水线，不只是版本号。把 `devDependencies` 对齐宿主那次提交就踩到了：版本仍是 0.4.1，`v0.4.1` 早已打在更早的提交上，上文「已有 tag 必须与 checkout HEAD 一致」于是判定不一致，整条 release 运行变红——而这次推送本来没有东西可发。
+
+规则要防的是「给旧 tag 附上新来源的包」，所以状态检查处仍要核验；但这种情况的正确动作是**不发**，不是**失败**。`release-source.mjs tag` 现在把远端回答分成三种：`done`（tag 就指向本次检出）、`absent`（还没打，本次就是要打）、`elsewhere`（这个版本已经打在别的提交上）。前两种照旧往下走；`elsewhere` 在状态步骤写一条 notice 并置 `skip=true`，门禁、打 tag、发布、建 Release 全部跳过，运行是绿的，日志说明「改了 manifest 没升版本，没有要发的」。
+
+其余核验不放宽：`published-tag` 模式（npm publish 与 `gh release create` 之前）缺 tag 或指向别处一律停止；`Tag` 步骤里如果 tag 在这期间出现在别的提交上，也停止而不是重打。测试覆盖三种状态、工作流里的跳过与停止两条分支，以及一个真实 annotated tag 的本地仓库端到端用例（`tag=done` → 后一个提交 → `tag=elsewhere`）。

@@ -9,13 +9,16 @@ const SHA = /^[0-9a-f]{40}$/i
 const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 
 /**
- * A remote tag must name this checkout, including an annotated tag's peeled commit.
+ * What the remote says about this version's tag, including an annotated tag's
+ * peeled commit: `done` when it names this checkout, `absent` when it is not
+ * tagged yet, `elsewhere` when the version was tagged on another commit (a
+ * manifest edit that did not bump the version has nothing to release).
  * @param {string} head
  * @param {string} remote
  * @param {string} version
- * @param {boolean} required
+ * @returns {'done' | 'absent' | 'elsewhere'}
  */
-export function assertTagSource(head, remote, version, required = false) {
+export function tagSourceState(head, remote, version) {
   if (!SHA.test(head) || !VERSION.test(version)) throw new Error('invalid release source identity')
   const ref = `refs/tags/v${version}`
   /** @type {Map<string, string>} */
@@ -31,11 +34,26 @@ export function assertTagSource(head, remote, version, required = false) {
   }
   if (found.has(`${ref}^{}`) && !found.has(ref)) throw new Error('release tag has no tag reference')
   const commit = found.get(`${ref}^{}`) ?? found.get(ref)
-  if (!commit) {
+  if (!commit) return 'absent'
+  return commit === head.toLowerCase() ? 'done' : 'elsewhere'
+}
+
+/**
+ * The same lookup for callers that must have a usable tag: a missing tag is
+ * allowed only before creating one, and a tag on another commit is always a
+ * stop — an artifact built here would not be the tagged source.
+ * @param {string} head
+ * @param {string} remote
+ * @param {string} version
+ * @param {boolean} required
+ */
+export function assertTagSource(head, remote, version, required = false) {
+  const state = tagSourceState(head, remote, version)
+  if (state === 'absent') {
     if (required) throw new Error('release tag is missing; no artifact may be published')
     return false
   }
-  if (commit !== head.toLowerCase()) throw new Error('release tag does not name this checkout; refusing a different-source artifact')
+  if (state === 'elsewhere') throw new Error('release tag does not name this checkout; refusing a different-source artifact')
   return true
 }
 
@@ -73,7 +91,13 @@ function main(args) {
     const head = run('git', ['rev-parse', 'HEAD'])
     // A successful empty lookup means absent; transport failures must not look absent.
     const remote = run('git', ['ls-remote', '--tags', 'origin', ref, `${ref}^{}`])
-    if (assertTagSource(head, remote, target, mode === 'published-tag')) process.stdout.write('tag=done\n')
+    if (mode === 'published-tag') {
+      assertTagSource(head, remote, target, true)
+      process.stdout.write('tag=done\n')
+      return
+    }
+    const state = tagSourceState(head, remote, target)
+    if (state !== 'absent') process.stdout.write(`tag=${state}\n`)
     return
   }
   if (mode === 'artifact' && target && spec && args.length === 3) {
