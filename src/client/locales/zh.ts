@@ -152,7 +152,7 @@ export const zh = {
   'cfg.countInvalid': '要填不小于 {min} 的整数。',
   'cfg.applies': '改动即时保存，从下一次模型调用起生效，不用重启。',
   'cfg.others': '其余配置项（actions、cookieNames、excludeHosts、maxValues 等）在 cordis.patch.yml 里修改，说明见 README。',
-  'cfg.inert.maskKeys': '拦截层是 llm/stream（实验），这个开关在这一层不生效：它看不到 adapter 序列化后的请求体，键名不会被脱敏。把上面的「拦截层」改回 dispatcher 即可。',
+  'cfg.inert.maskKeys': '拦截层是 llm/stream（实验），这个开关在这一层不生效：这一层脱敏的是 adapter 序列化之前的请求文本，消息里写成文本的 JSON 照常按内容脱敏，但它看不到 wire body，键名这种结构判断不在这一层。把上面的「拦截层」改回 dispatcher 即可。',
   'cfg.inert.vendorView': '拦截层是 llm/stream（实验），这个开关在这一层不生效：它不保留发出的内容，没有可对照的副本。把上面的「拦截层」改回 dispatcher 即可。',
   'cfg.g.mask': '脱敏',
   'cfg.g.lists': '词表',

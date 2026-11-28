@@ -154,7 +154,7 @@ export const en: Record<Key, string> = {
   'cfg.countInvalid': 'Enter a whole number of at least {min}.',
   'cfg.applies': 'Changes are saved at once and apply from the next model call; no restart needed.',
   'cfg.others': 'The other settings (actions, cookieNames, excludeHosts, maxValues and so on) are changed in cordis.patch.yml; see the README.',
-  'cfg.inert.maskKeys': 'The layer is llm/stream (experimental), where this switch has no effect: that half never sees the serialized request body, so no key name is masked. Pick dispatcher in “Layer” above to use it.',
+  'cfg.inert.maskKeys': 'The layer is llm/stream (experimental), where this switch has no effect: that half masks the request text before the adapter serializes it, so JSON written inside a message is still masked by its content, but it never sees a wire body and the key names a body is built from are not judged here. Pick dispatcher in “Layer” above to use it.',
   'cfg.inert.vendorView': 'The layer is llm/stream (experimental), where this switch has no effect: that half keeps no copy of what was sent. Pick dispatcher in “Layer” above to use it.',
   'cfg.g.mask': 'Masking',
   'cfg.g.lists': 'Word lists',
