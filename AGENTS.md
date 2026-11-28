@@ -43,9 +43,9 @@ pnpm build    # tsdown 构建 lib/index.js，esbuild 构建 lib/client.js
 
 ## 本地调试
 
-- 开发时用 `link:` 方式把插件装进 dsh profile，`pnpm build` 后实例直接读到新产物。
-- 只改了 client（`src/client/`）：构建后刷新页面即可。改了 host：需要重启 dsh。不要替用户杀进程或另起实例。
-- `link:` 安装时插件的模块从**本仓库**的 `node_modules` 解析，不走宿主：`@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-typert-protocol` 的 devDependencies 必须与要支持的 DSH 版本成对（当前 4.2.0-alpha.2 / 0.2.3-alpha.3）。这一对不匹配时 `TypertRemoteService` 在子 fiber 里抛错（如 typert 0.2.2 在 cordis 4.2 上读 `ctx.root`），网关照跑而统计卡与配置页的数据全部 404；`test/mount.test.ts` 用真实 Cordis 挂载并取一次 overview，先在这里失败。改了这两个依赖的版本后，运行中实例缓存的模块路径不会更新，重装也无效，必须重启 dsh。
+- 装进 dsh profile 用 `file:`：在仓库根目录执行 `dsh plugin --profile web remove dsh-privacy-gateway`，再 `dsh plugin --profile web add file:$PWD`。`file:` 是拷贝，所以 `pnpm build` 之后必须重装才生效——host 与 client 都读 profile 里那份拷贝，只刷新页面不够。重装不用重启 dsh。
+- 重装后确认 `plugin_manager` 里 `include:dsh-privacy-gateway` 是 active；不是就对它 `set_plugin` 关再开，强制重挂载。不要替用户杀进程或另起实例。
+- 不要用 `link:`：那时插件的模块从**本仓库**的 `node_modules` 解析，`@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-typert-protocol` 的 devDependencies 必须与宿主成对，错配时 `TypertRemoteService` 在子 fiber 里抛错（typert 0.2.2 在 cordis 4.2 上读 `ctx.root`），网关照跑而统计卡与配置页的数据全部 404；宿主还会缓存旧的解析路径，重装撞 ENOENT，只能重启 dsh。`test/mount.test.ts` 用真实 Cordis 挂载并取一次 overview，这类问题先在这里失败。
 
 ## 约定
 
