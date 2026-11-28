@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { Context } from '@deepseek-ai/cordis'
+import { getGlobalDispatcher } from 'undici'
 
 import type { PrivacyGatewayConfig } from '../src/config.ts'
+import { MaskingDispatcher } from '../src/dispatcher.ts'
 import { apply } from '../src/index.ts'
 import { isSessionId, NAMESPACE, PrivacyGatewayService, type OverviewSource } from '../src/remote.ts'
 
@@ -135,6 +137,24 @@ test('vendorView turned off serves no body and drops the ones kept, before any r
     assert.deepEqual(h.source.overview(50).views, [])
     // turned on again, nothing kept before comes back
     config.vendorView = true
+    assert.equal(h.source.vendorView?.(key), null)
+  })
+})
+
+test('stream mode serves no vendorView body and clears the copies kept', async () => {
+  const config: PrivacyGatewayConfig = { vendorView: true }
+  await withPlugin(config, { title: 't', workspace: 'w' }, async (h) => {
+    await h.send(`key ${SENTINEL}`)
+    assert.ok(getGlobalDispatcher() instanceof MaskingDispatcher)
+    const dispatcher = h.source.overview(50)
+    assert.equal(dispatcher.vendorView, true)
+    const key = dispatcher.views?.[0]
+    assert.ok(key !== undefined)
+    config.intercept = 'stream'
+    const stream = h.source.overview(50)
+    assert.equal(stream.vendorView, false)
+    assert.deepEqual(stream.views, [])
+    assert.equal(stream.restoreLog, false)
     assert.equal(h.source.vendorView?.(key), null)
   })
 })

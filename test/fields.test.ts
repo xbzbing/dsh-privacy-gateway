@@ -20,8 +20,9 @@ test('every field the page edits is volatile, so the settings service lets it be
   }
 })
 
-test('the gateway rebuilds from every volatile field the page edits but the two read where they are used', () => {
-  const page = FIELDS.map((f) => f.key).filter((k) => k !== 'showPanel' && k !== 'excludeProviders')
+test('the gateway rebuilds from every volatile field the page edits, with intercept read at the call boundary', () => {
+  const page: string[] = FIELDS.map((f) => f.key).filter((k) => k !== 'showPanel' && k !== 'excludeProviders')
+  page.push('intercept')
   assert.deepEqual([...page].sort(), [...LIVE_FIELDS].sort())
 })
 
