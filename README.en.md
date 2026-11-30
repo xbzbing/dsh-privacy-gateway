@@ -264,6 +264,11 @@ For CI and releases see [ADR-0007](docs/adr/0007-release-process.md) and [.githu
 
 ## Acknowledgements
 
+Thanks to the people who filed the problems and sent the patches; half of this plugin's boundaries were drawn by them:
+
+- [@fansID512](https://github.com/fansID512): reported in [#2](https://github.com/xbzbing/dsh-privacy-gateway/issues/2) that the `{{KIND_hash}}` placeholder collided with common template syntax, so an agent took it for a real value.
+- [@xixka](https://github.com/xixka): reported the YAML multiline masking gap in [#6](https://github.com/xbzbing/dsh-privacy-gateway/issues/6), and contributed the main implementation of the `llm/stream` structured interception layer in [#11](https://github.com/xbzbing/dsh-privacy-gateway/pull/11).
+
 The redaction design follows [magpie](https://github.com/yetone/magpie): how placeholders are made and restored, the rule table, the JSON fields left untouched, and the handling of escaped JSON keep its semantics, rewritten in TypeScript.
 
 ## License

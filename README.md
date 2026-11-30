@@ -262,6 +262,11 @@ CI 与发布见 [ADR-0007](docs/adr/0007-release-process.md) 和 [.github/RELEAS
 
 ## 致谢
 
+感谢提出问题与补丁的人，这个插件的边界有一半是他们划出来的：
+
+- [@fansID512](https://github.com/fansID512)：[#2](https://github.com/xbzbing/dsh-privacy-gateway/issues/2) 报出 `{{KIND_hash}}` 占位符与常见模板语法撞车，agent 会把它当成真实值去用。
+- [@xixka](https://github.com/xixka)：[#6](https://github.com/xbzbing/dsh-privacy-gateway/issues/6) 报出 YAML 多行块漏脱敏；[#11](https://github.com/xbzbing/dsh-privacy-gateway/pull/11) 贡献了 `llm/stream` 结构化拦截层的主体实现。
+
 脱敏功能的设计参考了 [magpie](https://github.com/yetone/magpie)：占位符的生成与还原、规则表、JSON 中保留不动的字段、转义 JSON 的处理都沿用它的语义，代码用 TypeScript 重写。
 
 ## 许可
