@@ -18,10 +18,13 @@ import {
   KIND_NAMES,
   kindHintKey,
   namesOf,
+  pageCount,
+  pageOfRow,
   placeKey,
   placeLabel,
   quiet,
   readOverview,
+  readQuery,
   stepLabel,
   stepOf,
   timeLabel,
@@ -78,6 +81,37 @@ test('the service answers privacyGateway/overview with the latest records capped
   assert.equal(ctx.get(NAMESPACE), undefined)
   assert.equal(clampLimit(0), 1)
   assert.equal(clampLimit('7'), 50)
+})
+
+test('pages are counted at the size in hand, and a page a reader names stays within them', () => {
+  assert.equal(pageCount(0, 20), 1, 'an empty range still reads 1 / 1')
+  assert.equal(pageCount(19, 20), 1)
+  assert.equal(pageCount(20, 20), 1)
+  assert.equal(pageCount(21, 20), 2)
+  assert.equal(pageCount(5411, 20), 271)
+  assert.equal(pageCount(10, 0), 1, 'a size that cannot be divided is not a crash')
+  assert.equal(pageOfRow(0, 20), 0)
+  assert.equal(pageOfRow(19, 20), 0)
+  assert.equal(pageOfRow(20, 20), 1)
+  // a reader on page 4 of 20 (rows 60–79) who asks for 50 stays on the row they were reading
+  assert.equal(pageOfRow(60, 50), 1)
+})
+
+test('a page the host answers names the snapshot the list jumps within', () => {
+  const page = {
+    snapshotId: 's1-2',
+    items: [],
+    matchedRequests: 40,
+    unmappedOccurrences: 0,
+    riskMatches: 0,
+    coverage: { storage: 'disk', scan: 'ready', reasons: [], detection: 'on' },
+  }
+  const state = readQuery({ status: 'ready', page })
+  assert.ok(state)
+  assert.equal(state.snapshotId, 's1-2')
+  assert.equal(state.matched, 40)
+  // a reply that does not name the snapshot is not a page this client reads
+  assert.equal(readQuery({ status: 'ready', page: { ...page, snapshotId: undefined } }), undefined)
 })
 
 test('the bars go largest first, the rest summed, as shares of the largest', () => {

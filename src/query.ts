@@ -35,11 +35,23 @@ export interface QueryStart {
   limit?: number
 }
 
+/**
+ * How one page names where it starts (docs/adr/0039): the cursor this host
+ * handed out, which keeps a client that has only cursors working, or the
+ * snapshot and the row a reader jumped to, which reaches any page in one
+ * answer because the snapshot already holds every ordered row.
+ */
+export interface QueryPageRef {
+  mode: 'page'
+  cursor?: string
+  snapshotId?: string
+  index?: number
+  /** Rows in this page, 1–MAX_LIMIT; absent keeps the size the snapshot was published with. */
+  limit?: number
+}
+
 /** The rest: a build to read, to go on with, to publish, to drop, or a page of one. */
-export type QueryMode =
-  | QueryStart
-  | { mode: 'poll' | 'resume' | 'partial' | 'cancel'; queryId: string }
-  | { mode: 'page'; cursor: string }
+export type QueryMode = QueryStart | { mode: 'poll' | 'resume' | 'partial' | 'cancel'; queryId: string } | QueryPageRef
 
 /** One matched request, as the list shows it. */
 export interface QuerySummary {
@@ -208,7 +220,8 @@ const DEFAULT_MAX_LIVE = 4
 const READ_CHUNK = 1 << 20
 /** The fewest lines a slice reads before it looks at its budget. */
 const MIN_LINES = 200
-const DEFAULT_LIMIT = 50
+/** The page size a query gets when it asks for none: the records list's default. */
+const DEFAULT_LIMIT = 20
 export const MAX_LIMIT = 200
 
 /** The line's fingerprint: enough to tell one row from another, not the row. */
@@ -316,7 +329,7 @@ export class QueryEngine {
   async run(mode: QueryMode): Promise<QueryReply> {
     this.#expire()
     if (mode.mode === 'start') return this.#start(mode)
-    if (mode.mode === 'page') return this.#page(mode.cursor)
+    if (mode.mode === 'page') return this.#page(mode)
     const build = this.#builds.get(mode.queryId)
     if (!build) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this query is no longer held' }
     if (mode.mode === 'poll') return this.#state(build)
@@ -587,18 +600,37 @@ export class QueryEngine {
     return Buffer.from(JSON.stringify({ s: id, i: index }), 'utf8').toString('base64url')
   }
 
-  #page(cursor: string): QueryReply {
-    let read: { s?: unknown; i?: unknown }
-    try {
-      read = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as typeof read
-    } catch {
-      return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+  /**
+   * One page of a snapshot: a cursor says where it starts, or the reader names
+   * the snapshot and the row they jumped to. Both are a slice of the rows the
+   * snapshot froze, so any page costs one look-up and no scan (docs/adr/0039).
+   */
+  #page(mode: Extract<QueryMode, { mode: 'page' }>): QueryReply {
+    const byCursor = typeof mode.cursor === 'string' && mode.cursor !== ''
+    const byRow = typeof mode.snapshotId === 'string' && mode.snapshotId !== '' && typeof mode.index === 'number'
+    if (byCursor === byRow) return { status: 'error', code: 'INVALID_QUERY', message: 'one page cursor, or one snapshot and row index, is needed' }
+    if (mode.limit !== undefined && (!Number.isSafeInteger(mode.limit) || mode.limit < 1 || mode.limit > MAX_LIMIT)) {
+      return { status: 'error', code: 'INVALID_QUERY', message: `a page holds 1 to ${MAX_LIMIT} rows` }
     }
-    const snap = typeof read.s === 'string' ? this.#snapshots.get(read.s) : undefined
-    if (!snap || typeof read.i !== 'number' || !Number.isSafeInteger(read.i) || read.i < 0 || read.i > snap.rows.length) {
-      return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+    let id: string
+    let index: number
+    if (byCursor) {
+      const read = this.#readCursor(mode.cursor as string)
+      if (read === undefined) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+      id = read.id
+      index = read.index
+    } else {
+      id = mode.snapshotId as string
+      index = mode.index as number
     }
-    const items = snap.rows.slice(read.i, read.i + snap.limit)
+    if (!Number.isSafeInteger(index) || index < 0) return { status: 'error', code: 'INVALID_QUERY', message: 'a row index is a whole number from 0' }
+    const snap = this.#snapshots.get(id)
+    if (!snap || index > snap.rows.length) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+    // A reader paging is a reader at work: the snapshot lives while they read,
+    // or a page they have not opened yet would expire under them (docs/adr/0039).
+    snap.expiresAt = new Date(this.#o.now().getTime() + this.#o.ttlMs).toISOString()
+    const limit = mode.limit ?? snap.limit
+    const items = snap.rows.slice(index, index + limit)
     const page: QueryPage = {
       snapshotId: snap.id,
       items,
@@ -609,9 +641,20 @@ export class QueryEngine {
       capturedAt: snap.capturedAt,
       expiresAt: snap.expiresAt,
       timeZone: this.#o.timeZone,
-      ...(snap.rows.length > read.i + items.length ? { nextCursor: this.#cursor(snap.id, read.i + items.length) } : {}),
+      ...(index + items.length < snap.rows.length ? { nextCursor: this.#cursor(snap.id, index + items.length) } : {}),
     }
     return { status: snap.coverage.scan === 'ready' ? 'ready' : 'partial', page }
+  }
+
+  /** The snapshot and row a cursor names, or undefined when it is not one this host reads. */
+  #readCursor(cursor: string): { id: string; index: number } | undefined {
+    let read: { s?: unknown; i?: unknown }
+    try {
+      read = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as typeof read
+    } catch {
+      return undefined
+    }
+    return typeof read.s === 'string' && typeof read.i === 'number' && Number.isSafeInteger(read.i) && read.i >= 0 ? { id: read.s, index: read.i } : undefined
   }
 
   /**

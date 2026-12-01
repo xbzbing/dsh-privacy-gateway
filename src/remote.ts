@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 
 import type { MaskRecord, Stats } from './records.ts'
-import type { QueryEvent, QueryMode, QueryReply } from './query.ts'
+import { MAX_LIMIT, type QueryEvent, type QueryMode, type QueryReply } from './query.ts'
 
 /**
  * What the settings card reads (design §7.4), through the typert Gateway as
@@ -145,7 +145,9 @@ const EVENTS = new Set(['all', 'anomalies', 'unmapped', 'exfil', 'failed'])
 /**
  * The mode a request names, or undefined when it names none this host knows.
  * A mode is one shape or the other: a start carries the range, anything else
- * carries the handle it goes on with, so neither can be read as the other.
+ * carries the handle it goes on with, so neither can be read as the other. A
+ * page names one start: the cursor this host handed out, or the snapshot and
+ * the row a reader jumped to, never both.
  */
 export function parseMode(value: unknown): RecordsRequest | undefined {
   const m = (value as { mode?: unknown } | null)?.mode
@@ -164,8 +166,20 @@ export function parseMode(value: unknown): RecordsRequest | undefined {
     }
   }
   if (m === 'page') {
-    const cursor = (value as { cursor?: unknown }).cursor
-    return typeof cursor === 'string' && cursor !== '' ? { mode: 'page', cursor } : undefined
+    const req = value as { cursor?: unknown; snapshotId?: unknown; index?: unknown; limit?: unknown }
+    let limit: number | undefined
+    if (req.limit !== undefined) {
+      if (typeof req.limit !== 'number' || !Number.isSafeInteger(req.limit) || req.limit < 1 || req.limit > MAX_LIMIT) return undefined
+      limit = req.limit
+    }
+    const size = limit === undefined ? {} : { limit }
+    if (typeof req.cursor === 'string' && req.cursor !== '') {
+      return req.snapshotId === undefined && req.index === undefined ? { mode: 'page', cursor: req.cursor, ...size } : undefined
+    }
+    if (typeof req.snapshotId === 'string' && req.snapshotId !== '' && typeof req.index === 'number' && Number.isSafeInteger(req.index) && req.index >= 0) {
+      return req.cursor === undefined ? { mode: 'page', snapshotId: req.snapshotId, index: req.index, ...size } : undefined
+    }
+    return undefined
   }
   if (m === 'poll' || m === 'resume' || m === 'partial' || m === 'cancel') {
     const queryId = (value as { queryId?: unknown }).queryId
