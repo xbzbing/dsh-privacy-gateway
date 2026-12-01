@@ -251,10 +251,10 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     installedMode = undefined
     if (mode === 'stream') {
       installedMode = mode
-      // The half is experimental (docs/adr/0040): say so once, in the log the maintainer reads.
+      // The half cannot see the final body and has to redispatch (docs/adr/0040): say so once, in the log the maintainer reads.
       if (!streamWarned) {
         streamWarned = true
-        ctx.logger.warn('dsh-privacy-gateway: intercept=stream is experimental: it covers only calls that go through llm/stream, redispatches the masked request, and leaves maskKeys and vendorView off; set intercept back to dispatcher to return to the default')
+        ctx.logger.warn('dsh-privacy-gateway: intercept=stream: it covers every model call that goes through llm/stream, whatever HTTP client runs afterwards; it never sees the final body, so maskKeys and vendorView do not apply, and a masked request is redispatched once; set intercept back to dispatcher for the default')
       }
       ctx.logger.info('dsh-privacy-gateway: masking on llm/stream')
       return

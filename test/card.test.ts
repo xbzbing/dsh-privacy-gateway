@@ -477,7 +477,7 @@ test('an overview from another host version is filled in, not trusted as it is',
   assert.equal(readOverview({ active: true, version: '0.2.1', stats: { today: {}, week: {}, month: {} }, recent: [] })?.version, '0.2.1')
   assert.equal(readOverview({ active: true, stats: { today: {}, week: {}, month: {} }, recent: [] })?.version, undefined)
   assert.equal(readOverview({ active: true, version: 2, stats: { today: {}, week: {}, month: {} }, recent: [] })?.version, 2)
-  // the layer is shown only for the experimental half, and an unknown word is dropped (docs/adr/0040)
+  // only the two layer names are kept, and an unknown word is dropped (docs/adr/0040)
   assert.equal(readOverview({ active: true, intercept: 'stream', stats: { today: {}, week: {}, month: {} }, recent: [] })?.intercept, 'stream')
   assert.equal(readOverview({ active: true, intercept: 'dispatcher', stats: { today: {}, week: {}, month: {} }, recent: [] })?.intercept, 'dispatcher')
   assert.equal(readOverview({ active: true, intercept: 'both', stats: { today: {}, week: {}, month: {} }, recent: [] })?.intercept, undefined)

@@ -71,6 +71,10 @@ function Card(props: CardProps): ReactNode {
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null)
   const cardClass = `pgw-card${props.panel ? ' pgw-card--panel' : ''}`
   const ready = state.status === 'ready' ? state.data : undefined
+  // Which half is installed. The tag names it for either one — a dispatcher
+  // install is the default, not the absence of a layer — and its hover says
+  // what that layer can and cannot see.
+  const layer = ready?.intercept === 'stream' ? 'stream' : 'dispatcher'
   // clearing is for every session's history, so it sits on the plugin's own card only
   const resettable = !props.panel && ready !== undefined
   const head = h(
@@ -96,9 +100,15 @@ function Card(props: CardProps): ReactNode {
         : null,
       ready && (!props.sessionId || !ready.active) ? h(Tag, { tone: ready.active ? 'success' : 'warning' }, t(ready.active ? 'card.on' : 'card.off')) : null,
       props.sessionId && ready && ready.sessionMasking === undefined ? h(Tag, { tone: 'outline' }, t('panel.session')) : null,
-      // the experimental layer is named where the counts come from: a switch that
-      // does not apply there is otherwise only visible in the log (docs/adr/0040)
-      ready?.intercept === 'stream' ? h(Tag, { tone: 'warning', title: t('card.layerStreamHint') }, t('card.layerStream')) : null,
+      // the layer is named where the counts come from: a switch that does not
+      // apply there is otherwise only visible in the log (docs/adr/0040)
+      ready
+        ? h(
+            Tag,
+            { tone: layer === 'stream' ? 'warning' : 'outline', title: t(layer === 'stream' ? 'card.layerStreamHint' : 'card.layerDispatcherHint') },
+            t('card.layer', { layer: layer === 'stream' ? 'llm/stream' : 'dispatcher' }),
+          )
+        : null,
       // the value table is shared by every session, so it is told on the plugin's own card only
       ready && !props.panel ? h('span', { className: 'pgw-meta', title: t('card.valuesHint') }, t('card.values', { n: ready.values })) : null,
       ready && !ready.record ? h('span', { className: 'pgw-meta' }, t('card.memoryOnly')) : null,
