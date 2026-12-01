@@ -350,7 +350,7 @@ export class QueryEngine {
     if (!build) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this query is no longer held' }
     if (mode.mode === 'poll') return this.#state(build)
     if (mode.mode === 'cancel') {
-      this.#builds.delete(build.id)
+      this.#drop(build.id)
       return { status: 'error', code: 'UNSUPPORTED_CAPABILITY', message: 'cancelled' }
     }
     if (mode.mode === 'partial') return this.#publish(build, true)
@@ -359,8 +359,15 @@ export class QueryEngine {
 
   /** Drops what is waiting and stops; records already published stay until they expire. */
   dispose(): void {
-    for (const build of this.#builds.values()) void build.handle?.close().catch(() => {})
-    this.#builds.clear()
+    for (const id of [...this.#builds.keys()]) this.#drop(id)
+  }
+
+  /** Drops one build, closing the file it held across slices. */
+  #drop(id: string): void {
+    const build = this.#builds.get(id)
+    if (build === undefined) return
+    this.#builds.delete(id)
+    void build.handle?.close().catch(() => {})
   }
 
   #state(build: Build): QueryReply {
@@ -594,7 +601,7 @@ export class QueryEngine {
       expiresAt: page.expiresAt,
     })
     if (partial) build.page = this.#cut(id, page, build.req.limit ?? DEFAULT_LIMIT)
-    else this.#builds.delete(build.id)
+    else this.#drop(build.id)
     this.#trim()
     // The first page comes with the answer; the rest is asked for by cursor.
     return { status: page.coverage.scan === 'ready' ? 'ready' : 'partial', page: this.#cut(id, page, build.req.limit ?? DEFAULT_LIMIT), ...(partial ? { queryId: build.id } : {}) }
@@ -713,7 +720,7 @@ export class QueryEngine {
     while (this.#builds.size + this.#snapshots.size > this.#o.maxLive) {
       const oldestBuild = this.#builds.keys().next()
       if (!oldestBuild.done) {
-        this.#builds.delete(oldestBuild.value)
+        this.#drop(oldestBuild.value)
         continue
       }
       const oldestSnapshot = this.#snapshots.keys().next()
@@ -725,6 +732,6 @@ export class QueryEngine {
   #expire(): void {
     const now = this.#o.now().getTime()
     for (const [id, snap] of this.#snapshots) if (Date.parse(snap.expiresAt) <= now) this.#snapshots.delete(id)
-    for (const [id, build] of this.#builds) if (build.done) this.#builds.delete(id)
+    for (const [id, build] of this.#builds) if (build.done) this.#drop(id)
   }
 }
