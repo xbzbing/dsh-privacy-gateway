@@ -1,9 +1,9 @@
 /**
- * What the card shows, worked out from an overview: no DOM, no React, so the
- * unit tests run it as it is.
+ * What the card shows and how it asks for it, worked out from an overview or a
+ * page: no DOM, no React, so the unit tests run it as it is.
  */
 import type { Overview } from '../remote.ts'
-import type { QueryCoverage, QuerySummary } from '../query.ts'
+import type { QueryCoverage, QueryPageRef, QuerySummary } from '../query.ts'
 import type { MaskRecord, Place, Totals, ValueRecord } from '../records.ts'
 import type { Key, T } from './locales.ts'
 import type { Failure, Result } from './rpc.ts'
@@ -464,6 +464,38 @@ export function pageCount(rows: number, size: number): number {
 export function pageOfRow(row: number, size: number): number {
   if (!Number.isFinite(row) || row <= 0 || !Number.isFinite(size) || size <= 0) return 0
   return Math.floor(row / size)
+}
+
+/**
+ * A page asked for by the row it starts at (docs/adr/0039): the snapshot it
+ * belongs to, that row and how many rows this reader wants. A step, a size
+ * change and a jump all ask this way, so none of them has to walk the pages
+ * between.
+ */
+export function pageQuery(snapshotId: string, page: number, size: number): QueryPageRef & Required<Pick<QueryPageRef, 'mode' | 'snapshotId' | 'index' | 'limit'>> {
+  return { mode: 'page', snapshotId, index: page * size, limit: size }
+}
+
+/**
+ * Whether the first page a scan published was cut at another size, so it has
+ * to be asked for again at the size in hand (docs/adr/0039): a fresh one is
+ * either a full page at the size in hand, or every row there is.
+ */
+export function firstPageStale(shown: number, matched: number, size: number): boolean {
+  return shown !== Math.min(size, matched)
+}
+
+/**
+ * The page a typed number names, counted from 0 as the list counts: `empty`
+ * when nothing was typed, which is not the same as a number out of range, and
+ * `out-of-range` when it is not one of the pages the list knows.
+ */
+export function jumpTarget(raw: string, totalPages: number | undefined): { page: number } | 'empty' | 'out-of-range' {
+  const text = raw.trim()
+  if (text === '') return 'empty'
+  const n = /^\d+$/.test(text) ? Number(text) : Number.NaN
+  if (totalPages === undefined || !Number.isSafeInteger(n) || n < 1 || n > totalPages) return 'out-of-range'
+  return { page: n - 1 }
 }
 
 /** One query's answer, as the card reads it (docs/adr/0039). */

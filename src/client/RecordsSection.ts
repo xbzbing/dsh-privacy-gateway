@@ -29,7 +29,7 @@ import type { MaskRecord } from '../records.ts'
 import type { Key, T } from './locales.ts'
 import { failureText, fetchRecords, type ClientCtx } from './rpc.ts'
 import { RecordHead, RecordRow, SummaryRow } from './StatsParts.ts'
-import { pageCount, pageOfRow, type QueryState, type Range } from './view.ts'
+import { firstPageStale, jumpTarget, pageCount, pageOfRow, pageQuery, type QueryState, type Range } from './view.ts'
 
 /** The events the filter narrows by. */
 const EVENTS = [
@@ -119,14 +119,10 @@ export function RecordsSection(props: {
     [],
   )
 
-  /**
-   * One page of a snapshot, by the row it starts at: a step, a size change and
-   * a jump all ask the same way, so none of them has to walk the pages between
-   * (docs/adr/0039).
-   */
+  /** One page of a snapshot: ask for it, and keep it where the pager looks. */
   const load = useCallback(
-    (snapshotId: string, to: number, pageSize: number, signal: AbortSignal): void => {
-      void fetchRecords(ctx, { mode: 'page', snapshotId, index: to * pageSize, limit: pageSize }, signal).then((r) => {
+    (snapshotId: string, page: number, pageSize: number, signal: AbortSignal): void => {
+      void fetchRecords(ctx, pageQuery(snapshotId, page, pageSize), signal).then((r) => {
         if (signal.aborted) return
         if (!r.ok) {
           failed(failureText(r.failure, t))
@@ -136,10 +132,10 @@ export function RecordsSection(props: {
         setState(v)
         setPages((was) => {
           const next = [...was]
-          next[to] = { items: v.items, ...(v.nextCursor ? { nextCursor: v.nextCursor } : {}) }
+          next[page] = { items: v.items, ...(v.nextCursor ? { nextCursor: v.nextCursor } : {}) }
           return next
         })
-        setPage(to)
+        setPage(page)
       })
     },
     [ctx, t, failed],
@@ -154,8 +150,7 @@ export function RecordsSection(props: {
     (v: QueryState, signal: AbortSignal): void => {
       setState(v)
       const snapshotId = v.snapshotId
-      // the first page is the size in hand, or every row there is: anything else was cut at an older size
-      if (snapshotId !== undefined && v.items.length !== Math.min(sizeRef.current, v.matched)) {
+      if (snapshotId !== undefined && firstPageStale(v.items.length, v.matched, sizeRef.current)) {
         load(snapshotId, 0, sizeRef.current, signal)
         return
       }
@@ -316,20 +311,18 @@ export function RecordsSection(props: {
 
   /** The page the reader typed, if it is one this list has; otherwise say why not. */
   const jumpTo = (): void => {
-    const raw = jump.trim()
-    // An empty box is not out of range: say what is missing before judging the number.
-    if (raw === '') {
+    const target = jumpTarget(jump, totalPages)
+    if (target === 'empty') {
       setJumpError(t('page.jumpEmpty'))
       return
     }
-    const n = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
-    if (totalPages === undefined || !Number.isSafeInteger(n) || n < 1 || n > totalPages) {
+    if (target === 'out-of-range') {
       setJumpError(t('page.jumpInvalid', { pages: totalPages ?? 1 }))
       return
     }
     setJumpError(null)
     setJump('')
-    go(n - 1)
+    go(target.page)
   }
 
   const toggle = (id: string): void => setOpen((was) => (was === id ? null : id))
