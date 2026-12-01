@@ -361,7 +361,7 @@ export class Masker {
     if (!knownOnly) {
       for (const r of rules) {
         if (r.cat === 'secret' ? !o.secrets : !o.personal) continue
-        found.push(...ruleSpans(r, forRules, lowerRules))
+        found.push(...ruleSpans(r, forRules, lowerRules, view))
       }
       // The grammar scanner needs actual quotes, not the rule view's escape stand-ins.
       if (o.secrets) found.push(...multilineSpans(s, escaped ? raw : undefined, view))

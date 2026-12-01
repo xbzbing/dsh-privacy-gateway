@@ -46,8 +46,15 @@ export function lowerASCII(s: string): string {
  */
 export const MIN_SECRET_CHARS = 8
 
-/** Whether r's value s[a:b] is one it masks: nothing it may not touch beside it, and its checks pass. */
-function takes(r: Rule, s: string, a: number, b: number): boolean {
+/**
+ * Whether r's value at s[a:b] is one it masks: nothing it may not touch
+ * beside it, and its checks pass. The span and the value checks (length,
+ * template, algorithm, `r.ok`) read `s`, the rule view; only `r.at` reads
+ * `context`, which is the decoded text when `push` trimmed an escaped opening
+ * quote and `s` otherwise. When they differ they are equal in length and
+ * position, so an offset in one names the same place in the other.
+ */
+function takes(r: Rule, s: string, a: number, b: number, context: string): boolean {
   if (b <= a) return false
   if (r.bound && ((a > 0 && r.bound.includes(s[a - 1] as string)) || (b < s.length && r.bound.includes(s[b] as string)))) return false
   if (r.cat === 'secret') {
@@ -57,20 +64,26 @@ function takes(r: Rule, s: string, a: number, b: number): boolean {
     if (v.length < MIN_SECRET_CHARS || !notATemplate(v) || algorithmValue(v)) return false
   }
   if (r.ok && !r.ok(s.slice(a, b))) return false
-  return !r.at || r.at(s, a, b)
+  return !r.at || r.at(context, a, b)
 }
 
 type Indexed = RegExpExecArray & { indices?: Array<[number, number] | undefined> }
 
-function push(r: Rule, s: string, m: Indexed, out: Found[]): void {
+function push(r: Rule, s: string, m: Indexed, out: Found[], view?: DecodedView): void {
   const g = m.length > 1 ? m.indices?.[1] : undefined
-  const a = g ? g[0] : m.index
+  let a = g ? g[0] : m.index
   const b = g ? g[1] : m.index + m[0].length
-  if (takes(r, s, a, b)) out.push({ start: a, end: b, kind: r.kind, by: 'rule' })
+  // Only a quote directly after an assignment separator opens a named value.
+  // A quote after the JSON string's own opening quote belongs to the credential.
+  // Swapping `view.text` in for `r.at` relies on DecodedView's equal-length,
+  // one-to-one offsets described above.
+  const opening = view && s[a] === IN_VALUE && view.text[a] === '"' && /[:=][ \t]*$/.test(s.slice(m.index, a))
+  if (opening) a++
+  if (takes(r, s, a, b, opening ? view.text : s)) out.push({ start: a, end: b, kind: r.kind, by: 'rule' })
 }
 
 /** The values r finds in s; `lower` is lowerASCII(s), made once for all the rules. */
-export function ruleSpans(r: Rule, s: string, lower: () => string): Found[] {
+export function ruleSpans(r: Rule, s: string, lower: () => string, view?: DecodedView): Found[] {
   if (r.markers && !r.markers.some((m) => s.includes(m))) return []
   const out: Found[] = []
   if (r.fold) {
@@ -86,13 +99,13 @@ export function ruleSpans(r: Rule, s: string, lower: () => string): Found[] {
           tried.add(from)
           r.re.lastIndex = from
           const m = r.re.exec(s) as Indexed | null
-          if (m) push(r, s, m, out)
+          if (m) push(r, s, m, out, view)
         }
       }
       return out
     }
   }
-  for (const m of s.matchAll(r.re)) push(r, s, m as Indexed, out)
+  for (const m of s.matchAll(r.re)) push(r, s, m as Indexed, out, view)
   return out
 }
 
@@ -117,17 +130,18 @@ const VALUE_CH = /[A-Za-z0-9_\-./+=~!@#%^&*]/
  * its code units is in the text as written.
  */
 export interface DecodedView {
-  /** The text as the tool will get it: what a value known from before and a cookie are read in. */
+  /** The text as the tool will get it, equal in UTF-16 length and position to `match`. */
   text: string
   /**
    * `text` with a quote or a backslash an escape wrote read as a character a
    * value holds (`~`) where the escape is followed by one, so a value with a
    * quote inside it is read whole instead of ending there. What the rules
    * are read in. The quote that closes a quoted value is followed by no
-   * value's character and stays as it is.
+   * value's character and stays as it is. Substitutions are one code unit each,
+   * so every offset names the same position in `text` and `match`.
    */
   match: string
-  /** at[i]: where text[i] starts in the raw text; at[text.length] is the raw text's length. */
+  /** at[i] maps either view's offset to raw text, strictly increasing through the raw length at the end. */
   at: Int32Array
 }
 
