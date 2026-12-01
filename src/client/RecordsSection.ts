@@ -29,7 +29,7 @@ import type { MaskRecord } from '../records.ts'
 import type { Key, T } from './locales.ts'
 import { failureText, fetchRecords, type ClientCtx } from './rpc.ts'
 import { RecordHead, RecordRow, SummaryRow } from './StatsParts.ts'
-import { firstPageStale, jumpTarget, pageCount, pageOfRow, pageQuery, type QueryState, type Range } from './view.ts'
+import { firstPageStale, jumpTarget, pageCount, pageHasRows, pageOfRow, pageQuery, type QueryState, type Range } from './view.ts'
 
 /** The events the filter narrows by. */
 const EVENTS = [
@@ -109,6 +109,8 @@ export function RecordsSection(props: {
   const [open, setOpen] = useState<string | null>(null)
   const live = useRef<AbortController | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  /** The newest record a query that matched nothing has already asked again for. */
+  const askedFor = useRef<number | undefined>(undefined)
 
   const failed = useCallback(
     (message: string): void => {
@@ -206,6 +208,7 @@ export function RecordsSection(props: {
   useEffect(() => {
     live.current?.abort()
     if (timer.current) clearTimeout(timer.current)
+    askedFor.current = undefined
     setOpen(null)
     setPage(0)
     setJump('')
@@ -225,6 +228,23 @@ export function RecordsSection(props: {
       if (timer.current) clearTimeout(timer.current)
     }
   }, [recordOn, range, event, props.sessionId, props.reloadKey, start])
+
+  /**
+   * A range that matched nothing is the one case where a new record can be
+   * picked up without sending the reader elsewhere: the card refreshes its own
+   * numbers every so often, and the table asks again instead of sitting on
+   * 「正在读取记录…」 until someone happens to press refresh (docs/adr/0039).
+   */
+  useEffect(() => {
+    if (!recordOn || state === null || state.status !== 'ready' || state.matched !== 0) return
+    const top = recent[0]?.key
+    if (top === undefined || top === askedFor.current) return
+    askedFor.current = top
+    live.current?.abort()
+    const ac = new AbortController()
+    live.current = ac
+    start(ac.signal)
+  }, [recordOn, state, recent, start])
 
   /** A scan that ran out of its slice goes on; the page shows what it has once it answers. */
   const resume = (queryId: string): void => {
@@ -261,7 +281,7 @@ export function RecordsSection(props: {
   const totalPages = recordOn ? (state?.status === 'ready' ? pageCount(state.matched, size) : undefined) : memoryPages
   const hasNext = recordOn ? state?.snapshotId !== undefined && (page + 1) * size < state.matched : page + 1 < memoryPages
   // the snapshot is known but this page is not in hand: it is being read, not missing
-  const pageMissing = recordOn && state?.snapshotId !== undefined && pages[page] === undefined
+  const pageMissing = recordOn && state?.snapshotId !== undefined && pageHasRows(page, size, state.matched) && pages[page] === undefined
 
   /**
    * A size is a way of reading the same rows, not a new query: keep the first

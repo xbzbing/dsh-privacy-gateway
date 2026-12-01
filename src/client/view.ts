@@ -486,6 +486,15 @@ export function firstPageStale(shown: number, matched: number, size: number): bo
 }
 
 /**
+ * Whether a page starts inside the rows a snapshot matched: a range with no
+ * match has no page to read, and asking for one would leave the list saying it
+ * is reading a page that does not exist (docs/adr/0039).
+ */
+export function pageHasRows(page: number, size: number, matched: number): boolean {
+  return page >= 0 && size > 0 && page * size < matched
+}
+
+/**
  * The page a typed number names, counted from 0 as the list counts: `empty`
  * when nothing was typed, which is not the same as a number out of range, and
  * `out-of-range` when it is not one of the pages the list knows.

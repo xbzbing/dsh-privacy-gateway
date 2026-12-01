@@ -21,6 +21,7 @@ import {
   jumpTarget,
   namesOf,
   pageCount,
+  pageHasRows,
   pageOfRow,
   pageQuery,
   placeKey,
@@ -145,6 +146,19 @@ test('the first page is asked for again only when it was cut at another size', (
   assert.equal(firstPageStale(5, 5, 20), false, 'every row there is, at a smaller range')
   assert.equal(firstPageStale(50, 100, 20), true, 'cut at the older 50 a page')
   assert.equal(firstPageStale(5, 100, 20), true, 'short of the rows the range has')
+})
+
+test('a page exists only while it starts inside the rows the snapshot matched', () => {
+  // an empty range has no page at all: the list must say so rather than read one
+  assert.equal(pageHasRows(0, 20, 0), false)
+  assert.equal(pageHasRows(0, 20, 1), true)
+  assert.equal(pageHasRows(0, 20, 20), true)
+  // a page past the last row is not a page the list is still reading
+  assert.equal(pageHasRows(1, 20, 20), false)
+  assert.equal(pageHasRows(1, 20, 21), true)
+  assert.equal(pageHasRows(2, 20, 41), true)
+  assert.equal(pageHasRows(2, 20, 40), false)
+  assert.equal(pageHasRows(-1, 20, 40), false)
 })
 
 test('a typed page is a page, a blank box is not, and neither is one out of range', () => {
