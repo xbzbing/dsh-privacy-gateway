@@ -436,13 +436,16 @@ export function RecordsSection(props: {
             h(Input, {
               value: jump,
               inputMode: 'numeric',
+              pattern: '[0-9]*',
+              autoComplete: 'off',
               className: 'pgw-pager__jump-input',
               'aria-label': t('page.jumpAria'),
               title: totalPages === undefined ? t('page.jumpDisabled') : t('page.jumpAria'),
               placeholder: String(page + 1),
               disabled: totalPages === undefined,
               onChange: (e: ChangeEvent<HTMLInputElement>) => {
-                setJump(e.target.value)
+                // digits only: the page number is a whole number, and a pasted "第 2 页" must not become one
+                setJump(e.target.value.replace(/\D/g, '').slice(0, 6))
                 setJumpError(null)
               },
               onKeyDown: (e: KeyboardEvent<HTMLInputElement>) => {
