@@ -480,6 +480,9 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
       gateway?.dispose()
       gateway = undefined
       installedMode = undefined
+      // the queries hold open day files across slices, and a remount keeps no
+      // page of them: let them go now rather than at the next collection
+      queries.dispose()
       // Handing back the promise lets a shutdown (and the tests) wait for the
       // last records to reach the day file instead of racing the write.
       return records.close()

@@ -15,7 +15,7 @@
  *   by file and line, and a row is only shown after its line is read again and
  *   its fingerprint matches, so a rewritten file cannot hand out another row.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { open, type FileHandle } from 'node:fs/promises'
 
 import { dayOf, decodeRecord, type LoadedRecord, type MaskRecord } from './records.ts'
@@ -55,7 +55,7 @@ export type QueryMode = QueryStart | { mode: 'poll' | 'resume' | 'partial' | 'ca
 
 /** One matched request, as the list shows it. */
 export interface QuerySummary {
-  /** Where the row sits, for the detail call; never a session id. */
+  /** Where the row sits, and in which query, for the detail call; never a session id. */
   ref: string
   /** The record's own key, when it has one; a legacy row may not. */
   key?: number
@@ -229,6 +229,21 @@ function printOf(line: string): string {
   return createHash('sha256').update(line).digest('hex').slice(0, 16)
 }
 
+/**
+ * The ref the next row of this build gets: the build it came from and its place
+ * in it. A ref names one row for as long as the host holds the snapshots it
+ * belongs to, so a page kept from one query cannot be opened as the row of
+ * another that happens to sit at the same place (docs/adr/0039).
+ */
+function nextRef(build: Build): string {
+  return `${build.id}:r${build.rows.length}`
+}
+
+/** An option the caller gave, or the default when it is not a usable number; a count of nothing is one. */
+function atLeastOne(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : fallback
+}
+
 /** The events a query narrows by. */
 const EVENTS = new Set(['all', 'anomalies', 'unmapped', 'exfil', 'failed'])
 
@@ -308,6 +323,12 @@ export class QueryEngine {
   readonly #o: Required<Omit<QueryOptions, 'detectionOn'>> & Pick<QueryOptions, 'detectionOn'>
   readonly #builds = new Map<string, Build>()
   readonly #snapshots = new Map<string, Snapshot>()
+  /**
+   * Names this host's queries. A page kept from before a remount or a restart
+   * must not name a row of the new host by accident, so no two hosts share a
+   * query number (docs/adr/0039).
+   */
+  readonly #tag = randomUUID().replace(/-/g, '').slice(0, 6)
   #seq = 0
   #snapSeq = 0
 
@@ -317,8 +338,9 @@ export class QueryEngine {
       sliceMs: options.sliceMs ?? DEFAULT_SLICE_MS,
       maxCandidates: options.maxCandidates ?? DEFAULT_MAX_CANDIDATES,
       maxKeys: options.maxKeys ?? DEFAULT_MAX_KEYS,
-      ttlMs: options.ttlMs ?? DEFAULT_TTL_MS,
-      maxLive: options.maxLive ?? DEFAULT_MAX_LIVE,
+      // a host that holds nothing cannot answer a page it has just published
+      ttlMs: atLeastOne(options.ttlMs, DEFAULT_TTL_MS),
+      maxLive: atLeastOne(options.maxLive, DEFAULT_MAX_LIVE),
       detectionOn: options.detectionOn,
       now: options.now ?? (() => new Date()),
       timeZone: options.timeZone ?? 'Asia/Shanghai',
@@ -334,7 +356,7 @@ export class QueryEngine {
     if (!build) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this query is no longer held' }
     if (mode.mode === 'poll') return this.#state(build)
     if (mode.mode === 'cancel') {
-      this.#builds.delete(build.id)
+      this.#drop(build.id)
       return { status: 'error', code: 'UNSUPPORTED_CAPABILITY', message: 'cancelled' }
     }
     if (mode.mode === 'partial') return this.#publish(build, true)
@@ -343,8 +365,15 @@ export class QueryEngine {
 
   /** Drops what is waiting and stops; records already published stay until they expire. */
   dispose(): void {
-    for (const build of this.#builds.values()) void build.handle?.close().catch(() => {})
-    this.#builds.clear()
+    for (const id of [...this.#builds.keys()]) this.#drop(id)
+  }
+
+  /** Drops one build, closing the file it held across slices. */
+  #drop(id: string): void {
+    const build = this.#builds.get(id)
+    if (build === undefined) return
+    this.#builds.delete(id)
+    void build.handle?.close().catch(() => {})
   }
 
   #state(build: Build): QueryReply {
@@ -377,7 +406,7 @@ export class QueryEngine {
     if (this.#o.store.loaded) await this.#o.store.loaded
     this.#trim()
     const files = (await this.#o.store.dayFiles()).filter((d) => d >= req.from && d < req.to)
-    const id = `q${++this.#seq}`
+    const id = `q${this.#tag}-${++this.#seq}`
     const build: Build = {
       id,
       req: { ...req, limit },
@@ -404,7 +433,7 @@ export class QueryEngine {
       build.matched++
       build.unmapped += row.unmapped
       build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
-      const ref = `r${build.rows.length}`
+      const ref = nextRef(build)
       build.rows.push({ day: dayOf(new Date(row.time)), offset: -1, print: '', ref, summary: summaryOf(row, ref), live: row })
     }
     if (build.rows.length > this.#o.maxCandidates) {
@@ -509,7 +538,7 @@ export class QueryEngine {
     build.matched++
     build.unmapped += row.unmapped
     build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
-    const ref = `r${build.rows.length}`
+    const ref = nextRef(build)
     build.rows.push({ day, offset, print: printOf(line), ref, summary: summaryOf(row, ref) })
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.pop()
@@ -578,7 +607,7 @@ export class QueryEngine {
       expiresAt: page.expiresAt,
     })
     if (partial) build.page = this.#cut(id, page, build.req.limit ?? DEFAULT_LIMIT)
-    else this.#builds.delete(build.id)
+    else this.#drop(build.id)
     this.#trim()
     // The first page comes with the answer; the rest is asked for by cursor.
     return { status: page.coverage.scan === 'ready' ? 'ready' : 'partial', page: this.#cut(id, page, build.req.limit ?? DEFAULT_LIMIT), ...(partial ? { queryId: build.id } : {}) }
@@ -586,13 +615,14 @@ export class QueryEngine {
 
   /** The page a snapshot answers with, from where the last one stopped. */
   #cut(id: string, page: QueryPage, limit: number): QueryPage {
-    const all = this.#snapshots.get(id)
-    if (!all) return page
-    const items = all.rows.slice(0, limit)
+    // a snapshot the cap has already dropped still answers with the rows the
+    // build held, cut to the size asked for rather than handed out whole
+    const rows = this.#snapshots.get(id)?.rows ?? page.items
+    const items = rows.slice(0, limit)
     return {
       ...page,
       items,
-      ...(all.rows.length > items.length ? { nextCursor: this.#cursor(id, items.length) } : {}),
+      ...(rows.length > items.length ? { nextCursor: this.#cursor(id, items.length) } : {}),
     }
   }
 
@@ -660,7 +690,8 @@ export class QueryEngine {
   /**
    * The row a ref names, read again from its file and only if the line is the
    * one the snapshot was built from. A rewritten or truncated file answers
-   * RECORD_UNAVAILABLE rather than another row (docs/adr/0039).
+   * RECORD_UNAVAILABLE rather than another row (docs/adr/0039). The ref names
+   * its own build (`nextRef`), so no other query's snapshot can answer for it.
    */
   async detail(ref: string): Promise<{ row: LoadedRecord; key?: number } | { code: QueryErrorCode; message: string }> {
     for (const snap of this.#snapshots.values()) {
@@ -686,20 +717,31 @@ export class QueryEngine {
     return { code: 'RECORD_UNAVAILABLE', message: 'this record is no longer held' }
   }
 
-  /** Drops what is past its time or over the cap; the newest build is kept. */
+  /** Drops what is past its time or over the cap: the oldest idle build first, then the snapshot read least recently. */
   #trim(): void {
     const cutoff = this.#o.now().getTime() - this.#o.ttlMs
     for (const [id, snap] of this.#snapshots) if (Date.parse(snap.expiresAt) < cutoff || Date.parse(snap.expiresAt) <= this.#o.now().getTime()) this.#snapshots.delete(id)
+    // A build that waits to be resumed goes first; only when none is left does
+    // a snapshot go, or a reader who keeps querying would pile one snapshot
+    // after another. The one to go is the one whose expiry comes first: a page
+    // read renews its snapshot, so the reader's own list outlives the ones
+    // nobody is looking at (docs/adr/0039).
     while (this.#builds.size + this.#snapshots.size > this.#o.maxLive) {
-      const oldest = this.#builds.keys().next()
-      if (oldest.done) break
-      this.#builds.delete(oldest.value)
+      const oldestBuild = this.#builds.keys().next()
+      if (!oldestBuild.done) {
+        this.#drop(oldestBuild.value)
+        continue
+      }
+      let leastRead: Snapshot | undefined
+      for (const snap of this.#snapshots.values()) if (leastRead === undefined || snap.expiresAt < leastRead.expiresAt) leastRead = snap
+      if (leastRead === undefined) break
+      this.#snapshots.delete(leastRead.id)
     }
   }
 
   #expire(): void {
     const now = this.#o.now().getTime()
     for (const [id, snap] of this.#snapshots) if (Date.parse(snap.expiresAt) <= now) this.#snapshots.delete(id)
-    for (const [id, build] of this.#builds) if (build.done) this.#builds.delete(id)
+    for (const [id, build] of this.#builds) if (build.done) this.#drop(id)
   }
 }

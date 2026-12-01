@@ -1,5 +1,6 @@
 /** The host's `privacyGateway/*` methods, through the shared `/api` channel. */
 import type { MaskRecord } from '../records.ts'
+import type { QueryMode } from '../query.ts'
 import type { Overview, ProviderEntry } from '../remote.ts'
 import type { Key, T } from './locales.ts'
 import { readOverview, readQuery, readRecordDetail, type QueryState } from './view.ts'
@@ -108,7 +109,7 @@ function providerEntry(p: unknown): ProviderEntry[] {
 }
 
 /** One history query, by its mode (docs/adr/0039); never throws. */
-export function fetchRecords(ctx: ClientCtx, mode: Record<string, unknown>, signal?: AbortSignal): Promise<Result<QueryState>> {
+export function fetchRecords(ctx: ClientCtx, mode: QueryMode, signal?: AbortSignal): Promise<Result<QueryState>> {
   return call(ctx, 'records', mode, readQuery, signal)
 }
 

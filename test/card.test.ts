@@ -15,11 +15,14 @@ import {
   filterValues,
   FINDER_NAMES,
   finderHintKey,
+  firstPageStale,
   KIND_NAMES,
   kindHintKey,
+  jumpTarget,
   namesOf,
   pageCount,
   pageOfRow,
+  pageQuery,
   placeKey,
   placeLabel,
   quiet,
@@ -125,6 +128,34 @@ test('pages are counted at the size in hand, and a page a reader names stays wit
   assert.equal(pageOfRow(20, 20), 1)
   // a reader on page 4 of 20 (rows 60–79) who asks for 50 stays on the row they were reading
   assert.equal(pageOfRow(60, 50), 1)
+})
+
+test('the list asks for a page by the row it starts at, at the size in hand', () => {
+  // page 0 is row 0, and every page after it starts a page of rows further on
+  assert.deepEqual(pageQuery('s1-2', 0, 20), { mode: 'page', snapshotId: 's1-2', index: 0, limit: 20 })
+  assert.deepEqual(pageQuery('s1-2', 3, 20), { mode: 'page', snapshotId: 's1-2', index: 60, limit: 20 })
+  // a size change keeps the row the reader was on, so the page and its index move together
+  assert.deepEqual(pageQuery('s1-2', 1, 50), { mode: 'page', snapshotId: 's1-2', index: 50, limit: 50 })
+  // the host reads the same request: no field is lost or renamed on the way
+  assert.deepEqual(parseMode(pageQuery('s1-2', 3, 20)), { mode: 'page', snapshotId: 's1-2', index: 60, limit: 20 })
+})
+
+test('the first page is asked for again only when it was cut at another size', () => {
+  assert.equal(firstPageStale(20, 100, 20), false, 'a full page at the size in hand')
+  assert.equal(firstPageStale(5, 5, 20), false, 'every row there is, at a smaller range')
+  assert.equal(firstPageStale(50, 100, 20), true, 'cut at the older 50 a page')
+  assert.equal(firstPageStale(5, 100, 20), true, 'short of the rows the range has')
+})
+
+test('a typed page is a page, a blank box is not, and neither is one out of range', () => {
+  assert.deepEqual(jumpTarget('3', 5), { page: 2 })
+  assert.deepEqual(jumpTarget(' 1 ', 5), { page: 0 })
+  assert.equal(jumpTarget('', 5), 'empty', 'an empty box says what is missing')
+  assert.equal(jumpTarget('   ', 5), 'empty')
+  assert.equal(jumpTarget('0', 5), 'out-of-range')
+  assert.equal(jumpTarget('6', 5), 'out-of-range')
+  assert.equal(jumpTarget('two', 5), 'out-of-range')
+  assert.equal(jumpTarget('3', undefined), 'out-of-range', 'no known page count means no jump')
 })
 
 test('a page the host answers names the snapshot the list jumps within', () => {

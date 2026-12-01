@@ -136,7 +136,8 @@ test('a page takes the size asked for, and a cursor keeps the size the snapshot 
     if (then.status !== 'ready' && then.status !== 'partial') return
     // the cursor names a row, and the snapshot keeps its own page size
     assert.equal(then.page.items.length, 2)
-    assert.equal(then.page.items[0]?.ref, 'r2')
+    // a ref names its build and its place, so a page of another query cannot claim it
+    assert.match(then.page.items[0]?.ref ?? '', /^q[0-9a-f]{6}-\d+:r2$/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -235,6 +236,8 @@ test('a published page is frozen while the scan goes on', async () => {
     assert.ok(reply.status === 'ready' || reply.status === 'partial')
     if (reply.status !== 'ready' && reply.status !== 'partial') return
     assert.notEqual(reply.page.snapshotId, held, 'a finished scan is a new snapshot')
+    // the same row keeps its ref: the build is what names a row, not the snapshot
+    assert.equal(reply.page.items[0]?.ref, part.page.items[0]?.ref, 'one row keeps one ref across the two snapshots of a query')
     const again = await run(q, { mode: 'page', cursor: '' })
     assert.ok(again.status === 'error', 'an empty cursor is refused')
     const kept = await q.detail(part.page.items[0]?.ref ?? '')
@@ -297,6 +300,7 @@ test('a mode that names the wrong fields is refused', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
 test('a busy range keeps summaries rather than records, and stops with a reason when it cannot hold them all', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
   try {
@@ -331,6 +335,184 @@ test('a busy range keeps summaries rather than records, and stops with a reason 
       cursor = next.page.nextCursor
     }
     assert.equal(seen.length, 6, 'every row is reachable a page at a time')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a ref of one query never opens a row of another at the same place', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    // both rows live in memory, so a ref answers with the row itself and the
+    // test reads which of the two it is
+    const s = store(dir, 10)
+    s.add(row({ session: 's1', title: 'one' }))
+    s.add(row({ session: 's2', title: 'two' }))
+    await s.flush()
+    const q = engine(s)
+    const one = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', session: 's1' })
+    const two = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', session: 's2' })
+    assert.ok(one.status === 'ready' || one.status === 'partial', JSON.stringify(one))
+    assert.ok(two.status === 'ready' || two.status === 'partial', JSON.stringify(two))
+    if (one.status !== 'ready' && one.status !== 'partial') return
+    if (two.status !== 'ready' && two.status !== 'partial') return
+    const a = one.page.items[0]?.ref ?? ''
+    const b = two.page.items[0]?.ref ?? ''
+    assert.notEqual(a, b, 'two snapshots never name a row the same way')
+    const openA = await q.detail(a)
+    const openB = await q.detail(b)
+    assert.ok('row' in openA && 'row' in openB)
+    if (!('row' in openA) || !('row' in openB)) return
+    assert.equal(openA.row.session, 's1')
+    assert.equal(openB.row.session, 's2')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a ref from before a remount opens nothing in the new host', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    s.add(row({ session: 's1', title: 'one' }))
+    await s.flush()
+    const before = await run(engine(s), { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(before.status === 'ready' || before.status === 'partial', JSON.stringify(before))
+    if (before.status !== 'ready' && before.status !== 'partial') return
+    const old = before.page.items[0]?.ref ?? ''
+    // a remount builds a new engine over the same files: its first query must
+    // not answer for the row the old page still holds
+    const after = engine(s)
+    const now = await run(after, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(now.status === 'ready' || now.status === 'partial', JSON.stringify(now))
+    if (now.status !== 'ready' && now.status !== 'partial') return
+    assert.notEqual(now.page.items[0]?.ref, old)
+    const opened = await after.detail(old)
+    assert.ok('code' in opened && opened.code === 'RECORD_UNAVAILABLE', JSON.stringify(opened))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the live cap counts snapshots, so a reader who keeps querying does not pile them up', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    s.add(row({ title: 'one' }))
+    await s.flush()
+    // a long life, so only the cap can drop the first snapshot
+    const q = engine(s, { maxLive: 1, ttlMs: 3_600_000 })
+    const one = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    const two = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(one.status === 'ready' || one.status === 'partial', JSON.stringify(one))
+    assert.ok(two.status === 'ready' || two.status === 'partial', JSON.stringify(two))
+    if (one.status !== 'ready' && one.status !== 'partial') return
+    if (two.status !== 'ready' && two.status !== 'partial') return
+    assert.notEqual(one.page.snapshotId, two.page.snapshotId)
+    const dropped = await run(q, { mode: 'page', snapshotId: one.page.snapshotId, index: 0 })
+    assert.ok(dropped.status === 'error' && dropped.code === 'CURSOR_EXPIRED', JSON.stringify(dropped))
+    const kept = await run(q, { mode: 'page', snapshotId: two.page.snapshotId, index: 0 })
+    assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the cap drops a waiting build before a snapshot a reader holds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 50)
+    for (let i = 0; i < 20; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    // a slice of no time leaves every scan paused, so a build keeps waiting
+    const q = engine(s, { sliceMs: 0, maxLive: 2 })
+    const asked = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 5 })
+    assert.ok(asked.status === 'paused', JSON.stringify(asked))
+    if (asked.status !== 'paused') return
+    const part = await run(q, { mode: 'partial', queryId: asked.queryId })
+    assert.ok(part.status === 'partial')
+    if (part.status !== 'partial') return
+    // one build waits and one snapshot is held, so the next queries are over the cap
+    await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 5 })
+    await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 5 })
+    const resume = await run(q, { mode: 'resume', queryId: asked.queryId })
+    assert.ok(resume.status === 'error' && resume.code === 'CURSOR_EXPIRED', JSON.stringify(resume))
+    // the snapshot the reader may still be looking at is kept
+    const kept = await run(q, { mode: 'page', snapshotId: part.page.snapshotId, index: 0 })
+    assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the cap drops the snapshot nobody has read lately, not the one just published', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    s.add(row({ title: 'one' }))
+    await s.flush()
+    // a clock the test moves: an expiry only tells one snapshot from another if time passes
+    let clock = Date.parse('2026-12-01T00:00:00Z')
+    const q = engine(s, { maxLive: 2, ttlMs: 3_600_000, now: () => new Date(clock) })
+    const a = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    clock += 1000
+    const b = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(a.status === 'ready' || a.status === 'partial', JSON.stringify(a))
+    assert.ok(b.status === 'ready' || b.status === 'partial', JSON.stringify(b))
+    if (a.status !== 'ready' && a.status !== 'partial') return
+    if (b.status !== 'ready' && b.status !== 'partial') return
+    // the reader opens A again: its expiry now comes after B's
+    clock += 1000
+    const seen = await run(q, { mode: 'page', snapshotId: a.page.snapshotId, index: 0 })
+    assert.ok(seen.status === 'ready' || seen.status === 'partial', JSON.stringify(seen))
+    // a third snapshot puts the cap over: the one read least recently goes
+    clock += 1000
+    const c = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(c.status === 'ready' || c.status === 'partial', JSON.stringify(c))
+    const gone = await run(q, { mode: 'page', snapshotId: b.page.snapshotId, index: 0 })
+    assert.ok(gone.status === 'error' && gone.code === 'CURSOR_EXPIRED', JSON.stringify(gone))
+    const kept = await run(q, { mode: 'page', snapshotId: a.page.snapshotId, index: 0 })
+    assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a cap of zero still holds the page it just published', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    for (let i = 0; i < 3; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    // a host that holds nothing could not answer the page it just published,
+    // so a count of nothing reads as one rather than as none
+    const clock = Date.parse('2026-12-01T00:00:00Z')
+    const q = engine(s, { maxLive: 0, ttlMs: 0, now: () => new Date(clock) })
+    const reply = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status !== 'ready' && reply.status !== 'partial') return
+    assert.equal(reply.page.items.length, 2, 'the page keeps the size asked for')
+    assert.notEqual(reply.page.nextCursor, undefined)
+    const next = await run(q, { mode: 'page', snapshotId: reply.page.snapshotId, index: 2, limit: 2 })
+    assert.ok(next.status === 'ready' || next.status === 'partial', JSON.stringify(next))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a query that names no page size gets the list default of 20', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 30)
+    for (let i = 0; i < 25; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    const q = engine(s)
+    const reply = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status !== 'ready' && reply.status !== 'partial') return
+    assert.equal(reply.page.items.length, 20)
+    assert.equal(reply.page.matchedRequests, 25)
+    assert.notEqual(reply.page.nextCursor, undefined, 'the rows past the first page are reachable')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
