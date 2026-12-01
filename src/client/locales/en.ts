@@ -290,6 +290,7 @@ export const en: Record<Key, string> = {
   'page.jumpDisabled': 'The page count is unknown until the scan finishes',
   'page.jump': 'Go',
   'page.jumpInvalid': 'Out of range: this list has {pages} pages',
+  'page.jumpEmpty': 'Type the page number first',
   'page.retry': 'Run the query again',
   'query.tooMany': 'Too many records match this range: it exceeds what one scan holds, so the scan stopped halfway and has no rows to show. Narrow the range (today / 7 days) or pick another kind.',
   'query.pausedHint': 'The scan paused at a time-slice boundary; press “Continue scan” to read on.',

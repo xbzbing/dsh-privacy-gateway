@@ -317,6 +317,11 @@ export function RecordsSection(props: {
   /** The page the reader typed, if it is one this list has; otherwise say why not. */
   const jumpTo = (): void => {
     const raw = jump.trim()
+    // An empty box is not out of range: say what is missing before judging the number.
+    if (raw === '') {
+      setJumpError(t('page.jumpEmpty'))
+      return
+    }
     const n = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
     if (totalPages === undefined || !Number.isSafeInteger(n) || n < 1 || n > totalPages) {
       setJumpError(t('page.jumpInvalid', { pages: totalPages ?? 1 }))

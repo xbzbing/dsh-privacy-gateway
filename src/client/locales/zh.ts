@@ -288,6 +288,7 @@ export const zh = {
   'page.jumpDisabled': '总页数未知，扫描完成后才能跳页',
   'page.jump': '跳转',
   'page.jumpInvalid': '页码超出范围（共 {pages} 页）',
+  'page.jumpEmpty': '先输入页码',
   'page.retry': '重新查询',
   'query.tooMany': '这个范围里匹配的记录太多，超过一次扫描能保留的上限，扫描停在半路，所以没有可显示的行；缩小范围（今日 / 7 天）或换一个类型再看。',
   'query.pausedHint': '扫描暂停在时间片边界，点「继续扫描」接着读。',
