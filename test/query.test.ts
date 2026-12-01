@@ -499,3 +499,21 @@ test('a cap of zero still holds the page it just published', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('a query that names no page size gets the list default of 20', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 30)
+    for (let i = 0; i < 25; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    const q = engine(s)
+    const reply = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status !== 'ready' && reply.status !== 'partial') return
+    assert.equal(reply.page.items.length, 20)
+    assert.equal(reply.page.matchedRequests, 25)
+    assert.notEqual(reply.page.nextCursor, undefined, 'the rows past the first page are reachable')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
