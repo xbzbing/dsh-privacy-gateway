@@ -89,6 +89,26 @@ test('vendor-key kinds and actions agree between plain text and escaped tool cod
   }
 })
 
+test('a Unicode-escaped opening quote keeps its syntax and the kind of plain text', () => {
+  const backslash = String.fromCharCode(92)
+  const quote = `${backslash}u0022`
+  const relativeRaw = `{"command":"tokens=${quote}${TOKENS}${quote}"}`
+  const relative = setup().masker.maskText(relativeRaw, true)
+  assert.equal(relative.n, 0)
+  assert.equal(relative.text, relativeRaw)
+
+  const secretRaw = `{"command":"password=${quote}${API_KEY}${quote}"}`
+  const secret = setup().masker.maskText(secretRaw, true)
+  const plain = setup().masker.maskText(`password="${API_KEY}"`)
+  assert.equal(secret.n, 1)
+  assert.equal(secret.hits[0]?.kind, 'API_KEY')
+  assert.equal(secret.hits[0]?.kind, plain.hits[0]?.kind)
+  assert.equal(JSON.parse(secret.text).command.startsWith('password="'), true)
+  assert.equal(JSON.parse(secret.text).command.endsWith('"'), true)
+  assert.equal(secret.text.includes(quote), true)
+  assert.ok(!secret.text.includes(API_KEY))
+})
+
 test('slash credentials and vendor keys still mask; words and known values override file exclusions', () => {
   for (const shape of [false, true]) {
     const { masker, table } = setup(shape)

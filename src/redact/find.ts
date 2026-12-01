@@ -46,7 +46,13 @@ export function lowerASCII(s: string): string {
  */
 export const MIN_SECRET_CHARS = 8
 
-/** Whether r's value s[a:b] is one it masks: nothing it may not touch beside it, and its checks pass. */
+/**
+ * Whether r's value at s[a:b] is one it masks: nothing it may not touch
+ * beside it, and its checks pass. The span and the value checks (length,
+ * template, algorithm, `r.ok`) read `s`, the rule view; only `r.at` reads
+ * `context`, the decoded text. The two views are equal in length and position,
+ * so an offset in one names the same place in the other.
+ */
 function takes(r: Rule, s: string, a: number, b: number, context: string): boolean {
   if (b <= a) return false
   if (r.bound && ((a > 0 && r.bound.includes(s[a - 1] as string)) || (b < s.length && r.bound.includes(s[b] as string)))) return false
@@ -68,6 +74,8 @@ function push(r: Rule, s: string, m: Indexed, out: Found[], view?: DecodedView):
   const b = g ? g[1] : m.index + m[0].length
   // Only a quote directly after an assignment separator opens a named value.
   // A quote after the JSON string's own opening quote belongs to the credential.
+  // Swapping `view.text` in for `r.at` relies on DecodedView's equal-length,
+  // one-to-one offsets described above.
   const opening = view && s[a] === IN_VALUE && view.text[a] === '"' && /[:=][ \t]*$/.test(s.slice(m.index, a))
   if (opening) a++
   if (takes(r, s, a, b, opening ? view.text : s)) out.push({ start: a, end: b, kind: r.kind, by: 'rule' })
