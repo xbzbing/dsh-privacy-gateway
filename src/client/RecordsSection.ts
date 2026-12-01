@@ -269,8 +269,9 @@ export function RecordsSection(props: {
   const pageMissing = recordOn && state?.snapshotId !== undefined && pages[page] === undefined
 
   /**
-   * A size is a way of reading the same rows, not a new query: keep the row the
-   * reader is looking at and take the page it now falls on (docs/adr/0039).
+   * A size is a way of reading the same rows, not a new query: keep the first
+   * row of the page in hand and take the page it falls on at the new size, so
+   * the reader is not sent elsewhere by a change of size (docs/adr/0039).
    */
   const changeSize = (next: number): void => {
     if (next === size) return
@@ -299,13 +300,15 @@ export function RecordsSection(props: {
       setPage(to)
       return
     }
+    // A page in hand answers at once, but a request still in flight would land
+    // after it and take the list back to the page it asked for.
+    live.current?.abort()
     if (pages[to] !== undefined) {
       setPage(to)
       return
     }
     const snapshotId = state?.snapshotId
     if (snapshotId === undefined) return
-    live.current?.abort()
     const ac = new AbortController()
     live.current = ac
     load(snapshotId, to, size, ac.signal)
