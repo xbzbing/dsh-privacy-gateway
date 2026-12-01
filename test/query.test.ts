@@ -393,3 +393,109 @@ test('a ref from before a remount opens nothing in the new host', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('the live cap counts snapshots, so a reader who keeps querying does not pile them up', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    s.add(row({ title: 'one' }))
+    await s.flush()
+    // a long life, so only the cap can drop the first snapshot
+    const q = engine(s, { maxLive: 1, ttlMs: 3_600_000 })
+    const one = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    const two = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(one.status === 'ready' || one.status === 'partial', JSON.stringify(one))
+    assert.ok(two.status === 'ready' || two.status === 'partial', JSON.stringify(two))
+    if (one.status !== 'ready' && one.status !== 'partial') return
+    if (two.status !== 'ready' && two.status !== 'partial') return
+    assert.notEqual(one.page.snapshotId, two.page.snapshotId)
+    const dropped = await run(q, { mode: 'page', snapshotId: one.page.snapshotId, index: 0 })
+    assert.ok(dropped.status === 'error' && dropped.code === 'CURSOR_EXPIRED', JSON.stringify(dropped))
+    const kept = await run(q, { mode: 'page', snapshotId: two.page.snapshotId, index: 0 })
+    assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the cap drops a waiting build before a snapshot a reader holds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 50)
+    for (let i = 0; i < 20; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    // a slice of no time leaves every scan paused, so a build keeps waiting
+    const q = engine(s, { sliceMs: 0, maxLive: 2 })
+    const asked = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 5 })
+    assert.ok(asked.status === 'paused', JSON.stringify(asked))
+    if (asked.status !== 'paused') return
+    const part = await run(q, { mode: 'partial', queryId: asked.queryId })
+    assert.ok(part.status === 'partial')
+    if (part.status !== 'partial') return
+    // one build waits and one snapshot is held, so the next queries are over the cap
+    await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 5 })
+    await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 5 })
+    const resume = await run(q, { mode: 'resume', queryId: asked.queryId })
+    assert.ok(resume.status === 'error' && resume.code === 'CURSOR_EXPIRED', JSON.stringify(resume))
+    // the snapshot the reader may still be looking at is kept
+    const kept = await run(q, { mode: 'page', snapshotId: part.page.snapshotId, index: 0 })
+    assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the cap drops the snapshot nobody has read lately, not the one just published', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    s.add(row({ title: 'one' }))
+    await s.flush()
+    // a clock the test moves: an expiry only tells one snapshot from another if time passes
+    let clock = Date.parse('2026-12-01T00:00:00Z')
+    const q = engine(s, { maxLive: 2, ttlMs: 3_600_000, now: () => new Date(clock) })
+    const a = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    clock += 1000
+    const b = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(a.status === 'ready' || a.status === 'partial', JSON.stringify(a))
+    assert.ok(b.status === 'ready' || b.status === 'partial', JSON.stringify(b))
+    if (a.status !== 'ready' && a.status !== 'partial') return
+    if (b.status !== 'ready' && b.status !== 'partial') return
+    // the reader opens A again: its expiry now comes after B's
+    clock += 1000
+    const seen = await run(q, { mode: 'page', snapshotId: a.page.snapshotId, index: 0 })
+    assert.ok(seen.status === 'ready' || seen.status === 'partial', JSON.stringify(seen))
+    // a third snapshot puts the cap over: the one read least recently goes
+    clock += 1000
+    const c = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(c.status === 'ready' || c.status === 'partial', JSON.stringify(c))
+    const gone = await run(q, { mode: 'page', snapshotId: b.page.snapshotId, index: 0 })
+    assert.ok(gone.status === 'error' && gone.code === 'CURSOR_EXPIRED', JSON.stringify(gone))
+    const kept = await run(q, { mode: 'page', snapshotId: a.page.snapshotId, index: 0 })
+    assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a cap of zero still holds the page it just published', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    for (let i = 0; i < 3; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    // a host that holds nothing could not answer the page it just published,
+    // so a count of nothing reads as one rather than as none
+    const clock = Date.parse('2026-12-01T00:00:00Z')
+    const q = engine(s, { maxLive: 0, ttlMs: 0, now: () => new Date(clock) })
+    const reply = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status !== 'ready' && reply.status !== 'partial') return
+    assert.equal(reply.page.items.length, 2, 'the page keeps the size asked for')
+    assert.notEqual(reply.page.nextCursor, undefined)
+    const next = await run(q, { mode: 'page', snapshotId: reply.page.snapshotId, index: 2, limit: 2 })
+    assert.ok(next.status === 'ready' || next.status === 'partial', JSON.stringify(next))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

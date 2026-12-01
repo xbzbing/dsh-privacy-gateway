@@ -239,6 +239,11 @@ function nextRef(build: Build): string {
   return `${build.id}:r${build.rows.length}`
 }
 
+/** An option the caller gave, or the default when it is not a usable number; a count of nothing is one. */
+function atLeastOne(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : fallback
+}
+
 /** The events a query narrows by. */
 const EVENTS = new Set(['all', 'anomalies', 'unmapped', 'exfil', 'failed'])
 
@@ -333,8 +338,9 @@ export class QueryEngine {
       sliceMs: options.sliceMs ?? DEFAULT_SLICE_MS,
       maxCandidates: options.maxCandidates ?? DEFAULT_MAX_CANDIDATES,
       maxKeys: options.maxKeys ?? DEFAULT_MAX_KEYS,
-      ttlMs: options.ttlMs ?? DEFAULT_TTL_MS,
-      maxLive: options.maxLive ?? DEFAULT_MAX_LIVE,
+      // a host that holds nothing cannot answer a page it has just published
+      ttlMs: atLeastOne(options.ttlMs, DEFAULT_TTL_MS),
+      maxLive: atLeastOne(options.maxLive, DEFAULT_MAX_LIVE),
       detectionOn: options.detectionOn,
       now: options.now ?? (() => new Date()),
       timeZone: options.timeZone ?? 'Asia/Shanghai',
@@ -609,13 +615,14 @@ export class QueryEngine {
 
   /** The page a snapshot answers with, from where the last one stopped. */
   #cut(id: string, page: QueryPage, limit: number): QueryPage {
-    const all = this.#snapshots.get(id)
-    if (!all) return page
-    const items = all.rows.slice(0, limit)
+    // a snapshot the cap has already dropped still answers with the rows the
+    // build held, cut to the size asked for rather than handed out whole
+    const rows = this.#snapshots.get(id)?.rows ?? page.items
+    const items = rows.slice(0, limit)
     return {
       ...page,
       items,
-      ...(all.rows.length > items.length ? { nextCursor: this.#cursor(id, items.length) } : {}),
+      ...(rows.length > items.length ? { nextCursor: this.#cursor(id, items.length) } : {}),
     }
   }
 
@@ -710,22 +717,25 @@ export class QueryEngine {
     return { code: 'RECORD_UNAVAILABLE', message: 'this record is no longer held' }
   }
 
-  /** Drops what is past its time or over the cap: a waiting build first, then an old snapshot. */
+  /** Drops what is past its time or over the cap: the oldest idle build first, then the snapshot read least recently. */
   #trim(): void {
     const cutoff = this.#o.now().getTime() - this.#o.ttlMs
     for (const [id, snap] of this.#snapshots) if (Date.parse(snap.expiresAt) < cutoff || Date.parse(snap.expiresAt) <= this.#o.now().getTime()) this.#snapshots.delete(id)
     // A build that waits to be resumed goes first; only when none is left does
-    // the oldest snapshot go, or a reader who keeps querying would pile one
-    // snapshot after another (docs/adr/0039).
+    // a snapshot go, or a reader who keeps querying would pile one snapshot
+    // after another. The one to go is the one whose expiry comes first: a page
+    // read renews its snapshot, so the reader's own list outlives the ones
+    // nobody is looking at (docs/adr/0039).
     while (this.#builds.size + this.#snapshots.size > this.#o.maxLive) {
       const oldestBuild = this.#builds.keys().next()
       if (!oldestBuild.done) {
         this.#drop(oldestBuild.value)
         continue
       }
-      const oldestSnapshot = this.#snapshots.keys().next()
-      if (oldestSnapshot.done) break
-      this.#snapshots.delete(oldestSnapshot.value)
+      let leastRead: Snapshot | undefined
+      for (const snap of this.#snapshots.values()) if (leastRead === undefined || snap.expiresAt < leastRead.expiresAt) leastRead = snap
+      if (leastRead === undefined) break
+      this.#snapshots.delete(leastRead.id)
     }
   }
 
