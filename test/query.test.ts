@@ -136,7 +136,8 @@ test('a page takes the size asked for, and a cursor keeps the size the snapshot 
     if (then.status !== 'ready' && then.status !== 'partial') return
     // the cursor names a row, and the snapshot keeps its own page size
     assert.equal(then.page.items.length, 2)
-    assert.equal(then.page.items[0]?.ref, 'r2')
+    // a ref names its build and its place, so a page of another query cannot claim it
+    assert.match(then.page.items[0]?.ref ?? '', /^q[0-9a-f]{6}-\d+:r2$/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -235,6 +236,8 @@ test('a published page is frozen while the scan goes on', async () => {
     assert.ok(reply.status === 'ready' || reply.status === 'partial')
     if (reply.status !== 'ready' && reply.status !== 'partial') return
     assert.notEqual(reply.page.snapshotId, held, 'a finished scan is a new snapshot')
+    // the same row keeps its ref: the build is what names a row, not the snapshot
+    assert.equal(reply.page.items[0]?.ref, part.page.items[0]?.ref, 'one row keeps one ref across the two snapshots of a query')
     const again = await run(q, { mode: 'page', cursor: '' })
     assert.ok(again.status === 'error', 'an empty cursor is refused')
     const kept = await q.detail(part.page.items[0]?.ref ?? '')
@@ -297,6 +300,7 @@ test('a mode that names the wrong fields is refused', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
 test('a busy range keeps summaries rather than records, and stops with a reason when it cannot hold them all', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
   try {
@@ -331,6 +335,60 @@ test('a busy range keeps summaries rather than records, and stops with a reason 
       cursor = next.page.nextCursor
     }
     assert.equal(seen.length, 6, 'every row is reachable a page at a time')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a ref of one query never opens a row of another at the same place', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    // both rows live in memory, so a ref answers with the row itself and the
+    // test reads which of the two it is
+    const s = store(dir, 10)
+    s.add(row({ session: 's1', title: 'one' }))
+    s.add(row({ session: 's2', title: 'two' }))
+    await s.flush()
+    const q = engine(s)
+    const one = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', session: 's1' })
+    const two = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', session: 's2' })
+    assert.ok(one.status === 'ready' || one.status === 'partial', JSON.stringify(one))
+    assert.ok(two.status === 'ready' || two.status === 'partial', JSON.stringify(two))
+    if (one.status !== 'ready' && one.status !== 'partial') return
+    if (two.status !== 'ready' && two.status !== 'partial') return
+    const a = one.page.items[0]?.ref ?? ''
+    const b = two.page.items[0]?.ref ?? ''
+    assert.notEqual(a, b, 'two snapshots never name a row the same way')
+    const openA = await q.detail(a)
+    const openB = await q.detail(b)
+    assert.ok('row' in openA && 'row' in openB)
+    if (!('row' in openA) || !('row' in openB)) return
+    assert.equal(openA.row.session, 's1')
+    assert.equal(openB.row.session, 's2')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a ref from before a remount opens nothing in the new host', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    s.add(row({ session: 's1', title: 'one' }))
+    await s.flush()
+    const before = await run(engine(s), { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(before.status === 'ready' || before.status === 'partial', JSON.stringify(before))
+    if (before.status !== 'ready' && before.status !== 'partial') return
+    const old = before.page.items[0]?.ref ?? ''
+    // a remount builds a new engine over the same files: its first query must
+    // not answer for the row the old page still holds
+    const after = engine(s)
+    const now = await run(after, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(now.status === 'ready' || now.status === 'partial', JSON.stringify(now))
+    if (now.status !== 'ready' && now.status !== 'partial') return
+    assert.notEqual(now.page.items[0]?.ref, old)
+    const opened = await after.detail(old)
+    assert.ok('code' in opened && opened.code === 'RECORD_UNAVAILABLE', JSON.stringify(opened))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
