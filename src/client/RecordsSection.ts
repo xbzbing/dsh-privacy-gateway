@@ -5,12 +5,16 @@
  * range goes to the disk query, which reaches records the memory no longer
  * holds; with recording off only the memory's latest records are left. The
  * event filter narrows either source.
+ *
+ * A page is a page: a published snapshot answers the same rows a page at a
+ * time, and the client keeps the cursors it has already fetched, so moving back
+ * costs nothing and moving on asks for the next cursor of the same snapshot.
  */
-import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
-import type { QueryEvent } from '../query.ts'
+import type { QueryEvent, QuerySummary } from '../query.ts'
 import type { MaskRecord } from '../records.ts'
 import type { Key, T } from './locales.ts'
 import { failureText, fetchRecords, type ClientCtx } from './rpc.ts'
@@ -26,10 +30,10 @@ const EVENTS = [
   { value: 'failed', label: 'query.event.failed' },
 ] as const
 
-/** How many memory records one step of 「加载更多」 adds. */
-const MEMORY_STEP = 10
-/** How many rows the query hands out at a time. */
+/** How many rows one page of the query holds. */
 const PAGE = 50
+/** How many memory records one page holds: they are already in hand, so pages are small. */
+const MEMORY_PAGE = 10
 
 /** The first day of the range, as the day files are named. */
 function firstDay(range: Range): string {
@@ -57,6 +61,12 @@ function matches(r: MaskRecord, event: QueryEvent): boolean {
   return r.failed === true
 }
 
+/** One page of the query, kept so a page already read is not asked for again. */
+interface Page {
+  items: QuerySummary[]
+  nextCursor?: string
+}
+
 export function RecordsSection(props: {
   ctx: ClientCtx
   t: T
@@ -76,33 +86,66 @@ export function RecordsSection(props: {
   const { ctx, t, range, recent, recordOn } = props
   const [event, setEvent] = useState<QueryEvent>('all')
   const [state, setState] = useState<QueryState | null>(null)
+  const [pages, setPages] = useState<Page[]>([])
+  const [page, setPage] = useState(0)
   const [open, setOpen] = useState<string | null>(null)
-  const [more, setMore] = useState(MEMORY_STEP)
   const live = useRef<AbortController | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
-  const run = useCallback(
-    (mode: Record<string, unknown>, signal: AbortSignal): void => {
-      void fetchRecords(ctx, mode, signal).then((r) => {
+  const failed = useCallback(
+    (message: string): void => {
+      setState({ status: 'error', items: [], matched: 0, unmapped: 0, risk: 0, coverage: { storage: 'disk', scan: 'partial', reasons: [], detection: 'unknown' }, message })
+      setPages([])
+    },
+    [],
+  )
+
+  /** A build that is still going asks again on its own; a paused one waits for the reader. */
+  const poll = useCallback(
+    (queryId: string, signal: AbortSignal): void => {
+      timer.current = setTimeout(() => {
+        void fetchRecords(ctx, { mode: 'poll', queryId }, signal).then((again) => {
+          if (signal.aborted) return
+          if (!again.ok) return
+          setState(again.value)
+          const first: Page = { items: again.value.items, ...(again.value.nextCursor ? { nextCursor: again.value.nextCursor } : {}) }
+          setPages((was) => (was.length > 1 ? was : [first]))
+          const v = again.value
+          if (v.status === 'building' && v.retryMs !== undefined) poll(queryId, signal)
+        })
+      }, 200)
+    },
+    [ctx],
+  )
+
+  const start = useCallback(
+    (signal: AbortSignal): void => {
+      void fetchRecords(
+        ctx,
+        {
+          mode: 'start',
+          from: firstDay(range),
+          to: dayAfterToday(),
+          event,
+          limit: PAGE,
+          ...(props.sessionId ? { session: props.sessionId } : {}),
+        },
+        signal,
+      ).then((r) => {
         if (signal.aborted) return
         if (!r.ok) {
-          setState({ status: 'error', items: [], matched: 0, unmapped: 0, risk: 0, coverage: { storage: 'disk', scan: 'partial', reasons: [], detection: 'unknown' }, message: failureText(r.failure, t) })
+          failed(failureText(r.failure, t))
           return
         }
-        setState(r.value)
-        // a build that is still going asks again on its own; one that ran out of
-        // its slice waits for the reader to ask for the next one
-        if (r.value.status === 'building' && r.value.retryMs !== undefined) {
-          timer.current = setTimeout(() => {
-            void fetchRecords(ctx, { mode: 'poll', queryId: r.value.queryId }, signal).then((again) => {
-              if (signal.aborted || !again.ok) return
-              setState(again.value)
-            })
-          }, r.value.retryMs)
-        }
+        const v = r.value
+        setState(v)
+        setPages(v.items.length > 0 ? [{ items: v.items, ...(v.nextCursor ? { nextCursor: v.nextCursor } : {}) }] : [])
+        setPage(0)
+        setOpen(null)
+        if (v.status === 'building' && v.queryId !== undefined) poll(v.queryId, signal)
       })
     },
-    [ctx, t],
+    [ctx, t, range, event, props.sessionId, failed, poll],
   )
 
   // a new range, filter, session or refresh is a new query: the old one is dropped
@@ -110,44 +153,86 @@ export function RecordsSection(props: {
     live.current?.abort()
     if (timer.current) clearTimeout(timer.current)
     setOpen(null)
-    setMore(MEMORY_STEP)
+    setPage(0)
     if (!recordOn) {
       setState(null)
+      setPages([])
       return
     }
     const ac = new AbortController()
     live.current = ac
-    run(
-      {
-        mode: 'start',
-        from: firstDay(range),
-        to: dayAfterToday(),
-        event,
-        limit: PAGE,
-        ...(props.sessionId ? { session: props.sessionId } : {}),
-      },
-      ac.signal,
-    )
+    start(ac.signal)
     return () => {
       ac.abort()
       if (timer.current) clearTimeout(timer.current)
     }
-  }, [range, event, recordOn, props.sessionId, props.reloadKey, run])
+  }, [recordOn, range, event, props.sessionId, props.reloadKey, start])
 
-  const again = (mode: Record<string, unknown>): void => {
+  /** A scan that ran out of its slice goes on; the page shows what it has once it answers. */
+  const resume = (queryId: string): void => {
     live.current?.abort()
-    // a build that was still paging would otherwise answer over this one
     if (timer.current) clearTimeout(timer.current)
     const ac = new AbortController()
     live.current = ac
-    run(mode, ac.signal)
+    void fetchRecords(ctx, { mode: 'resume', queryId }, ac.signal).then((r) => {
+      if (ac.signal.aborted) return
+      if (!r.ok) {
+        failed(failureText(r.failure, t))
+        return
+      }
+      const v = r.value
+      setState(v)
+      setPages(v.items.length > 0 ? [{ items: v.items, ...(v.nextCursor ? { nextCursor: v.nextCursor } : {}) }] : [])
+      setPage(0)
+      setOpen(null)
+      if (v.status === 'building' && v.queryId !== undefined) poll(v.queryId, ac.signal)
+    })
+  }
+
+  /** The next page of the same snapshot: it is asked for once, by cursor, and kept. */
+  const go = (to: number): void => {
+    if (to < 0) return
+    setOpen(null)
+    if (!recordOn) {
+      setPage(to)
+      return
+    }
+    if (pages[to] !== undefined) {
+      setPage(to)
+      return
+    }
+    const cursor = pages[to - 1]?.nextCursor
+    if (to < 1 || cursor === undefined) return
+    live.current?.abort()
+    const ac = new AbortController()
+    live.current = ac
+    void fetchRecords(ctx, { mode: 'page', cursor }, ac.signal).then((r) => {
+      if (ac.signal.aborted) return
+      if (!r.ok) {
+        failed(failureText(r.failure, t))
+        return
+      }
+      const v = r.value
+      setState(v)
+      setPages((was) => {
+        const next = [...was]
+        next[to] = { items: v.items, ...(v.nextCursor ? { nextCursor: v.nextCursor } : {}) }
+        return next
+      })
+      setPage(to)
+    })
   }
 
   const toggle = (id: string): void => setOpen((was) => (was === id ? null : id))
 
   const memory = recent.filter((r) => matches(r, event))
-  const disk = state?.items ?? []
-  const rows = recordOn ? disk : memory.slice(0, more)
+  const memoryPages = Math.max(1, Math.ceil(memory.length / MEMORY_PAGE))
+  const diskRows = pages[page]?.items ?? []
+  const memoryRows = memory.slice(page * MEMORY_PAGE, page * MEMORY_PAGE + MEMORY_PAGE)
+  const rows = recordOn ? diskRows.length : memoryRows.length
+  // a complete scan knows how many pages it has; a scan that is still going does not
+  const totalPages = recordOn ? (state?.status === 'ready' ? Math.max(1, Math.ceil(state.matched / PAGE)) : undefined) : memoryPages
+  const hasNext = recordOn ? pages[page]?.nextCursor !== undefined || pages.length > page + 1 : page < memoryPages - 1
   const coverage = state?.coverage
   const status = (): string => {
     if (!recordOn) return t('recent.count', { n: memory.length })
@@ -161,18 +246,18 @@ export function RecordsSection(props: {
     if (coverage?.scan === 'partial') parts.push(t('query.partial'))
     return parts.join(' · ')
   }
-  // one way to read further, whichever source the rows came from
-  const nextCursor = recordOn && (state?.status === 'ready' || state?.status === 'partial') ? state.nextCursor : undefined
-  const footer =
-    nextCursor !== undefined
-      ? (): void => again({ mode: 'page', cursor: nextCursor })
-      : !recordOn && memory.length > more
-        ? (): void => setMore((n) => n + MEMORY_STEP)
-        : undefined
   const emptyNode = props.empty ?? h('div', { className: 'pgw-empty pgw-empty--block' }, t('query.empty'))
-  // a scan that is still going says so above; the empty state waits until there
-  // is an answer, or the diagram would flash between the first and the last slice
-  const settled = !recordOn || (state !== null && state.status !== 'building')
+  // What an empty table means depends on why it is empty: a scan that stopped at
+  // its cap has rows, it just refused to hold them all.
+  const stopped = recordOn && state?.status === 'paused' ? state : undefined
+  const nothing =
+    stopped !== undefined
+      ? h('div', { className: 'pgw-empty pgw-empty--block' }, t(stopped.canResume ? 'query.pausedHint' : 'query.tooMany'))
+      : recordOn && state !== null && state.status === 'error'
+        ? null
+        : !recordOn || (state !== null && state.status !== 'building')
+          ? emptyNode
+          : null
 
   return h(
     'div',
@@ -194,14 +279,12 @@ export function RecordsSection(props: {
       ),
     ),
     h('div', { className: 'pgw-meta', role: 'status' }, status()),
-    state?.status === 'paused' && state.canResume
-      ? h(Button, { variant: 'ghost', size: 'sm', onClick: () => again({ mode: 'resume', queryId: state.queryId }) }, t('query.resume'))
+    stopped?.canResume && stopped.queryId !== undefined
+      ? h(Button, { variant: 'ghost', size: 'sm', onClick: () => resume(stopped.queryId as string) }, t('query.resume'))
       : null,
     coverage?.detection === 'off' ? h('div', { className: 'pgw-meta' }, t('query.detectionOff')) : null,
-    rows.length === 0
-      ? settled
-        ? emptyNode
-        : null
+    rows === 0
+      ? nothing
       : h(
           'div',
           { className: 'pgw-recs' },
@@ -211,10 +294,19 @@ export function RecordsSection(props: {
             'ul',
             { className: 'pgw-recs__list', 'aria-label': t('query.title') },
             recordOn
-              ? disk.map((s) => h(SummaryRow, { key: s.ref, ctx, t, s, open: open === s.ref, toggle: () => toggle(s.ref), viewable: props.viewable }))
-              : memory.slice(0, more).map((r) => h(RecordRow, { key: r.key, ctx, t, r, open: open === String(r.key), toggle: () => toggle(String(r.key)), viewable: props.viewable.has(r.key) })),
+              ? diskRows.map((s) => h(SummaryRow, { key: s.ref, ctx, t, s, open: open === s.ref, toggle: () => toggle(s.ref), viewable: props.viewable }))
+              : memoryRows.map((r) => h(RecordRow, { key: r.key, ctx, t, r, open: open === String(r.key), toggle: () => toggle(String(r.key)), viewable: props.viewable.has(r.key) })),
           ),
         ),
-    footer !== undefined ? h(Button, { variant: 'ghost', size: 'sm', onClick: footer }, t('query.more')) : null,
+    rows > 0
+      ? h(
+          'div',
+          { className: 'pgw-pager' },
+          h(Button, { variant: 'ghost', size: 'sm', disabled: page === 0, onClick: () => go(0) }, t('page.first')),
+          h(Button, { variant: 'ghost', size: 'sm', disabled: page === 0, 'aria-label': t('page.prev'), title: t('page.prev'), onClick: () => go(page - 1) }, h(IconChevronLeftOutlineRegular, { size: 14 })),
+          h('span', { className: 'pgw-meta pgw-pager__at' }, totalPages !== undefined ? t('page.at', { page: page + 1, pages: totalPages }) : t('page.no', { page: page + 1 })),
+          h(Button, { variant: 'ghost', size: 'sm', disabled: !hasNext, 'aria-label': t('page.next'), title: t('page.next'), onClick: () => go(page + 1) }, h(IconChevronRightOutlineRegular, { size: 14 })),
+        )
+      : null,
   )
 }

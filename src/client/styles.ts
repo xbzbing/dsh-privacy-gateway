@@ -114,6 +114,8 @@ const CSS = `
 .pgw-recs-block{display:flex;flex-direction:column;gap:6px;margin-top:10px}
 .pgw-recs__head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .pgw-recs__controls{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.pgw-pager{display:flex;align-items:center;justify-content:flex-end;gap:2px;margin-top:4px}
+.pgw-pager__at{min-width:56px;text-align:center;font-variant-numeric:tabular-nums}
 @media (max-width:640px){.pgw-rec{grid-template-columns:16px 64px minmax(0,1fr) 56px 56px}.pgw-rec__from,.pgw-rec__step{display:none}.pgw-rec--head>:nth-child(3),.pgw-rec--head>:nth-child(5){display:none}}
 .pgw-cfg{display:flex;flex-direction:column;gap:12px;container-type:inline-size}
 .pgw-cfg__folds{display:flex;flex-direction:column;gap:8px}

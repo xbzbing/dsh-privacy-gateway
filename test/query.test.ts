@@ -188,3 +188,41 @@ test('a mode that names the wrong fields is refused', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+test('a busy range keeps summaries rather than records, and stops with a reason when it cannot hold them all', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 1)
+    for (let i = 0; i < 6; i++) s.add(row({ n: i + 1 }))
+    await s.flush()
+    // the cap is a count of what the page needs, so a small one still stops the scan
+    const capped = await run(engine(s, { maxCandidates: 3 }), { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(capped.status === 'paused', JSON.stringify(capped))
+    if (capped.status !== 'paused') return
+    assert.equal(capped.canResume, false)
+    assert.equal(capped.reason, 'too-many-matches')
+
+    const q = engine(s)
+    let reply = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status !== 'ready' && reply.status !== 'partial') return
+    assert.equal(reply.page.matchedRequests, 6)
+    // a summary, not the record with its values and context
+    assert.equal(reply.page.items.length, 2)
+    assert.equal('values' in (reply.page.items[0] as object), false)
+    const seen = reply.page.items.map((i) => i.key)
+    let cursor = reply.page.nextCursor
+    while (cursor !== undefined) {
+      const next = await run(q, { mode: 'page', cursor })
+      assert.ok(next.status === 'ready' || next.status === 'partial', JSON.stringify(next))
+      if (next.status !== 'ready' && next.status !== 'partial') return
+      for (const item of next.page.items) {
+        assert.equal('values' in (item as object), false)
+        seen.push(item.key)
+      }
+      cursor = next.page.nextCursor
+    }
+    assert.equal(seen.length, 6, 'every row is reachable a page at a time')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

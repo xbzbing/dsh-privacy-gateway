@@ -117,7 +117,7 @@ export interface QueryOptions {
   store: QueryStore
   /** How long one slice may run before it yields; the rest is the next slice. */
   sliceMs?: number
-  /** The most rows one scan keeps; past it the answer is partial. */
+  /** The most rows one scan keeps, as summaries; past it the scan stops and says so. */
   maxCandidates?: number
   /** The most keys one scan remembers, to know which row won. */
   maxKeys?: number
@@ -145,7 +145,14 @@ interface Place {
 
 interface Candidate extends Place {
   ref: string
-  row: LoadedRecord
+  /**
+   * What the page shows. A scan of a busy month keeps tens of thousands of
+   * these, so it keeps the summary rather than the record with its values and
+   * their context; the record is read again when a row is opened (docs/adr/0039).
+   */
+  summary: QuerySummary
+  /** The row itself, only for one this run holds in memory and no file answers for. */
+  live?: LoadedRecord
 }
 
 interface Build {
@@ -194,7 +201,7 @@ interface Snapshot {
 
 /** The default caps; every one of them is a proposal to measure (docs/adr/0039). */
 const DEFAULT_SLICE_MS = 10_000
-const DEFAULT_MAX_CANDIDATES = 5_000
+const DEFAULT_MAX_CANDIDATES = 100_000
 const DEFAULT_MAX_KEYS = 100_000
 const DEFAULT_TTL_MS = 5 * 60_000
 const DEFAULT_MAX_LIVE = 4
@@ -384,7 +391,8 @@ export class QueryEngine {
       build.matched++
       build.unmapped += row.unmapped
       build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
-      build.rows.push({ day: dayOf(new Date(row.time)), offset: -1, print: '', ref: `r${build.rows.length}`, row })
+      const ref = `r${build.rows.length}`
+      build.rows.push({ day: dayOf(new Date(row.time)), offset: -1, print: '', ref, summary: summaryOf(row, ref), live: row })
     }
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.length = this.#o.maxCandidates
@@ -489,7 +497,7 @@ export class QueryEngine {
     build.unmapped += row.unmapped
     build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
     const ref = `r${build.rows.length}`
-    build.rows.push({ day, offset, print: printOf(line), ref, row })
+    build.rows.push({ day, offset, print: printOf(line), ref, summary: summaryOf(row, ref) })
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.pop()
       build.matched--
@@ -509,8 +517,8 @@ export class QueryEngine {
 
   /** The rows in the order the page shows them: by key, then the old rows with none. */
   #ordered(build: Build): Candidate[] {
-    const keyed = build.rows.filter((r) => r.row.key !== undefined).sort((a, b) => (b.row.key as number) - (a.row.key as number))
-    const keyless = build.rows.filter((r) => r.row.key === undefined).sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : b.offset - a.offset))
+    const keyed = build.rows.filter((r) => r.summary.key !== undefined).sort((a, b) => (b.summary.key as number) - (a.summary.key as number))
+    const keyless = build.rows.filter((r) => r.summary.key === undefined).sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : a.offset - b.offset))
     return [...keyed, ...keyless]
   }
 
@@ -519,7 +527,7 @@ export class QueryEngine {
     if (partial && build.page) return { status: 'partial', page: build.page, queryId: build.id }
     const rows = this.#ordered(build)
     const places = new Map<string, Place>()
-    for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.offset < 0 ? { row: row.row } : {}) })
+    for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.live ? { row: row.live } : {}) })
     const reasons: string[] = []
     if (partial || build.stopped !== undefined) reasons.push(build.stopped ?? 'partial')
     const dropped = [...this.#o.store.droppedCounts()].filter(([day]) => day >= (build.req.from as string) && day < (build.req.to as string))
@@ -530,7 +538,7 @@ export class QueryEngine {
     const id = `s${build.id}-${++this.#snapSeq}`
     const page: QueryPage = {
       snapshotId: id,
-      items: rows.map((r) => summaryOf(r.row, r.ref)),
+      items: rows.map((r) => r.summary),
       matchedRequests: rows.length,
       unmappedOccurrences: build.unmapped,
       riskMatches: build.risk,
