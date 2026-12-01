@@ -9,7 +9,7 @@ import { ValueTable } from '../src/redact/known.ts'
 import { Masker } from '../src/redact/mask.ts'
 import { maskStructuredRequest, type WireRequest } from '../src/stream.ts'
 
-// Build fixtures in memory so the surrounding gateway cannot rewrite their literals.
+// Split synthetic fixtures keep complete credential literals out of the source.
 const TOKENS = ['model', 'tokens.txt'].join('/')
 const MODEL = ['model', 'model.int8.onnx'].join('/')
 const SECRET = ['Q7fK2mZx9RtL', '4wVbAb3Cd9'].join('/')
@@ -47,6 +47,45 @@ test('named relative file paths survive text, JSON, YAML and TOML without learni
       assert.deepEqual(result.hits, [])
     }
     assert.equal(table.size, 0)
+  }
+})
+
+test('the English file exemption does not extend to CJK wordings or backslash paths', () => {
+  for (const content of [`密钥为 ${TOKENS}`, `密码：${TOKENS}`, `api_key 为 ${TOKENS}`]) {
+    for (const escaped of [false, true]) {
+      const { masker } = setup()
+      const result = masker.maskText(escaped ? JSON.stringify({ command: content }) : content, escaped)
+      assert.equal(result.n, 1)
+      assert.ok(!result.text.includes(TOKENS))
+    }
+  }
+  const backslash = String.fromCharCode(92)
+  const short = ['models', 'vae.bin'].join(backslash)
+  const long = ['models-v2', 'vae.bin'].join(backslash)
+  assert.equal(fileNameValue(short), false)
+  assert.equal(fileNameValue(long), false)
+  assert.equal(setup().masker.maskText(`tokens="${short}"`).n, 0, 'a path below the named-value threshold need not match')
+  const result = setup().masker.maskText(JSON.stringify({ command: `tokens="${long}"` }), true)
+  assert.equal(result.n, 1)
+  assert.ok(!result.text.includes('models-v2'))
+})
+
+test('vendor-key kinds and actions agree between plain text and escaped tool code', () => {
+  const content = `api_key="${API_KEY}"`
+  for (const shape of [false, true]) {
+    for (const escaped of [false, true]) {
+      for (const action of ['warn', 'block'] as const) {
+        const actions = action === 'warn' ? { API_KEY: 'warn', SECRET: 'block' } as const : { API_KEY: 'block', SECRET: 'warn' } as const
+        const masker = new Masker(randomBytes(32), new ValueTable(5000), { ...OPTIONS, shape, actions })
+        const raw = escaped ? JSON.stringify({ command: content }) : content
+        const result = masker.maskText(raw, escaped)
+        assert.equal(result.hits.length, 1)
+        assert.equal(result.hits[0]?.kind, 'API_KEY')
+        assert.equal(result.hits[0]?.action, action)
+        assert.equal(result.text, raw, 'the request layer applies the recorded action')
+        assert.ok(!JSON.stringify(result.hits).includes(API_KEY))
+      }
+    }
   }
 })
 

@@ -17,12 +17,12 @@ issue #1：ComfyUI 的会话里，agent 用 PowerShell 打印工作流，形如�
 
 ## Decision
 
-- `checks.ts` 新增 `fileNameValue(v)`：值只由文件名允许的字符（字母、数字、`.`、`_`、`-`）组成，且最后一个 `.` 之后是已知的、密钥不会被保存在其中的扩展名时，它不是密钥。扩展名按大类固定写死：
+- `checks.ts` 新增 `fileNameValue(v)`：文件名只由字母、数字、`.`、`_`、`-` 组成，且最后一个 `.` 之后是已知的、密钥不会被保存在其中的扩展名时，英文具名规则不把它当作密钥。允许 `/` 相对目录段的条件见下方补充。扩展名按大类固定写死：
   - 模型权重与运行数据：`safetensors ckpt pt pth bin gguf ggml onnx sft h5 pb tflite mlmodel npz npy pkl msgpack engine plan trt`
   - 压缩包：`zip tar gz tgz bz2 xz zst 7z rar lz4 whl`
   - 图片、音频、视频：`png jpg jpeg webp gif bmp svg ico tif tiff avif heic mp4 mov mkv webm avi m4v wav mp3 flac ogg m4a`
   - 文档与数据：`txt md pdf doc docx xls xlsx ppt pptx csv tsv json jsonl yaml yml xml html toml ini cfg conf log sqlite db parquet`
-- 这个判据放在 `fieldAt` 里，和 `pathValue`、`fileField`、`versionValue` 并列，因此对所有按字段名找值的 SECRET 规则（`password =`、`api_key:`、`"key":`）都生效。
+- 这个判据放在 `fieldAt` 里，和 `pathValue`、`fileField`、`versionValue` 并列，对走 `fieldAt` / `namedAt` 的英文具名 SECRET 规则（`password =`、`api_key:`、`"key":`，以及对应的 YAML/TOML 块）生效，不包括 CJK 写法。
 - 只有「文件名形状 + 已知扩展名」同时成立才放行：`"key": "Qb2vN7kLp4wZ8tR1mX6c.y9d8"` 仍按密钥脱敏。
 
 ## Consequences
@@ -34,7 +34,8 @@ issue #1：ComfyUI 的会话里，agent 用 PowerShell 打印工作流，形如�
 ## 补充：相对文件路径与转义工具参数
 
 - 相对文件路径的目录与文件名属于同一判据。原实现拒绝 `/`，因此模型词表这类相对路径会在 `tokens=` 下被判成 SECRET；已有的 `password=models/vae.bin` 放行说明也未由实现覆盖。
-- `fileNameValue` 允许非空的相对目录段，每段只含字母数字与 `.` `_` `-`；末段仍须有非空文件名和已有 `FILE_EXT` 扩展名。不因出现 `/` 就放行：无扩展名、未知扩展名、空段以及带 `+`、`=` 的不透明凭据不享受这个新增豁免。原有绝对路径与显式 `~/`、`./`、`../` 的规则不变。
+- `fileNameValue` 只允许以 `/` 分隔的非空相对目录段，每段只含字母数字与 `.` `_` `-`；末段仍须有非空文件名和已有 `FILE_EXT` 扩展名。不因出现 `/` 就放行：无扩展名、未知扩展名、空段以及带 `+`、`=` 的不透明凭据不享受这个新增豁免。Windows 反斜杠相对路径不在新增豁免内；原有绝对路径与显式 `~/`、`./`、`../` 的规则不变。
 - 工具参数内紧随赋值分隔符的 JSON 转义起始引号不是值的一部分。规则校验与实际替换采用相同起点；只有规则前缀止于 `:` 或 `=` 时才处理这个引号替身，字段上下文在此使用解码后的实际引号。JSON 字符串自己的开引号之后的字面引号属于凭据内容，不裁掉、不授予文件豁免；其它规则上下文仍用原规则视图。否则纯文本里已被排除的相对路径会因前面多了一个引号替身而在工具参数里再次误判。
-- 这只扩展具名规则的文件判据，不覆盖 `words`、已知值或独立厂商密钥规则，两种拦截层共用。曾被误判并进入值表的路径仍可能以 `known` 命中，本补丁不删除旧映射；重启后重新建立值表才能清除此类旧误判。
+- 这只扩展走 `fieldAt` / `namedAt` 的英文具名规则文件判据，两种拦截层共用；CJK 写法走 `keyAt` 或 CJK 口令规则，不享受此文件判据豁免。不覆盖 `words`、已知值或独立厂商密钥规则。曾被误判并进入值表的路径仍可能以 `known` 命中，本补丁不删除旧映射；重启后重新建立值表才能清除此类旧误判。
+- 转义工具参数的语法开引号被排除后，具名规则与厂商规则可能在相同区间命中，归类按已有顺序选择厂商规则，因而从旧的 `SECRET` 对齐为纯文本的 `API_KEY`。统计和按 kind 配置的 `actions` 将使用对齐后的类别；这不是新动作策略，`API_KEY` 与 `SECRET` 动作不同时需留意配置。
 - 一条未被其它规则识别、却恰好满足完整相对文件路径和已知扩展名的真凭据仍可能放行。这是原文件名取舍的延伸，不是文件存在性检查；不通过放行所有含 `/` 的字符串扩大此边界。占位符协议、回复还原、重入保护和 `unmapped` 语义不变。

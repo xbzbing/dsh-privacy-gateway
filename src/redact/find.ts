@@ -47,7 +47,7 @@ export function lowerASCII(s: string): string {
 export const MIN_SECRET_CHARS = 8
 
 /** Whether r's value s[a:b] is one it masks: nothing it may not touch beside it, and its checks pass. */
-function takes(r: Rule, s: string, a: number, b: number, context = s): boolean {
+function takes(r: Rule, s: string, a: number, b: number, context: string): boolean {
   if (b <= a) return false
   if (r.bound && ((a > 0 && r.bound.includes(s[a - 1] as string)) || (b < s.length && r.bound.includes(s[b] as string)))) return false
   if (r.cat === 'secret') {
@@ -121,17 +121,18 @@ const VALUE_CH = /[A-Za-z0-9_\-./+=~!@#%^&*]/
  * its code units is in the text as written.
  */
 export interface DecodedView {
-  /** The text as the tool will get it: what a value known from before and a cookie are read in. */
+  /** The text as the tool will get it, equal in UTF-16 length and position to `match`. */
   text: string
   /**
    * `text` with a quote or a backslash an escape wrote read as a character a
    * value holds (`~`) where the escape is followed by one, so a value with a
    * quote inside it is read whole instead of ending there. What the rules
    * are read in. The quote that closes a quoted value is followed by no
-   * value's character and stays as it is.
+   * value's character and stays as it is. Substitutions are one code unit each,
+   * so every offset names the same position in `text` and `match`.
    */
   match: string
-  /** at[i]: where text[i] starts in the raw text; at[text.length] is the raw text's length. */
+  /** at[i] maps either view's offset to raw text, strictly increasing through the raw length at the end. */
   at: Int32Array
 }
 
