@@ -56,3 +56,14 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - **按单条请求的内容**：`dispatcher` 更宽。它拿到最终 body，adapter 自己加的字段与键名都能处理；stream 只看得到结构化请求里带文本的字段（DSH 下就是 messages、system、工具定义、`toolHistory`、`stop`），所以实际差别主要在键名。
 
 默认选 `dispatcher` 的理由不是覆盖更全，而是宿主兼容：stream 要把改写过的请求二次派发，prepared call 与 agent-loop 身份不随浅拷贝走（见上文「宿主兼容限制」）。README 的对比表原先还把「接管 `fetch` 后的请求、`node:http` 直连」写进了 stream 的「不覆盖」一栏——那两样恰好是 dispatcher 看不到、stream 看得到的，已改正；配置说明、`/privacy status`、统计卡提示与详情页同步改成上面的表述。
+
+## 更新（2026-12-01，第二次）：按「场景范围」与「单条内容」分层表述
+
+前一条只说了两个维度，落到文案上仍容易被读成「stream 补上了 dispatcher 的盲区」。实际不是：两者是互补，不是接力。核算实现后，表述改成「同一套规则，脱敏时机不同，因此看到的对象不同」：
+
+- **两层共用一套机制**：同一份 `MaskOptions`（`secrets`、`personal`、`words`、`allow`、`actions`、`shape`…）、同一个占位符协议（ADR-0037）、同一张值表与同一份记录。差异不在识别能力，在扫描对象。
+- **`dispatcher` 的扫描对象**：`maskJSON` 在 `#maskable` 放行之后解析最终 body，只处理能识别成模型请求的 JSON（`messages`/`input`/`contents`/`prompt`），所以它看得见 adapter 序列化后新增的字段、最终字符串与键名；看不到 WebSocket、独立 HTTP 客户端、非 JSON body。
+- **`llm/stream` 的扫描对象**：`maskStructuredRequest` 遍历 `messages`、`system`、`tools`、`toolHistory`、`stop` 里的文本字段，所以它不受 adapter 之后用什么传输影响；看不到绕过 `llm/stream` 的调用，也看不到 adapter 序列化后才出现的内容。
+- **因此没有「更全面」的整体结论**：按 DSH 模型调用场景 stream 更宽，按单条请求最终发出的内容 dispatcher 更宽；`maskKeys`、`vendorView` 与记录里的 host 属于「这一层手上有什么」，是次要差异，不再作为选层的主要理由。
+- **`llm/stream` 的 multipart 能力要说准**：它能覆盖 multipart／表单，指序列化之前已支持的文本字段已被替换；文件内容、图片数据与这一层不认识的字段仍不在范围内，不能写成「multipart 一律覆盖」。
+- **当前 DSH 没有统一的最佳拦截点**：要「一次调用只走一遍水瀑、又看得见最终内容」，需要宿主提供可替换 options 的 transform/next 语义，或一个位于 adapter 序列化之后、具体传输之前的统一拦截点；两者当前都没有，所以只能二选一，同时启用两个半会重复脱敏、重复记录、重复还原。这一条已写进 README「工作模式 → 当前 DSH 的限制」与详情页，配置页的拦截层说明同步改成场景范围表述（`white-space: pre-line` 保留分段）。

@@ -148,7 +148,7 @@ const CSS = `
 .pgw-cfg__row--inline{flex-direction:row;align-items:center;justify-content:space-between;gap:24px}
 .pgw-cfg__text{display:flex;flex:1 1 auto;flex-direction:column;gap:4px;min-width:0}
 .pgw-cfg__name{color:var(--dsw-alias-label-primary);font-size:14px;font-weight:400;line-height:20px}
-.pgw-cfg__desc{color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:400;line-height:18px}
+.pgw-cfg__desc{color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:400;line-height:18px;white-space:pre-line}
 .pgw-cfg__foot{margin:0;color:var(--dsw-alias-label-tertiary)}
 .pgw-cfg__desc--error{color:var(--dsw-alias-state-error-primary)}
 .pgw-cfg__control{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%}

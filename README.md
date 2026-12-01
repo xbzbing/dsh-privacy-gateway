@@ -35,7 +35,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 - **记录与统计**：按天落盘的脱敏记录、统计卡、会话「隐私保护」标签页；记录里只有占位符，没有真值。
 - **`/privacy` 命令**：查状态、临时开关、`test` 预览一段文本会怎样发出。
 - **配置热更新**：日常项在插件页上改，下一次调用即生效；脱敏出错时请求不发出。
-- **两种工作模式**：默认的 `dispatcher` 装在 undici 全局 dispatcher 前面，覆盖所有走全局 `fetch()` 的模型请求；实验性的 `stream` 在 `llm/stream` 结构化层脱敏，供代理插件接管 `fetch` 的环境使用，只覆盖经过它的调用，见[工作模式](#工作模式)。
+- **两种工作模式**：`dispatcher`（默认）处理经过全局 `fetch()` 的 JSON 模型请求，在最终请求体上脱敏；`llm/stream` 在 adapter 序列化之前脱敏结构化文本，覆盖经过 DSH `llm/stream` 的调用，不论之后用什么传输方式。两者的场景范围与当前 DSH 的限制见[工作模式](#工作模式)。
 
 ## 原理
 
@@ -58,22 +58,45 @@ flowchart LR
 
 ## 工作模式
 
-网关有两种互斥的工作模式，同一时间只装一种；由配置页的「拦截层」（配置项 `intercept`，也可以在 profile 的 `cordis.patch.yml` 里写）选择，从下一次模型调用起生效，不用重启（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)）。两种模式的覆盖面**不是包含关系**：按调用路径，`stream` 更宽——凡是经过 DSH `llm/stream` 的模型调用都在里面，adapter 之后换哪个 HTTP 客户端都一样；按单条请求的内容，`dispatcher` 更宽——它拿到的是最终 body，adapter 自己加的字段与键名都能处理（DSH 的结构化请求里带文本的字段本来只有 messages、system、工具定义、`toolHistory` 与 `stop`，所以实际差别主要在键名）。默认选 `dispatcher` 不是因为覆盖更全，而是因为它不依赖宿主的 waterfall 语义。
+网关有两种互斥的工作模式，同一时间只装一种；由配置页的「拦截层」（配置项 `intercept`，也可以在 profile 的 `cordis.patch.yml` 里写）选择，从下一次模型调用起生效，不用重启（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)）。
 
-当前生效的是哪一层，配置页折起时的摘要与 `/privacy status` 都会写明，`stream` 下统计卡上另有一个「llm/stream（实验）」标记：
+两层用的是同一套东西：同一份识别规则、同一个占位符协议、同一张值表、同一份记录。区别只有一处——**脱敏发生在哪一步，这一步能看到什么**：
 
-| | `dispatcher`（默认） | `stream`（实验） |
+- **`dispatcher`（默认）**：装在 undici 全局 dispatcher 前面，在 adapter 序列化之后、请求发出之前处理最终请求体。它只处理能被认成模型请求、且能读出内容的 JSON body，看到的是 adapter 最终生成的那份内容——包括 adapter 自己加的字段、最终字符串和 JSON 键名。所以它也能覆盖绕过 `llm/stream`、但仍走全局 `fetch()` 的模型请求。绕过全局 dispatcher 的传输（WebSocket、独立 HTTP 客户端）和非 JSON body（multipart／表单）不在这一层。
+- **`llm/stream`**：挂在 DSH 的 `llm/stream` 瀑布上，在 adapter 序列化之前处理结构化请求里**已支持的文本字段**（DSH 下是 messages、system、工具定义、`toolHistory` 与 `stop`）。所以 adapter 之后用 fetch、WebSocket、`node:http`、multipart 还是别的传输，都不影响这一步已经做完的脱敏。它看不到绕过 `llm/stream` 的调用（插件自己直连厂商 API），也看不到 adapter 序列化之后才新增或改写的内容。
+
+两层不是包含关系，也说不上「谁更全面」——取决于看哪个维度：
+
+| 维度 | 更全面的一层 | 原因 |
 | --- | --- | --- |
-| 拦截位置 | undici 全局 dispatcher，在 adapter 序列化之后改写 HTTP body | `llm/stream` 结构化层，在 adapter 序列化之前改写请求 |
-| 覆盖 | 经过全局 `fetch()` 的模型请求，包括插件提供的 adapter | 经过 DSH `llm/stream` 的模型调用，不论之后用什么 HTTP 客户端：接管了 `fetch` 的转发插件、`node:http` 直连、multipart／表单 body 都在里面 |
-| 看不到 | `node:http` 直连、multipart / 表单 / 非 JSON body、接管了 `fetch` 的转发插件发出去的请求 | 不经过 DSH llm 服务的调用（插件自己直连厂商 API）；最终 body 里 adapter 自己加的字段，以及键名 |
-| `maskKeys` | 生效 | 不生效：这一层看不到 wire JSON 的键 |
-| `vendorView` | 生效 | 不生效，已保留的发出内容副本会被清除 |
-| 记录的 host | 请求实际发往的 host | provider 路由：这一层在 adapter 选端点之前运行 |
-| 回复 | 同一条连接上的 SSE 流与整段 JSON | `llm/stream` 的回复块，在工具执行前还原参数 |
-| 已知限制 | 需要 AsyncLocalStorage 把 provider 带到 dispatcher | 改写过的请求会由本插件重新派发一次：prepared call 与宿主按对象身份标记的 agent-loop 身份不随浅拷贝走 |
+| DSH 模型调用的场景 | `llm/stream` | 只要经过 `llm/stream`，之后换什么传输都覆盖 |
+| 单条请求最终发出的内容 | `dispatcher` | 看得到最终 JSON body，包括 adapter 后加的内容与键名 |
+| 绕过 `llm/stream` 的全局 JSON 请求 | `dispatcher` | 不走 `llm/stream` 但走全局 `fetch()` 的请求仍在范围内 |
+| 非 JSON、或绕过全局 dispatcher 的传输 | `llm/stream` | 它在序列化前工作，不依赖最终 body 的形状 |
 
-默认安装的行为与此前逐字节一致。切到 `stream` 后日志里会有一条一次性的实验能力提示，配置页把 `maskKeys` 与 `vendorView` 两个开关置灰并在原处说明原因（它们在这一层做不到，不想让一个开着的开关看起来正在生效）；把「拦截层」选回 `dispatcher` 即恢复默认覆盖，无需重启。
+剩下的差别是这一层手上有什么，属于次要项：
+
+| | `dispatcher`（默认） | `llm/stream` |
+| --- | --- | --- |
+| 拦截位置 | undici 全局 dispatcher，adapter 序列化之后 | `llm/stream` 结构化层，adapter 序列化之前 |
+| `maskKeys` | 生效：改最终 JSON 的键名 | 不生效：这一层没有最终 body 的键 |
+| `vendorView` | 生效：保留发出的 body | 不生效，已保留的副本会被清除 |
+| 记录的 host | 请求实际发往的 host | provider 路由：这一层在 adapter 选端点之前运行 |
+| 回复还原 | 同一条连接上的 SSE 流与整段 JSON | `llm/stream` 的回复块，在工具执行前还原参数 |
+| 已知限制 | 需要 AsyncLocalStorage 把 provider 带到 dispatcher | 改写过的请求由本插件再调一次 `llm.stream`（见下节） |
+
+### 当前 DSH 的限制
+
+上表最后一行不是本插件的取舍，是宿主契约的缺口：DSH 的 waterfall `next()` 不接受「换过的 options」，所以 `llm/stream` 半改写完只能自己再调一次 `llm.stream(改好的请求)`。代价是：
+
+- 排在本插件之前的 `llm/stream` 监听器会再跑一遍，统计、计费这类插件可能看到同一个调用两次；
+- adapter 与 model 的解析做两次，宿主按对象身份保存的 agent-loop 身份在浅拷贝上丢失。
+
+厂商仍然只收到一个请求：第一次的原始请求从未交给 `next()`，脱敏失败时更是直接不发。
+
+这也是**默认仍是 `dispatcher`** 的原因——不是它覆盖更全，而是它不依赖这套 waterfall 语义。要做到「一次调用只走一遍水瀑、又看得到最终内容」，需要宿主提供可替换 options 的 transform/next 语义，或者一个位于 adapter 序列化之后、具体传输之前的统一拦截点；当前 DSH 两者都没有（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)）。
+
+默认安装的行为与此前逐字节一致。当前生效的是哪一层，配置页折起时的摘要、`/privacy status` 与统计卡都会写明。切到 `llm/stream` 后日志里有一条一次性提示，配置页把 `maskKeys` 与 `vendorView` 两个开关置灰并在原处说明原因（不想让一个开着的开关看起来正在生效）；把「拦截层」选回 `dispatcher` 即恢复默认，无需重启。
 
 两处与 `dispatcher` 相同的处理按同样的理由保留：`stop`（停止序列）和其他文本一样脱敏——不这样的话，一个被识别出来的值会原样发往厂商；代价是被替换的那条停止序列厂商再也匹配不到，日志里为此提示一次。工具调用只以增量到达时，是否补一条 `block-end` 由还原器自己判断（占位符与 `shape` 的同形假 key 都算），不再从参数文本里找下划线。
 
@@ -129,7 +152,7 @@ someone@gmail.com                                                    → EMAIL
 | --- | --- |
 | 模型请求体 | 走全局 `fetch()` 的 POST JSON 请求（数组 `messages`、数组或字符串 `input`、`contents`、字符串 `prompt`）：命中规则的值换成占位符，压缩的先解压（[ADR-0001](docs/adr/0001-intercept-at-undici-global-dispatcher.md)、[ADR-0025](docs/adr/0025-compression-and-upgrades.md)） |
 | 模型回复 | 同一条连接的响应：SSE 流与整段 JSON，跨分片、压缩、`\u27e6` 转义都能还原；`restoreLog` 打开时才写回日志 |
-| `stream` 模式（实验） | 在 adapter 序列化之前脱敏结构化请求，回复在工具执行前还原；覆盖范围比 `dispatcher` 窄，见[工作模式](#工作模式) |
+| `llm/stream` 模式 | 在 adapter 序列化之前脱敏结构化请求里已支持的文本字段，回复在工具执行前还原；调用场景更宽、单条请求的内容更窄，见[工作模式](#工作模式) |
 | 覆盖的 provider | 所有走 `fetch()` 的 adapter，包括插件提供的；`excludeHosts` / `excludeProviders` 可以放行 |
 | 出错时 | 脱敏出错、认不出的 `content-encoding`、模型调用上的 `upgrade` / `CONNECT` 一律不发（[ADR-0005](docs/adr/0005-fail-closed.md)） |
 | 旁路 | 记录、统计和 `overview` 不写已脱敏值的完整原值；`vendorView` 的发出内容副本仍可能含豁免或未命中的敏感原文（[ADR-0008](docs/adr/0008-masking-records.md)、[ADR-0016](docs/adr/0016-vendor-view.md)） |
@@ -144,7 +167,7 @@ someone@gmail.com                                                    → EMAIL
 | 工具结果 | 工具返回后落盘 | **会话日志里是工具输出的原文**；下一次出站才脱敏 |
 | 图片、文件、base64 附件 | 没有规则认它，原样发出 | 截图、扫描件、附件内容会到模型服务；`multipart`、表单、非 JSON body 更是一律原样发出，也不留记录 |
 | `node:http` 直连、worker 线程、独立进程 | 不经过网关 | 这些路径上的请求没有占位符，也没有记录（[ADR-0001](docs/adr/0001-intercept-at-undici-global-dispatcher.md)） |
-| `stream` 模式下绕过 `llm/stream` 的调用 | 不经过网关 | 代理插件接管 `fetch` 之后的请求、`node:http` 直连都没有占位符和记录；`maskKeys` 与「保留发出内容」在这一模式下不生效 |
+| `llm/stream` 模式下绕过 `llm/stream` 的调用 | 不经过网关 | 该模式只装 `llm/stream` 半，dispatcher 半未安装：这类请求没有占位符也没有记录，包括仍走全局 `fetch()` 的 JSON 请求。切回 `dispatcher` 后，其中走全局 `fetch()` 的 JSON 模型请求才会被处理 |
 | 请求头、URL、方法 | 只改 body，以及随之变化的长度与编码头 | `Authorization` 这类头里是 provider 自己的凭据，改了会认证失败；query 参数同样不动 |
 | 别的出站通道 | 不管 | 别的插件自己发消息、写文件、连自己的服务，都不经过它；走 `fetch()` 但不是模型请求的，原样放行 |
 | 已经落盘的历史 | 不改 | 升级前写进日志的内容保持原样 |
@@ -177,7 +200,7 @@ someone@gmail.com                                                    → EMAIL
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `intercept` | `dispatcher` | 工作模式，配置页的「拦截层」：`dispatcher`（默认，装在 undici 全局 dispatcher 前面）或 `stream`（实验，在 `llm/stream` 结构化层脱敏）。切到 `stream` 覆盖变窄：只有经过 `llm/stream` 的调用被脱敏，`maskKeys` 与「保留发出内容」不生效，改写过的请求由本插件重新派发一次；选回 `dispatcher` 即恢复默认（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)） |
+| `intercept` | `dispatcher` | 工作模式，配置页的「拦截层」。两层同一套规则，场景范围不同：`dispatcher`（默认）处理经过全局 undici dispatcher 的 JSON 模型请求，在最终请求体上脱敏；`stream` 处理经过 DSH `llm/stream` 的模型调用，在 adapter 序列化前脱敏已支持的文本字段，因此后续用什么传输都不影响，但看不到最终 body（`maskKeys` 与「保留发出内容」不生效），改写过的请求会再走一遍水瀑。默认选 `dispatcher` 是因为它不依赖宿主的 waterfall 语义（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)、[工作模式](#工作模式)） |
 | `enabled` | `true` | 总开关；关掉后网关仍在，但所有请求原样放行，不还原、不记录 |
 | `secrets` | `true` | 脱敏密钥、令牌、密码、私钥、cookie |
 | `personal` | `false` | 脱敏邮箱、手机号、身份证号、银行卡号 |
@@ -233,7 +256,7 @@ someone@gmail.com                                                    → EMAIL
 - 从 0.1.x 升级上来：默认不再还原，agent 拿到的是占位符。需要旧行为（agent 与日志都拿到真值）时，在配置页打开 `restoreLog`（「会话日志写入真值」）。
 - 会话日志默认是占位符：`restoreLog` 关闭（默认）时，回复里的占位符原样进日志，不会将回复里的占位符还原成真值，agent 拿到的也是占位符；打开后还原发生在日志落盘之前，日志与 agent 都是真值，会话同步、备份、分享、导出带走的也是真值（[ADR-0003](docs/adr/0003-restore-before-session-log.md)）。
 - 压缩的请求先解压再脱敏；`restoreLog` 打开时压缩的回复也先解码再还原，关闭时压缩的回复原样穿过网关、由适配器按 `content-encoding` 自己解压（用 `undici.request` 直连的 adapter 要自己解压，`fetch` 会自动解）。请求里认不出的 `content-encoding` 不发（[ADR-0025](docs/adr/0025-compression-and-upgrades.md)）。模型调用里的 `upgrade` 握手（WebSocket）与 `CONNECT` 隧道也不发：Codex 第一次被拒后回落到 SSE，之后同一会话直接走 SSE；模型调用之外的升级与隧道（别的组件自己的连接）放行，消息不脱敏，每个 host 提示一次（[ADR-0032](docs/adr/0032-upgrade-scoped-to-masked-calls.md)）——这是 fail-closed 往 fail-open 的取舍，代价见 ADR；需要整条链路放行的 host 仍可加进 `excludeHosts`。
-- 工作模式由配置页的「拦截层」（`intercept`，也可直接写进 `cordis.patch.yml`）切换，不用重启；切到 `stream` 后只有经过 `llm/stream` 的调用被脱敏，`maskKeys` 与「保留发出内容」不生效并把这两个开关置灰，日志里会有一条一次性的实验能力提示，`/privacy status`、配置页摘要与统计卡会写明当前层；切回 `dispatcher` 立即恢复默认覆盖。
+- 工作模式由配置页的「拦截层」（`intercept`，也可直接写进 `cordis.patch.yml`）切换，不用重启；切到 `llm/stream` 后只覆盖经过 DSH `llm/stream` 的调用（场景更宽、单条内容更窄），`maskKeys` 与「保留发出内容」不生效并把这两个开关置灰，日志里有一条一次性提示，`/privacy status`、配置页摘要与统计卡会写明当前层；切回 `dispatcher` 立即恢复默认。两者的差别与当前 DSH 的限制见[工作模式](#工作模式)。
 - 脱敏出错时请求不会发出，报错 `dsh-privacy-gateway: masking failed, request not sent`（[ADR-0005](docs/adr/0005-fail-closed.md)）。止血办法是 `/privacy off`，或在插件页停用本插件、把配置 `enabled` 设为 `false`。
 
 ## 开发

@@ -254,7 +254,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
       // The half cannot see the final body and has to call llm.stream again (docs/adr/0040): say so once, in the log the maintainer reads.
       if (!streamWarned) {
         streamWarned = true
-        ctx.logger.warn('dsh-privacy-gateway: intercept=stream: it covers every model call that goes through llm/stream, whatever HTTP client runs afterwards; it never sees the final body, so maskKeys and vendorView do not apply, and a masked request is sent once more through llm.stream (the provider still gets one request); set intercept back to dispatcher for the default')
+        ctx.logger.warn('dsh-privacy-gateway: intercept=stream: supported structured text in DSH llm/stream calls is masked before adapter serialization; later transport and adapter-added content are outside this layer, and a masked request walks the waterfall again (the provider still gets one request); the final-body features maskKeys and vendorView do not apply; set intercept back to dispatcher to mask the final JSON body')
       }
       ctx.logger.info('dsh-privacy-gateway: masking on llm/stream')
       return

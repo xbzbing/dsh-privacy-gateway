@@ -165,7 +165,7 @@ test('/privacy on says the configuration is what keeps masking off', () => {
   assert.match(runPrivacyCommand(face, 'on', 'en').text, /disabled in the configuration/)
   assert.equal(run, true, 'the run switch is on, the config still gates it')
   assert.match(runPrivacyCommand(face, 'status', 'en').text, /Config: masking off/)
-  assert.match(runPrivacyCommand(face, 'status', 'en').text, /Layer: llm\/stream \(every model call through llm\/stream/)
+  assert.match(runPrivacyCommand(face, 'status', 'en').text, /Layer: llm\/stream \(DSH llm\/stream calls; supported structured text is masked before adapter serialization/)
   assert.match(runPrivacyCommand(face, 'off', 'en').text, /already off/)
   assert.equal(run, false, 'off clears the run switch even when the effective state was already off')
 })

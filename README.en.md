@@ -35,7 +35,7 @@ In the default web profile the first install works at once, with no restart of t
 - **Records and statistics**: records written to disk by the day, a statistics card, and the session's 「隐私保护」 (Privacy) tab; a record holds placeholders, never a value.
 - **The `/privacy` command**: status, a temporary on / off, and `test` to preview how a text would go out.
 - **Live configuration**: everyday items are changed on the plugin page and apply from the next call; when masking fails, the request is not sent.
-- **Two working modes**: the default `dispatcher` sits in front of the undici global dispatcher and covers every model request through the global `fetch()`; the experimental `stream` masks at the `llm/stream` structured layer, for environments where a proxy plugin took over `fetch`, and covers only the calls that go through it. See [Working mode](#working-mode).
+- **Two working modes**: `dispatcher` (the default) handles JSON model requests through the global `fetch()` and masks the final request body; `llm/stream` masks structured text before the adapter serializes it, covering every call through DSH `llm/stream` whatever transport runs afterwards. See [Working mode](#working-mode) for what each covers and for the current DSH limitation.
 
 ## How it works
 
@@ -58,22 +58,45 @@ flowchart LR
 
 ## Working mode
 
-The gateway has two exclusive working modes, and only one of them is installed at a time. The configuration page’s “Layer” (config key `intercept`, also writable in the profile’s `cordis.patch.yml`) picks between them, from the next model call on, with no restart ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)). The two modes are not nested: by call path, `stream` is wider — every model call through DSH `llm/stream` is in, whichever HTTP client the adapter uses afterwards; by what one request gives away, `dispatcher` is wider — it gets the final body, so fields the adapter adds and key names are handled too (a DSH structured request carries text only in messages, system, the tool definitions, `toolHistory` and `stop`, so the practical difference is mostly key names). `dispatcher` is the default because it does not depend on the host’s waterfall semantics, not because it covers more.
+The gateway has two exclusive working modes, and only one of them is installed at a time. The configuration page’s “Layer” (config key `intercept`, also writable in the profile’s `cordis.patch.yml`) picks between them, from the next model call on, with no restart ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)).
 
-Both the folded group’s summary on that page and `/privacy status` say which layer is in effect, and on `stream` the statistics card carries an “llm/stream (experimental)” tag:
+Both layers use the same pieces: one set of recognition rules, one placeholder protocol, one value table, one set of records. The only difference is **which step masks, and what that step can see**:
 
-| | `dispatcher` (default) | `stream` (experimental) |
+- **`dispatcher` (the default)**: sits in front of the undici global dispatcher and handles the final request body after the adapter serialized it and before it is sent. It only handles a JSON body that reads as a model request, and what it sees is what the adapter finally produced — fields the adapter added, the final strings, and the JSON key names. That is also why it still covers a model request that bypasses `llm/stream` but goes through the global `fetch()`. Transports that bypass the global dispatcher (WebSocket, an independent HTTP client) and non-JSON bodies (multipart / forms) are outside this layer.
+- **`llm/stream`**: hangs on DSH’s `llm/stream` waterfall and handles the **supported text fields** of the structured request before the adapter serializes it (under DSH: messages, system, the tool definitions, `toolHistory` and `stop`). So whatever transport the adapter uses afterwards — fetch, WebSocket, `node:http`, multipart or anything else — does not undo the masking already done at this step. It does not see calls that bypass `llm/stream` (a plugin reaching the vendor API itself), nor content the adapter adds or rewrites after serialization.
+
+The two are not nested, and neither is “more complete” in general — it depends on the dimension:
+
+| Dimension | The wider layer | Why |
 | --- | --- | --- |
-| Where it intercepts | The undici global dispatcher: it rewrites the HTTP body after the adapter serialized it | The `llm/stream` structured layer: it rewrites the request before the adapter serializes it |
-| Covers | Every model request through the global `fetch()`, adapters provided by plugins included | Every model call through DSH `llm/stream`, whatever HTTP client runs afterwards: a forwarding plugin that took over `fetch`, direct `node:http`, multipart / form bodies are all in |
-| Does not cover | Direct `node:http`, multipart / form / non-JSON bodies, requests sent by a forwarding plugin that took over `fetch` | Calls that do not go through DSH’s llm service (a plugin hitting the vendor API itself); fields the adapter adds to the final body, and key names |
-| `maskKeys` | Applies | Does not apply: this layer never sees the wire JSON's keys |
-| `vendorView` | Applies | Does not apply, and the copies of what was sent are cleared |
+| Scenarios of DSH model calls | `llm/stream` | Anything through `llm/stream` is covered, whatever transport follows |
+| What one request finally sends | `dispatcher` | It sees the final JSON body, fields the adapter added and key names included |
+| Global JSON requests that bypass `llm/stream` | `dispatcher` | Not through `llm/stream`, but through the global `fetch()`, so still in range |
+| Non-JSON transports, or ones that bypass the global dispatcher | `llm/stream` | It works before serialization and does not depend on the final body's shape |
+
+What is left is what each layer has to work with, which matters less:
+
+| | `dispatcher` (default) | `llm/stream` |
+| --- | --- | --- |
+| Where it intercepts | The undici global dispatcher, after the adapter serialized | The `llm/stream` structured layer, before the adapter serializes |
+| `maskKeys` | Applies: it rewrites the final JSON's key names | Does not apply: this layer has no final-body keys |
+| `vendorView` | Applies: it keeps the body as sent | Does not apply, and the copies kept are cleared |
 | The record's host | The host the request went to | The provider route: this layer runs before an adapter picks an endpoint |
 | Reply | SSE streams and whole JSON on the same connection | The reply chunks of `llm/stream`, arguments restored before the tool runs |
-| Known limit | The provider reaches the dispatcher through AsyncLocalStorage | A rewritten request is redispatched once by this plugin: the prepared call and the host's agent-loop identity (marked by object identity) do not follow a shallow copy |
+| Known limit | The provider reaches the dispatcher through AsyncLocalStorage | A rewritten request is sent again through `llm.stream` by this plugin (see below) |
 
-A default install behaves exactly as before. On `stream` the log carries one experimental notice, and the configuration page greys out `maskKeys` and `vendorView` and says there why they cannot work in that layer, so a switch that is on does not look as if it were in effect; pick `dispatcher` in “Layer” again to return to the default coverage, with no restart.
+### The current DSH limitation
+
+That last row is not a trade this plugin made; it is a gap in the host contract. DSH's waterfall `next()` does not accept replaced options, so the `llm/stream` half can only call `llm.stream(the masked request)` itself. The cost:
+
+- every `llm/stream` listener ahead of this plugin runs a second time, so statistics or billing plugins may see the same call twice;
+- the adapter and model resolution run twice, and the agent-loop identity the host keeps by object identity does not survive the shallow copy.
+
+The vendor still receives exactly one request: the original request was never handed to `next()`, and on a masking failure nothing is sent at all.
+
+This is also why **`dispatcher` is still the default** — not because it covers more, but because it does not depend on those waterfall semantics. One pass through the waterfall that still sees the final content needs either a host transform/next that accepts replaced options, or one interception point after adapter serialization and before the transport; current DSH has neither ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)).
+
+A default install behaves exactly as before. Which layer is in effect is stated in the folded group's summary on the configuration page, in `/privacy status` and on the statistics card. On `llm/stream` the log carries one notice, and the configuration page greys out `maskKeys` and `vendorView` and says there why they cannot work in that layer, so a switch that is on does not look as if it were in effect; pick `dispatcher` in “Layer” again to return to the default, with no restart.
 
 Two things are handled the same way as in `dispatcher`, for the same reason: a `stop` sequence is masked like any other text — otherwise a value the gateway recognised would go to the vendor as it is — and the cost is that the vendor no longer matches that sequence, which the log says once. For a tool call that only ever arrives as deltas, whether a `block-end` is synthesized is decided by the restorer itself (a placeholder and a made-up `shape` key both count), not by looking for an underscore in the argument text.
 
@@ -129,7 +152,7 @@ The gateway acts at one point: **the moment a model request leaves**. It does no
 | --- | --- |
 | Model request body | POST JSON requests through the global `fetch()` (array `messages`, array or string `input`, `contents`, string `prompt`): matched values become placeholders, a compressed body is decompressed first ([ADR-0001](docs/adr/0001-intercept-at-undici-global-dispatcher.md), [ADR-0025](docs/adr/0025-compression-and-upgrades.md)) |
 | Model reply | The response on the same connection: SSE streams and whole JSON, restored across chunks, compression and `\u27e6` escapes; written back into the log only with `restoreLog` on |
-| `stream` mode (experimental) | Masks the structured request before the adapter serializes it and restores the reply before a tool runs; a narrower coverage than `dispatcher`, see [Working mode](#working-mode) |
+| `llm/stream` mode | Masks the supported text fields of the structured request before the adapter serializes it and restores the reply before a tool runs; wider by call scenario, narrower by the content of one request, see [Working mode](#working-mode) |
 | Providers | Every adapter that goes through `fetch()`, ones a plugin provides included; `excludeHosts` / `excludeProviders` opt out |
 | On failure | A masking error, an unknown `content-encoding`, or an `upgrade` / `CONNECT` on a model call is not sent ([ADR-0005](docs/adr/0005-fail-closed.md)) |
 | Side channel | Records, statistics and `overview` do not store the complete originals of masked values; the `vendorView` copy can still contain exempt or unmatched sensitive originals ([ADR-0008](docs/adr/0008-masking-records.md), [ADR-0016](docs/adr/0016-vendor-view.md)) |
@@ -144,7 +167,7 @@ In the order a reader is most likely to assume otherwise:
 | Tool results | Written when the tool returns | **The session log holds the tool's output**; masked only on the next request out |
 | Images, files, base64 attachments | No rule recognises them; sent as they are | Screenshots, scans and attachments reach the model service; `multipart`, forms and non-JSON bodies are always sent untouched and leave no record |
 | Direct `node:http`, worker threads, separate processes | Do not pass through the gateway | Those requests get no placeholder and leave no record ([ADR-0001](docs/adr/0001-intercept-at-undici-global-dispatcher.md)) |
-| Calls that bypass `llm/stream` in `stream` mode | Do not pass through the gateway | A request made after a proxy plugin took over `fetch`, and a direct `node:http` call, get no placeholder and leave no record; `maskKeys` and “keep what was sent” do not apply in this mode |
+| Calls that bypass `llm/stream` in `llm/stream` mode | Do not pass through the gateway | That mode installs only the `llm/stream` half, so the dispatcher half is not installed: such requests get no placeholder and leave no record, a global-`fetch()` JSON request included. Pick `dispatcher` again and the global-`fetch()` JSON model requests among them are handled |
 | Headers, URL, method | Only the body is rewritten, with the length and coding headers that follow | `Authorization` carries the provider's own credential and would fail if changed; query parameters are untouched |
 | Other egress | Not handled | A plugin sending its own messages, writing files or reaching its own service does not pass through it; a `fetch()` that is no model request goes as it is |
 | What is already on disk | Not rewritten | Content logged before the upgrade stays as it is |
@@ -179,7 +202,7 @@ The everyday settings can be changed on the Configure page of this plugin's row 
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `intercept` | `dispatcher` | Working mode, the page’s “Layer”: `dispatcher` (default, in front of the undici global dispatcher) or `stream` (experimental, masking at the `llm/stream` structured layer). `stream` narrows the coverage: only calls through `llm/stream` are masked, `maskKeys` and “keep what was sent” do not apply, and a rewritten request is redispatched once by this plugin; pick `dispatcher` to return to the default ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)) |
+| `intercept` | `dispatcher` | Working mode, the page’s “Layer”. Both layers share one set of rules but cover different scenarios: `dispatcher` (default) handles JSON model requests through the global undici dispatcher and masks the final request body; `stream` handles model calls through DSH `llm/stream` and masks the supported text fields before the adapter serializes them, so the transport that follows does not matter, but it never sees the final body (`maskKeys` and “keep what was sent” do not apply) and a rewritten request walks the waterfall again. `dispatcher` is the default because it does not depend on the host's waterfall semantics ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md), [Working mode](#working-mode)) |
 | `enabled` | `true` | Master switch; when off, the gateway stays but lets every request by as it is, restoring and recording nothing |
 | `secrets` | `true` | Mask secrets, tokens, passwords, private keys and cookies |
 | `personal` | `false` | Mask email addresses, phone numbers, ID card and bank card numbers |
@@ -235,7 +258,7 @@ With `vendorView` on (「保留发出内容，供对照查看」 on the config p
 - Upgrading from 0.1.x: replies are no longer restored by default, so the agent gets placeholders. For the old behaviour (the agent and the log both hold the real values), turn `restoreLog` on in the config page.
 - By default the session log holds placeholders: with `restoreLog` off (the default), a reply's placeholders go into the log as they are, no real value from a reply reaches it, and the agent sees placeholders too; with it on, replies are restored before the log is written, so the log and the agent both hold the real values, and session sync, backups, shares and exports carry them too ([ADR-0003](docs/adr/0003-restore-before-session-log.md)).
 - Compressed requests are decompressed before they are masked; with `restoreLog` on, a compressed reply is decoded before it is restored, and with it off the reply passes through the gateway compressed, so an adapter reading it with `undici.request` must decompress it itself (`fetch` does it for the caller). A request's `content-encoding` with no decoder fails the request ([ADR-0025](docs/adr/0025-compression-and-upgrades.md)). An upgrade (the WebSocket handshake) or a `CONNECT` tunnel inside a model call is refused as well: Codex falls back to SSE the first time and takes SSE from then on in that session. One opened by something other than a model call is let through, its messages unmasked, with one warning per host ([ADR-0032](docs/adr/0032-upgrade-scoped-to-masked-calls.md)) — a fail-closed to fail-open trade whose cost the ADR records; a host that needs a transparent link can still go into `excludeHosts`.
-- The working mode is the configuration page’s “Layer” (`intercept`, also writable in `cordis.patch.yml`), switched without a restart. On `stream`, only the calls that go through `llm/stream` are masked, `maskKeys` and “keep what was sent” do not apply and both switches are greyed out, the log carries one experimental notice, and `/privacy status`, the folded summary and the statistics card name the layer; picking `dispatcher` restores the default coverage at once ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)).
+- The working mode is the configuration page’s “Layer” (`intercept`, also writable in `cordis.patch.yml`), switched without a restart. On `llm/stream`, only calls through DSH `llm/stream` are covered (wider by scenario, narrower by the content of one request), `maskKeys` and “keep what was sent” do not apply and both switches are greyed out, the log carries one notice, and `/privacy status`, the folded summary and the statistics card name the layer; picking `dispatcher` returns to the default at once. See [Working mode](#working-mode) for the differences and the current DSH limitation ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)).
 - When masking fails, the request is not sent and fails with `dsh-privacy-gateway: masking failed, request not sent` ([ADR-0005](docs/adr/0005-fail-closed.md)). To recover, run `/privacy off`, or disable the plugin on the Plugins page or set `enabled` to `false`.
 
 ## Development
