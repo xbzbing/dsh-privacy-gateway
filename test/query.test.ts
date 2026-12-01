@@ -93,6 +93,109 @@ test('a query answers a page at a time and a cursor does not skip a row', async 
   }
 })
 
+test('a page can be asked for by the row it starts at, without walking there', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    for (let i = 0; i < 5; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    const q = engine(s)
+    const first = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(first.status === 'ready' || first.status === 'partial')
+    if (first.status !== 'ready' && first.status !== 'partial') return
+    const snapshotId = first.page.snapshotId
+    const byCursor = await run(q, { mode: 'page', cursor: first.page.nextCursor })
+    const byRow = await run(q, { mode: 'page', snapshotId, index: 2, limit: 2 })
+    assert.ok(byCursor.status === 'ready' || byCursor.status === 'partial')
+    assert.ok(byRow.status === 'ready' || byRow.status === 'partial')
+    if ((byCursor.status !== 'ready' && byCursor.status !== 'partial') || (byRow.status !== 'ready' && byRow.status !== 'partial')) return
+    const refs = (reply: typeof byCursor): string[] => (reply.status === 'ready' || reply.status === 'partial' ? reply.page.items.map((r) => r.ref) : [])
+    assert.deepEqual(refs(byRow), refs(byCursor), 'the row asked for is the page a cursor would reach')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a page takes the size asked for, and a cursor keeps the size the snapshot was published with', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    for (let i = 0; i < 6; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    const q = engine(s)
+    const first = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(first.status === 'ready' || first.status === 'partial')
+    if (first.status !== 'ready' && first.status !== 'partial') return
+    const snapshotId = first.page.snapshotId
+    const wide = await run(q, { mode: 'page', snapshotId, index: 0, limit: 3 })
+    assert.ok(wide.status === 'ready' || wide.status === 'partial')
+    if (wide.status !== 'ready' && wide.status !== 'partial') return
+    assert.equal(wide.page.items.length, 3)
+    const then = await run(q, { mode: 'page', cursor: wide.page.nextCursor })
+    assert.ok(then.status === 'ready' || then.status === 'partial')
+    if (then.status !== 'ready' && then.status !== 'partial') return
+    // the cursor names a row, and the snapshot keeps its own page size
+    assert.equal(then.page.items.length, 2)
+    assert.equal(then.page.items[0]?.ref, 'r2')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a row past the last one reads as an empty page, and a row past the snapshot is gone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    for (let i = 0; i < 3; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    const q = engine(s)
+    const first = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(first.status === 'ready' || first.status === 'partial')
+    if (first.status !== 'ready' && first.status !== 'partial') return
+    const snapshotId = first.page.snapshotId
+    const end = await run(q, { mode: 'page', snapshotId, index: 3, limit: 20 })
+    assert.ok(end.status === 'ready' || end.status === 'partial')
+    if (end.status !== 'ready' && end.status !== 'partial') return
+    assert.equal(end.page.items.length, 0)
+    assert.equal(end.page.nextCursor, undefined)
+    const beyond = await run(q, { mode: 'page', snapshotId, index: 4, limit: 20 })
+    assert.equal(beyond.status, 'error')
+    if (beyond.status === 'error') assert.equal(beyond.code, 'CURSOR_EXPIRED')
+    const unknown = await run(q, { mode: 'page', snapshotId: 's9-9', index: 0 })
+    assert.equal(unknown.status, 'error')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the snapshot lives while the reader pages, not only until it was published', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    for (let i = 0; i < 5; i++) s.add(row({ title: `t${i}` }))
+    await s.flush()
+    let at = Date.now()
+    const q = engine(s, { ttlMs: 30_000, now: () => new Date(at) })
+    const first = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(first.status === 'ready' || first.status === 'partial')
+    if (first.status !== 'ready' && first.status !== 'partial') return
+    const snapshotId = first.page.snapshotId
+    // a page read renews the snapshot: 25 s + 25 s past the publish would
+    // otherwise be past the 30 s lifetime it started with
+    at += 25_000
+    assert.equal((await run(q, { mode: 'page', snapshotId, index: 2, limit: 2 })).status, 'ready')
+    at += 25_000
+    assert.equal((await run(q, { mode: 'page', snapshotId, index: 0, limit: 2 })).status, 'ready')
+    // no read for past the renewed lifetime: the snapshot is dropped, and says so
+    at += 31_000
+    const gone = await run(q, { mode: 'page', snapshotId, index: 0, limit: 2 })
+    assert.equal(gone.status, 'error')
+    if (gone.status === 'error') assert.equal(gone.code, 'CURSOR_EXPIRED')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a scan that runs out of its slice keeps its place and goes on when asked', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
   try {
@@ -176,6 +279,12 @@ test('a mode that names the wrong fields is refused', async () => {
       { mode: 'start', from: DAY, to: TO, event: 'everything' },
       { mode: 'start', from: TO, to: DAY, event: 'all' },
       { mode: 'page', cursor: '' },
+      { mode: 'page' },
+      { mode: 'page', snapshotId: 's1-1' },
+      { mode: 'page', cursor: 'abc', snapshotId: 's1-1', index: 0 },
+      { mode: 'page', snapshotId: 's1-1', index: -1 },
+      { mode: 'page', snapshotId: 's1-1', index: 0, limit: 0 },
+      { mode: 'page', snapshotId: 's1-1', index: 0, limit: 201 },
       { mode: 'resume' },
       { mode: 'nonsense' },
     ]) {
@@ -184,6 +293,44 @@ test('a mode that names the wrong fields is refused', async () => {
     }
     const missing = await run(q, { mode: 'poll', queryId: 'nope' })
     assert.equal(missing.status, 'error')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+test('a busy range keeps summaries rather than records, and stops with a reason when it cannot hold them all', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 1)
+    for (let i = 0; i < 6; i++) s.add(row({ n: i + 1 }))
+    await s.flush()
+    // the cap is a count of what the page needs, so a small one still stops the scan
+    const capped = await run(engine(s, { maxCandidates: 3 }), { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(capped.status === 'paused', JSON.stringify(capped))
+    if (capped.status !== 'paused') return
+    assert.equal(capped.canResume, false)
+    assert.equal(capped.reason, 'too-many-matches')
+
+    const q = engine(s)
+    let reply = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 2 })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status !== 'ready' && reply.status !== 'partial') return
+    assert.equal(reply.page.matchedRequests, 6)
+    // a summary, not the record with its values and context
+    assert.equal(reply.page.items.length, 2)
+    assert.equal('values' in (reply.page.items[0] as object), false)
+    const seen = reply.page.items.map((i) => i.key)
+    let cursor = reply.page.nextCursor
+    while (cursor !== undefined) {
+      const next = await run(q, { mode: 'page', cursor })
+      assert.ok(next.status === 'ready' || next.status === 'partial', JSON.stringify(next))
+      if (next.status !== 'ready' && next.status !== 'partial') return
+      for (const item of next.page.items) {
+        assert.equal('values' in (item as object), false)
+        seen.push(item.key)
+      }
+      cursor = next.page.nextCursor
+    }
+    assert.equal(seen.length, 6, 'every row is reachable a page at a time')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

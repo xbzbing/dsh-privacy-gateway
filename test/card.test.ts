@@ -18,10 +18,13 @@ import {
   KIND_NAMES,
   kindHintKey,
   namesOf,
+  pageCount,
+  pageOfRow,
   placeKey,
   placeLabel,
   quiet,
   readOverview,
+  readQuery,
   stepLabel,
   stepOf,
   timeLabel,
@@ -36,7 +39,7 @@ import { call, failureText, type ClientCtx } from '../src/client/rpc.ts'
 import { createStore } from '../src/client/store.ts'
 import { Config, SHOW_PANEL_DESCRIPTION } from '../src/config.ts'
 import { emptyTotals, type Stats, type ValueRecord } from '../src/records.ts'
-import { clampLimit, NAMESPACE, PrivacyGatewayService, type Overview } from '../src/remote.ts'
+import { clampLimit, NAMESPACE, parseMode, PrivacyGatewayService, type Overview } from '../src/remote.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -78,6 +81,67 @@ test('the service answers privacyGateway/overview with the latest records capped
   assert.equal(ctx.get(NAMESPACE), undefined)
   assert.equal(clampLimit(0), 1)
   assert.equal(clampLimit('7'), 50)
+})
+
+test('a page request names its snapshot and row, and the service hands it on untouched', async () => {
+  // the shape the card sends when a reader jumps or changes the page size
+  assert.deepEqual(parseMode({ mode: 'page', snapshotId: 's1-2', index: 40, limit: 20 }), { mode: 'page', snapshotId: 's1-2', index: 40, limit: 20 })
+  // a cursor stays a start of its own, for a client that has only cursors
+  assert.deepEqual(parseMode({ mode: 'page', cursor: 'abc' }), { mode: 'page', cursor: 'abc' })
+  // one start, and a size the query takes
+  assert.equal(parseMode({ mode: 'page' }), undefined)
+  assert.equal(parseMode({ mode: 'page', snapshotId: 's1-2' }), undefined)
+  assert.equal(parseMode({ mode: 'page', cursor: 'abc', snapshotId: 's1-2', index: 0 }), undefined)
+  assert.equal(parseMode({ mode: 'page', snapshotId: 's1-2', index: -1 }), undefined)
+  assert.equal(parseMode({ mode: 'page', snapshotId: 's1-2', index: 0, limit: 0 }), undefined)
+  assert.equal(parseMode({ mode: 'page', snapshotId: 's1-2', index: 0, limit: 201 }), undefined)
+
+  // what the Remote method gets is what the card sent: no layer strips the new fields
+  const ctx = new Context()
+  const asked: unknown[] = []
+  const fiber = ctx.plugin(PrivacyGatewayService, {
+    overview: () => overview(),
+    records: async (mode) => {
+      asked.push(mode)
+      return { status: 'error', code: 'CURSOR_EXPIRED', message: 'no longer held' }
+    },
+  })
+  await fiber
+  const svc = ctx.get(NAMESPACE) as PrivacyGatewayService
+  await svc.records({ mode: 'page', snapshotId: 's1-2', index: 40, limit: 20 })
+  assert.deepEqual(asked, [{ mode: 'page', snapshotId: 's1-2', index: 40, limit: 20 }])
+  fiber.dispose()
+})
+
+test('pages are counted at the size in hand, and a page a reader names stays within them', () => {
+  assert.equal(pageCount(0, 20), 1, 'an empty range still reads 1 / 1')
+  assert.equal(pageCount(19, 20), 1)
+  assert.equal(pageCount(20, 20), 1)
+  assert.equal(pageCount(21, 20), 2)
+  assert.equal(pageCount(5411, 20), 271)
+  assert.equal(pageCount(10, 0), 1, 'a size that cannot be divided is not a crash')
+  assert.equal(pageOfRow(0, 20), 0)
+  assert.equal(pageOfRow(19, 20), 0)
+  assert.equal(pageOfRow(20, 20), 1)
+  // a reader on page 4 of 20 (rows 60–79) who asks for 50 stays on the row they were reading
+  assert.equal(pageOfRow(60, 50), 1)
+})
+
+test('a page the host answers names the snapshot the list jumps within', () => {
+  const page = {
+    snapshotId: 's1-2',
+    items: [],
+    matchedRequests: 40,
+    unmappedOccurrences: 0,
+    riskMatches: 0,
+    coverage: { storage: 'disk', scan: 'ready', reasons: [], detection: 'on' },
+  }
+  const state = readQuery({ status: 'ready', page })
+  assert.ok(state)
+  assert.equal(state.snapshotId, 's1-2')
+  assert.equal(state.matched, 40)
+  // a reply that does not name the snapshot is not a page this client reads
+  assert.equal(readQuery({ status: 'ready', page: { ...page, snapshotId: undefined } }), undefined)
 })
 
 test('the bars go largest first, the rest summed, as shares of the largest', () => {

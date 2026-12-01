@@ -35,11 +35,23 @@ export interface QueryStart {
   limit?: number
 }
 
+/**
+ * How one page names where it starts (docs/adr/0039): the cursor this host
+ * handed out, which keeps a client that has only cursors working, or the
+ * snapshot and the row a reader jumped to, which reaches any page in one
+ * answer because the snapshot already holds every ordered row.
+ */
+export interface QueryPageRef {
+  mode: 'page'
+  cursor?: string
+  snapshotId?: string
+  index?: number
+  /** Rows in this page, 1–MAX_LIMIT; absent keeps the size the snapshot was published with. */
+  limit?: number
+}
+
 /** The rest: a build to read, to go on with, to publish, to drop, or a page of one. */
-export type QueryMode =
-  | QueryStart
-  | { mode: 'poll' | 'resume' | 'partial' | 'cancel'; queryId: string }
-  | { mode: 'page'; cursor: string }
+export type QueryMode = QueryStart | { mode: 'poll' | 'resume' | 'partial' | 'cancel'; queryId: string } | QueryPageRef
 
 /** One matched request, as the list shows it. */
 export interface QuerySummary {
@@ -117,7 +129,7 @@ export interface QueryOptions {
   store: QueryStore
   /** How long one slice may run before it yields; the rest is the next slice. */
   sliceMs?: number
-  /** The most rows one scan keeps; past it the answer is partial. */
+  /** The most rows one scan keeps, as summaries; past it the scan stops and says so. */
   maxCandidates?: number
   /** The most keys one scan remembers, to know which row won. */
   maxKeys?: number
@@ -145,7 +157,14 @@ interface Place {
 
 interface Candidate extends Place {
   ref: string
-  row: LoadedRecord
+  /**
+   * What the page shows. A scan of a busy month keeps tens of thousands of
+   * these, so it keeps the summary rather than the record with its values and
+   * their context; the record is read again when a row is opened (docs/adr/0039).
+   */
+  summary: QuerySummary
+  /** The row itself, only for one this run holds in memory and no file answers for. */
+  live?: LoadedRecord
 }
 
 interface Build {
@@ -194,14 +213,15 @@ interface Snapshot {
 
 /** The default caps; every one of them is a proposal to measure (docs/adr/0039). */
 const DEFAULT_SLICE_MS = 10_000
-const DEFAULT_MAX_CANDIDATES = 5_000
+const DEFAULT_MAX_CANDIDATES = 100_000
 const DEFAULT_MAX_KEYS = 100_000
 const DEFAULT_TTL_MS = 5 * 60_000
 const DEFAULT_MAX_LIVE = 4
 const READ_CHUNK = 1 << 20
 /** The fewest lines a slice reads before it looks at its budget. */
 const MIN_LINES = 200
-const DEFAULT_LIMIT = 50
+/** The page size a query gets when it asks for none: the records list's default. */
+const DEFAULT_LIMIT = 20
 export const MAX_LIMIT = 200
 
 /** The line's fingerprint: enough to tell one row from another, not the row. */
@@ -309,7 +329,7 @@ export class QueryEngine {
   async run(mode: QueryMode): Promise<QueryReply> {
     this.#expire()
     if (mode.mode === 'start') return this.#start(mode)
-    if (mode.mode === 'page') return this.#page(mode.cursor)
+    if (mode.mode === 'page') return this.#page(mode)
     const build = this.#builds.get(mode.queryId)
     if (!build) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this query is no longer held' }
     if (mode.mode === 'poll') return this.#state(build)
@@ -384,7 +404,8 @@ export class QueryEngine {
       build.matched++
       build.unmapped += row.unmapped
       build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
-      build.rows.push({ day: dayOf(new Date(row.time)), offset: -1, print: '', ref: `r${build.rows.length}`, row })
+      const ref = `r${build.rows.length}`
+      build.rows.push({ day: dayOf(new Date(row.time)), offset: -1, print: '', ref, summary: summaryOf(row, ref), live: row })
     }
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.length = this.#o.maxCandidates
@@ -489,7 +510,7 @@ export class QueryEngine {
     build.unmapped += row.unmapped
     build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
     const ref = `r${build.rows.length}`
-    build.rows.push({ day, offset, print: printOf(line), ref, row })
+    build.rows.push({ day, offset, print: printOf(line), ref, summary: summaryOf(row, ref) })
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.pop()
       build.matched--
@@ -509,8 +530,8 @@ export class QueryEngine {
 
   /** The rows in the order the page shows them: by key, then the old rows with none. */
   #ordered(build: Build): Candidate[] {
-    const keyed = build.rows.filter((r) => r.row.key !== undefined).sort((a, b) => (b.row.key as number) - (a.row.key as number))
-    const keyless = build.rows.filter((r) => r.row.key === undefined).sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : b.offset - a.offset))
+    const keyed = build.rows.filter((r) => r.summary.key !== undefined).sort((a, b) => (b.summary.key as number) - (a.summary.key as number))
+    const keyless = build.rows.filter((r) => r.summary.key === undefined).sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : a.offset - b.offset))
     return [...keyed, ...keyless]
   }
 
@@ -519,7 +540,7 @@ export class QueryEngine {
     if (partial && build.page) return { status: 'partial', page: build.page, queryId: build.id }
     const rows = this.#ordered(build)
     const places = new Map<string, Place>()
-    for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.offset < 0 ? { row: row.row } : {}) })
+    for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.live ? { row: row.live } : {}) })
     const reasons: string[] = []
     if (partial || build.stopped !== undefined) reasons.push(build.stopped ?? 'partial')
     const dropped = [...this.#o.store.droppedCounts()].filter(([day]) => day >= (build.req.from as string) && day < (build.req.to as string))
@@ -530,7 +551,7 @@ export class QueryEngine {
     const id = `s${build.id}-${++this.#snapSeq}`
     const page: QueryPage = {
       snapshotId: id,
-      items: rows.map((r) => summaryOf(r.row, r.ref)),
+      items: rows.map((r) => r.summary),
       matchedRequests: rows.length,
       unmappedOccurrences: build.unmapped,
       riskMatches: build.risk,
@@ -579,18 +600,37 @@ export class QueryEngine {
     return Buffer.from(JSON.stringify({ s: id, i: index }), 'utf8').toString('base64url')
   }
 
-  #page(cursor: string): QueryReply {
-    let read: { s?: unknown; i?: unknown }
-    try {
-      read = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as typeof read
-    } catch {
-      return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+  /**
+   * One page of a snapshot: a cursor says where it starts, or the reader names
+   * the snapshot and the row they jumped to. Both are a slice of the rows the
+   * snapshot froze, so any page costs one look-up and no scan (docs/adr/0039).
+   */
+  #page(mode: Extract<QueryMode, { mode: 'page' }>): QueryReply {
+    const byCursor = typeof mode.cursor === 'string' && mode.cursor !== ''
+    const byRow = typeof mode.snapshotId === 'string' && mode.snapshotId !== '' && typeof mode.index === 'number'
+    if (byCursor === byRow) return { status: 'error', code: 'INVALID_QUERY', message: 'one page cursor, or one snapshot and row index, is needed' }
+    if (mode.limit !== undefined && (!Number.isSafeInteger(mode.limit) || mode.limit < 1 || mode.limit > MAX_LIMIT)) {
+      return { status: 'error', code: 'INVALID_QUERY', message: `a page holds 1 to ${MAX_LIMIT} rows` }
     }
-    const snap = typeof read.s === 'string' ? this.#snapshots.get(read.s) : undefined
-    if (!snap || typeof read.i !== 'number' || !Number.isSafeInteger(read.i) || read.i < 0 || read.i > snap.rows.length) {
-      return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+    let id: string
+    let index: number
+    if (byCursor) {
+      const read = this.#readCursor(mode.cursor as string)
+      if (read === undefined) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+      id = read.id
+      index = read.index
+    } else {
+      id = mode.snapshotId as string
+      index = mode.index as number
     }
-    const items = snap.rows.slice(read.i, read.i + snap.limit)
+    if (!Number.isSafeInteger(index) || index < 0) return { status: 'error', code: 'INVALID_QUERY', message: 'a row index is a whole number from 0' }
+    const snap = this.#snapshots.get(id)
+    if (!snap || index > snap.rows.length) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this page is no longer held' }
+    // A reader paging is a reader at work: the snapshot lives while they read,
+    // or a page they have not opened yet would expire under them (docs/adr/0039).
+    snap.expiresAt = new Date(this.#o.now().getTime() + this.#o.ttlMs).toISOString()
+    const limit = mode.limit ?? snap.limit
+    const items = snap.rows.slice(index, index + limit)
     const page: QueryPage = {
       snapshotId: snap.id,
       items,
@@ -601,9 +641,20 @@ export class QueryEngine {
       capturedAt: snap.capturedAt,
       expiresAt: snap.expiresAt,
       timeZone: this.#o.timeZone,
-      ...(snap.rows.length > read.i + items.length ? { nextCursor: this.#cursor(snap.id, read.i + items.length) } : {}),
+      ...(index + items.length < snap.rows.length ? { nextCursor: this.#cursor(snap.id, index + items.length) } : {}),
     }
     return { status: snap.coverage.scan === 'ready' ? 'ready' : 'partial', page }
+  }
+
+  /** The snapshot and row a cursor names, or undefined when it is not one this host reads. */
+  #readCursor(cursor: string): { id: string; index: number } | undefined {
+    let read: { s?: unknown; i?: unknown }
+    try {
+      read = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as typeof read
+    } catch {
+      return undefined
+    }
+    return typeof read.s === 'string' && typeof read.i === 'number' && Number.isSafeInteger(read.i) && read.i >= 0 ? { id: read.s, index: read.i } : undefined
   }
 
   /**

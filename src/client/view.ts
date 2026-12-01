@@ -454,10 +454,24 @@ export function hintOf(v: { head?: string; tail?: string }): string {
   return v.tail ? `${v.head}…${v.tail}` : `${v.head}…`
 }
 
+/** How many pages a row count makes at `size` rows a page; at least one, so an empty range still reads 1 / 1. */
+export function pageCount(rows: number, size: number): number {
+  if (!Number.isFinite(rows) || rows <= 0 || !Number.isFinite(size) || size <= 0) return 1
+  return Math.max(1, Math.ceil(rows / size))
+}
+
+/** The page a row sits on, 0-based, as the list numbers the pages it holds. */
+export function pageOfRow(row: number, size: number): number {
+  if (!Number.isFinite(row) || row <= 0 || !Number.isFinite(size) || size <= 0) return 0
+  return Math.floor(row / size)
+}
+
 /** One query's answer, as the card reads it (docs/adr/0039). */
 export interface QueryState {
   status: 'building' | 'paused' | 'ready' | 'partial' | 'error'
   queryId?: string
+  /** The frozen rows a page is taken from; absent while a scan is still building (docs/adr/0039). */
+  snapshotId?: string
   items: QuerySummary[]
   nextCursor?: string
   matched: number
@@ -540,6 +554,7 @@ export function readQuery(v: unknown): QueryState | undefined {
   return {
     status,
     items,
+    ...(typeof page.snapshotId === 'string' ? { snapshotId: page.snapshotId } : {}),
     ...(typeof page.nextCursor === 'string' ? { nextCursor: page.nextCursor } : {}),
     matched: num(page.matchedRequests) || items.length,
     unmapped: num(page.unmappedOccurrences),
