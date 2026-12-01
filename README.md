@@ -58,13 +58,15 @@ flowchart LR
 
 ## 工作模式
 
-网关有两种互斥的工作模式，同一时间只装一种；由配置页的「拦截层」（配置项 `intercept`，也可以在 profile 的 `cordis.patch.yml` 里写）选择，从下一次模型调用起生效，不用重启（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)）。当前生效的是哪一层，配置页折起时的摘要与 `/privacy status` 都会写明，`stream` 下统计卡上另有一个「llm/stream（实验）」标记：
+网关有两种互斥的工作模式，同一时间只装一种；由配置页的「拦截层」（配置项 `intercept`，也可以在 profile 的 `cordis.patch.yml` 里写）选择，从下一次模型调用起生效，不用重启（[ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)）。两种模式的覆盖面**不是包含关系**：按调用路径，`stream` 更宽——凡是经过 DSH `llm/stream` 的模型调用都在里面，adapter 之后换哪个 HTTP 客户端都一样；按单条请求的内容，`dispatcher` 更宽——它拿到的是最终 body，adapter 自己加的字段与键名都能处理（DSH 的结构化请求里带文本的字段本来只有 messages、system、工具定义、`toolHistory` 与 `stop`，所以实际差别主要在键名）。默认选 `dispatcher` 不是因为覆盖更全，而是因为它不依赖宿主的 waterfall 语义。
+
+当前生效的是哪一层，配置页折起时的摘要与 `/privacy status` 都会写明，`stream` 下统计卡上另有一个「llm/stream（实验）」标记：
 
 | | `dispatcher`（默认） | `stream`（实验） |
 | --- | --- | --- |
 | 拦截位置 | undici 全局 dispatcher，在 adapter 序列化之后改写 HTTP body | `llm/stream` 结构化层，在 adapter 序列化之前改写请求 |
-| 覆盖 | 所有走全局 `fetch()` 的模型请求，包括插件提供的 adapter | 只有经过 `llm/stream` 的模型调用 |
-| 不覆盖 | `node:http` 直连、multipart / 表单 / 非 JSON body | 绕过 `llm/stream` 的调用：代理插件接管 `fetch` 之后的请求、`node:http` 直连 |
+| 覆盖 | 经过全局 `fetch()` 的模型请求，包括插件提供的 adapter | 经过 DSH `llm/stream` 的模型调用，不论之后用什么 HTTP 客户端：接管了 `fetch` 的转发插件、`node:http` 直连、multipart／表单 body 都在里面 |
+| 看不到 | `node:http` 直连、multipart / 表单 / 非 JSON body、接管了 `fetch` 的转发插件发出去的请求 | 不经过 DSH llm 服务的调用（插件自己直连厂商 API）；最终 body 里 adapter 自己加的字段，以及键名 |
 | `maskKeys` | 生效 | 不生效：这一层看不到 wire JSON 的键 |
 | `vendorView` | 生效 | 不生效，已保留的发出内容副本会被清除 |
 | 记录的 host | 请求实际发往的 host | provider 路由：这一层在 adapter 选端点之前运行 |

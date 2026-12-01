@@ -47,3 +47,12 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 
 - **`toolHistory` 是对象，不是数组**（2026-11-29 实测修正）：上文「出站」一段只说「`toolHistory` 里同一份工具定义」，代码却按数组遍历，并把「不是数组」当成认不出的形状 fail closed。DSH 的 `GenerateOptions.toolHistory` 是 `{ tools, updates: [{ messageId, additions }] }`：在真实实例上把 `intercept` 切到 `stream` 后，所有带工具历史的调用（含本会话自己的）都在 `maskStructuredRequest` 里抛 `UnhandledShape`，记录为 `failed: true`，模型调用报 `masking failed, request not sent`，会话随即暂停。已改为按对象遍历 `tools` 与每个 `updates[].additions`，形状不对仍 fail closed；并补了一条按 `GenerateOptions` 与全部内容块类型构造请求的回归测试，避免再拿想象的形状做单测。
 - **认不出的形状经错误原样上报**：这类错误的文案只点名字段（如 `a toolHistory whose tools are not an array`），不含任何值，过去却被换成统一的 `masking failed, request not sent`，现场只剩日志里的错误名。现在 `UnhandledShape` 原样抛出，fail closed 的语义不变（ADR-0005）。
+
+## 更新（2026-12-01）：两种覆盖面不是包含关系
+
+上文的配置说明、README 对比表与详情页都按「dispatcher 覆盖更广、stream 是更窄的实验层」来写：只列了 stream 的缺口（看不到 wire JSON 的键、会二次派发），没写它补上的那部分。实际要分两个维度看：
+
+- **按调用路径**：`llm/stream` 更宽。凡是经过它的模型调用都在里面，adapter 之后用哪个 HTTP 客户端都一样——接管了 `fetch` 的转发插件、`node:http` 直连、multipart／表单 body 都覆盖；dispatcher 只认经过 undici 全局 dispatcher 的请求。
+- **按单条请求的内容**：`dispatcher` 更宽。它拿到最终 body，adapter 自己加的字段与键名都能处理；stream 只看得到结构化请求里带文本的字段（DSH 下就是 messages、system、工具定义、`toolHistory`、`stop`），所以实际差别主要在键名。
+
+默认选 `dispatcher` 的理由不是覆盖更全，而是宿主兼容：stream 要把改写过的请求二次派发，prepared call 与 agent-loop 身份不随浅拷贝走（见上文「宿主兼容限制」）。README 的对比表原先还把「接管 `fetch` 后的请求、`node:http` 直连」写进了 stream 的「不覆盖」一栏——那两样恰好是 dispatcher 看不到、stream 看得到的，已改正；配置说明、`/privacy status`、统计卡提示与详情页同步改成上面的表述。

@@ -58,13 +58,15 @@ flowchart LR
 
 ## Working mode
 
-The gateway has two exclusive working modes, and only one of them is installed at a time. The configuration page’s “Layer” (config key `intercept`, also writable in the profile’s `cordis.patch.yml`) picks between them, from the next model call on, with no restart ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)). Both the folded group’s summary on that page and `/privacy status` say which layer is in effect, and on `stream` the statistics card carries an “llm/stream (experimental)” tag:
+The gateway has two exclusive working modes, and only one of them is installed at a time. The configuration page’s “Layer” (config key `intercept`, also writable in the profile’s `cordis.patch.yml`) picks between them, from the next model call on, with no restart ([ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)). The two modes are not nested: by call path, `stream` is wider — every model call through DSH `llm/stream` is in, whichever HTTP client the adapter uses afterwards; by what one request gives away, `dispatcher` is wider — it gets the final body, so fields the adapter adds and key names are handled too (a DSH structured request carries text only in messages, system, the tool definitions, `toolHistory` and `stop`, so the practical difference is mostly key names). `dispatcher` is the default because it does not depend on the host’s waterfall semantics, not because it covers more.
+
+Both the folded group’s summary on that page and `/privacy status` say which layer is in effect, and on `stream` the statistics card carries an “llm/stream (experimental)” tag:
 
 | | `dispatcher` (default) | `stream` (experimental) |
 | --- | --- | --- |
 | Where it intercepts | The undici global dispatcher: it rewrites the HTTP body after the adapter serialized it | The `llm/stream` structured layer: it rewrites the request before the adapter serializes it |
-| Covers | Every model request through the global `fetch()`, adapters provided by plugins included | Only the model calls that go through `llm/stream` |
-| Does not cover | Direct `node:http`, multipart / form / non-JSON bodies | Calls that bypass `llm/stream`: a request made after a proxy plugin took over `fetch`, direct `node:http` |
+| Covers | Every model request through the global `fetch()`, adapters provided by plugins included | Every model call through DSH `llm/stream`, whatever HTTP client runs afterwards: a forwarding plugin that took over `fetch`, direct `node:http`, multipart / form bodies are all in |
+| Does not cover | Direct `node:http`, multipart / form / non-JSON bodies, requests sent by a forwarding plugin that took over `fetch` | Calls that do not go through DSH’s llm service (a plugin hitting the vendor API itself); fields the adapter adds to the final body, and key names |
 | `maskKeys` | Applies | Does not apply: this layer never sees the wire JSON's keys |
 | `vendorView` | Applies | Does not apply, and the copies of what was sent are cleared |
 | The record's host | The host the request went to | The provider route: this layer runs before an adapter picks an endpoint |
