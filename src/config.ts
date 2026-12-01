@@ -64,9 +64,10 @@ export interface PrivacyGatewayConfig {
   enabled?: boolean
   /**
    * Keep the undici global dispatcher path (the default), or mask structured
-   * requests on the llm/stream waterfall. The stream half is experimental:
-   * it covers only calls that go through `llm/stream` and redispatches the
-   * masked request (docs/adr/0040).
+   * requests on the llm/stream waterfall. The stream half covers every call
+   * that goes through `llm/stream` and sends a masked one through the waterfall
+   * again, so the provider still gets one request while upstream middleware and
+   * the adapter resolution run twice (docs/adr/0040).
    */
   intercept?: Intercept | LiveValue<Intercept>
   /** Mask secrets: API keys, tokens, passwords, private keys, cookies. */
@@ -140,7 +141,7 @@ export interface PrivacyGatewayConfig {
 // the cast: a volatile field's input is a boolean and its output a live reference, which Schema<T> has one type for
 export const Config = Schema.object({
   enabled: Schema.boolean().default(true).volatile(),
-  intercept: Schema.union(['stream', 'dispatcher'] as const).default('dispatcher').volatile().description('工作模式，配置页的「拦截层」，两层覆盖面不同、不是谁更全：dispatcher（默认，装在 undici 全局 dispatcher 前面，看得到最终请求体、键名也能脱敏，但绕过全局 fetch 的调用看不到）或 stream（经过 llm/stream 的模型调用都覆盖、不论 transport，但看不到最终请求体，maskKeys 与 vendorView 不生效，改写的请求会二次派发；docs/adr/0040）/ Working mode, the page’s “Layer”; the two cover different things rather than one covering more: dispatcher (default, in front of the undici global dispatcher — it sees the final body, key names included, but misses calls that bypass the global fetch) or stream (covers every model call through llm/stream whatever the transport, but never sees the final body, leaves maskKeys and vendorView off and redispatches the masked request; docs/adr/0040)'),
+  intercept: Schema.union(['stream', 'dispatcher'] as const).default('dispatcher').volatile().description('工作模式，配置页的「拦截层」，两层覆盖面不同、不是谁更全：dispatcher（默认，装在 undici 全局 dispatcher 前面，看得到最终请求体、键名也能脱敏，但绕过全局 fetch 的调用看不到）或 stream（经过 llm/stream 的模型调用都覆盖、不论 transport，但看不到最终请求体，maskKeys 与 vendorView 不生效，被改写的请求会再走一遍水瀑（厂商仍只收到一次）；docs/adr/0040）/ Working mode, the page’s “Layer”; the two cover different things rather than one covering more: dispatcher (default, in front of the undici global dispatcher — it sees the final body, key names included, but misses calls that bypass the global fetch) or stream (covers every model call through llm/stream whatever the transport, but never sees the final body, leaves maskKeys and vendorView off and sends a masked request through the waterfall again (the provider still gets one request); docs/adr/0040)'),
   secrets: Schema.boolean().default(true).volatile(),
   personal: Schema.boolean().default(false).volatile(),
   words: Schema.array(Schema.string()).default([]).volatile(),
