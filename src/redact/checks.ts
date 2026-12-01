@@ -255,13 +255,14 @@ const FILE_EXT = new Set(
  * A file's name, not a value: a field called key or password holding a model's
  * file name (ComfyUI's PowerShell dump of a workflow has one after $key for
  * every node it loads, issue #1) names a model a run loads, and no secret is
- * kept in a file of one of these kinds. A file's name has only its name's
- * characters, so a key of its own that merely contains a dot stays masked.
+ * kept in a file of one of these kinds. Relative directories may precede
+ * the name, but a slash alone proves nothing: the final file must still have
+ * a known extension, so opaque and base64 credentials stay masked.
  */
 export function fileNameValue(v: string): boolean {
-  if (!/^[A-Za-z0-9._-]+$/.test(v)) return false
+  if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(v)) return false
   const dot = v.lastIndexOf('.')
-  return dot > 0 && dot < v.length - 1 && FILE_EXT.has(v.slice(dot + 1).toLowerCase())
+  return dot > v.lastIndexOf('/') + 1 && dot < v.length - 1 && FILE_EXT.has(v.slice(dot + 1).toLowerCase())
 }
 
 /**

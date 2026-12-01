@@ -47,7 +47,7 @@ export function lowerASCII(s: string): string {
 export const MIN_SECRET_CHARS = 8
 
 /** Whether r's value s[a:b] is one it masks: nothing it may not touch beside it, and its checks pass. */
-function takes(r: Rule, s: string, a: number, b: number): boolean {
+function takes(r: Rule, s: string, a: number, b: number, context = s): boolean {
   if (b <= a) return false
   if (r.bound && ((a > 0 && r.bound.includes(s[a - 1] as string)) || (b < s.length && r.bound.includes(s[b] as string)))) return false
   if (r.cat === 'secret') {
@@ -57,20 +57,24 @@ function takes(r: Rule, s: string, a: number, b: number): boolean {
     if (v.length < MIN_SECRET_CHARS || !notATemplate(v) || algorithmValue(v)) return false
   }
   if (r.ok && !r.ok(s.slice(a, b))) return false
-  return !r.at || r.at(s, a, b)
+  return !r.at || r.at(context, a, b)
 }
 
 type Indexed = RegExpExecArray & { indices?: Array<[number, number] | undefined> }
 
-function push(r: Rule, s: string, m: Indexed, out: Found[]): void {
+function push(r: Rule, s: string, m: Indexed, out: Found[], view?: DecodedView): void {
   const g = m.length > 1 ? m.indices?.[1] : undefined
-  const a = g ? g[0] : m.index
+  let a = g ? g[0] : m.index
   const b = g ? g[1] : m.index + m[0].length
-  if (takes(r, s, a, b)) out.push({ start: a, end: b, kind: r.kind, by: 'rule' })
+  // Only a quote directly after an assignment separator opens a named value.
+  // A quote after the JSON string's own opening quote belongs to the credential.
+  const opening = view && s[a] === IN_VALUE && view.text[a] === '"' && /[:=][ \t]*$/.test(s.slice(m.index, a))
+  if (opening) a++
+  if (takes(r, s, a, b, opening ? view.text : s)) out.push({ start: a, end: b, kind: r.kind, by: 'rule' })
 }
 
 /** The values r finds in s; `lower` is lowerASCII(s), made once for all the rules. */
-export function ruleSpans(r: Rule, s: string, lower: () => string): Found[] {
+export function ruleSpans(r: Rule, s: string, lower: () => string, view?: DecodedView): Found[] {
   if (r.markers && !r.markers.some((m) => s.includes(m))) return []
   const out: Found[] = []
   if (r.fold) {
@@ -86,13 +90,13 @@ export function ruleSpans(r: Rule, s: string, lower: () => string): Found[] {
           tried.add(from)
           r.re.lastIndex = from
           const m = r.re.exec(s) as Indexed | null
-          if (m) push(r, s, m, out)
+          if (m) push(r, s, m, out, view)
         }
       }
       return out
     }
   }
-  for (const m of s.matchAll(r.re)) push(r, s, m as Indexed, out)
+  for (const m of s.matchAll(r.re)) push(r, s, m as Indexed, out, view)
   return out
 }
 
