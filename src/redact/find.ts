@@ -50,8 +50,9 @@ export const MIN_SECRET_CHARS = 8
  * Whether r's value at s[a:b] is one it masks: nothing it may not touch
  * beside it, and its checks pass. The span and the value checks (length,
  * template, algorithm, `r.ok`) read `s`, the rule view; only `r.at` reads
- * `context`, the decoded text. The two views are equal in length and position,
- * so an offset in one names the same place in the other.
+ * `context`, which is the decoded text when `push` trimmed an escaped opening
+ * quote and `s` otherwise. When they differ they are equal in length and
+ * position, so an offset in one names the same place in the other.
  */
 function takes(r: Rule, s: string, a: number, b: number, context: string): boolean {
   if (b <= a) return false
