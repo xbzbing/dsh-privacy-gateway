@@ -435,9 +435,13 @@ export function RecordsSection(props: {
             { className: 'pgw-pager__jump' },
             h(Input, {
               value: jump,
+              // a number input, so the browser's own stepper walks the page number
+              type: 'number',
               inputMode: 'numeric',
-              pattern: '[0-9]*',
               autoComplete: 'off',
+              min: 1,
+              max: totalPages,
+              step: 1,
               className: 'pgw-pager__jump-input',
               'aria-label': t('page.jumpAria'),
               title: totalPages === undefined ? t('page.jumpDisabled') : t('page.jumpAria'),

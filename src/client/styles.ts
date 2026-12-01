@@ -120,7 +120,7 @@ const CSS = `
 @media (hover:hover){.pgw-pager__size:hover{color:var(--dsw-alias-label-primary)}}
 .pgw-pager__chevron{opacity:.7}
 .pgw-pager__jump{display:inline-flex;align-items:center;gap:4px;margin-inline-start:4px}
-.pgw-pager .pgw-pager__jump-input{box-sizing:border-box;width:46px;height:24px;min-height:24px;padding:0 4px;font-size:12px;line-height:22px;text-align:center;border-radius:6px;font-variant-numeric:tabular-nums}
+.pgw-pager .pgw-pager__jump-input{box-sizing:border-box;width:56px;height:24px;min-height:24px;padding:0 4px;font-size:12px;line-height:22px;text-align:center;border-radius:6px;font-variant-numeric:tabular-nums}
 .pgw-pager__error{flex-basis:100%;text-align:end;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
 @media (max-width:640px){.pgw-rec{grid-template-columns:16px 64px minmax(0,1fr) 56px 56px}.pgw-rec__from,.pgw-rec__step{display:none}.pgw-rec--head>:nth-child(3),.pgw-rec--head>:nth-child(5){display:none}}
 .pgw-cfg{display:flex;flex-direction:column;gap:12px;container-type:inline-size}
