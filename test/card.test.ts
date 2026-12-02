@@ -54,6 +54,7 @@ function overview(over: Partial<Stats> = {}): Overview {
 test('the service answers privacyGateway/overview with the latest records capped', async () => {
   const ctx = new Context()
   const asked: number[] = []
+  assert.ok(PrivacyGatewayService, 'the tests run on a host that resolves the optional protocol')
   const fiber = ctx.plugin(PrivacyGatewayService, {
     overview: (limit: number) => {
       asked.push(limit)
@@ -103,6 +104,7 @@ test('a page request names its snapshot and row, and the service hands it on unt
   // what the Remote method gets is what the card sent: no layer strips the new fields
   const ctx = new Context()
   const asked: unknown[] = []
+  assert.ok(PrivacyGatewayService, 'the tests run on a host that resolves the optional protocol')
   const fiber = ctx.plugin(PrivacyGatewayService, {
     overview: () => overview(),
     records: async (mode) => {

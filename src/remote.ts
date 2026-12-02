@@ -23,27 +23,35 @@ export interface TypertProtocol {
  * static `import` cannot be caught — one unresolvable optional package would
  * fail this whole entry, and the host keeps that failure for the rest of the
  * process — so it is loaded through `require`, whose failure `try` sees. Node 24
- * can require a synchronous ESM graph, which this one is; a Node that cannot
- * takes the same degraded path as a missing package.
+ * can require a synchronous ESM graph, which this one is.
+ *
+ * A load is retried instead of remembered as a failure: installing or removing
+ * another plugin rewrites the profile's `node_modules` for a moment, and a
+ * resolution that fails inside that window must not cost the card for the rest
+ * of the process (the gateway keeps running either way, so nothing else would
+ * reveal it).
  */
-const protocol = ((): TypertProtocol | undefined => {
+let resolved: TypertProtocol | undefined
+
+/** The host's protocol, loaded once and kept; undefined while a load has not succeeded. */
+export function loadRemoteProtocol(): TypertProtocol | undefined {
+  if (resolved !== undefined) return resolved
   try {
-    return createRequire(import.meta.url)('@deepseek-ai/dsh-typert-protocol') as TypertProtocol
+    const loaded = createRequire(import.meta.url)('@deepseek-ai/dsh-typert-protocol') as TypertProtocol | undefined
+    if (typeof loaded?.Remote === 'function' && typeof loaded?.TypertRemoteService === 'function') resolved = loaded
   } catch {
-    return undefined
+    // left undefined: the caller retries at its next boundary
   }
-})()
+  return resolved
+}
 
 /** Whether this host resolves the optional protocol; absent, the card is off and the gateway still runs. */
 export function hasRemoteProtocol(): boolean {
-  return protocol !== undefined
+  return loadRemoteProtocol() !== undefined
 }
 
-/** The service base, or a stand-in that registers nothing when the host has no protocol. */
-const ServiceBase: TypertProtocol['TypertRemoteService'] = protocol?.TypertRemoteService ?? class {}
-
-/** The Remote marker, or a decorator that marks nothing when the host has no protocol. */
-const remoteMethod: TypertProtocol['Remote'] = protocol?.Remote ?? (() => () => undefined)
+/** One Remote method's name, in the order the card's endpoints are marked. */
+export const REMOTE_METHODS = ['overview', 'records', 'record', 'vendorView', 'providers', 'reset', 'sessionMasking'] as const
 
 /**
  * What the settings card reads (design §7.4), through the typert Gateway as
@@ -229,64 +237,96 @@ export function parseMode(value: unknown): RecordsRequest | undefined {
   return undefined
 }
 
-export class PrivacyGatewayService extends ServiceBase {
-  // a plain field: cordis hands the service out behind a Proxy, which a #field does not survive
+/** What one mounted card service answers; the class below and the entry's factory both produce this. */
+export interface PrivacyGatewayServiceInstance {
   readonly source: OverviewSource
-
-  constructor(ctx: Context, source: OverviewSource) {
-    super(ctx, NAMESPACE)
-    this.source = source
-  }
-
-  /** The state, the sums and the latest records; with `session`, only that session's. */
-  async overview(request: OverviewRequest): Promise<Overview> {
-    const session = typeof request?.session === 'string' && request.session !== '' ? request.session : undefined
-    return this.source.overview(clampLimit(request?.limit), session)
-  }
-
-  /** The providers with an adapter, for the excludeProviders choice. */
-  async providers(): Promise<ProviderEntry[]> {
-    return this.source.providers?.() ?? []
-  }
-
-  /** Clears the history; the value table stays, so replies on their way are still restored. */
-  async reset(): Promise<ResetResult> {
-    if (!this.source.reset) throw new Error('reset is not offered')
-    return this.source.reset()
-  }
-
-  /** Turns masking on or off for one session; answers whether it is on now. */
-  async sessionMasking(request: SessionMaskingRequest): Promise<{ on: boolean }> {
-    const session = request?.session
-    // the id is written to the switch file and the log: one the host would not make is refused
-    if (!isSessionId(session) || typeof request?.on !== 'boolean') throw new Error(`a session id (1–${MAX_SESSION_ID} of A–Z, a–z, 0–9, _ . : -) and on: true|false are needed`)
-    if (!this.source.setSessionMasking) throw new Error('per-session masking is not offered')
-    return { on: this.source.setSessionMasking(session, request.on) }
-  }
-
-  /** One history query (docs/adr/0039); the answer says whether it is built, paused or done. */
-  async records(request: RecordsRequest): Promise<QueryReply> {
-    if (!this.source.records) throw new Error('history query is not offered')
-    const mode = parseMode(request)
-    if (!mode) throw new Error('a query mode and the fields it names are needed')
-    return this.source.records(mode)
-  }
-
-  /** One stored row by its ref, or null when it is no longer held (docs/adr/0039). */
-  async record(request: RecordRequest): Promise<RecordDetail | null> {
-    if (!this.source.record) throw new Error('record detail is not offered')
-    const ref = request?.ref
-    if (typeof ref !== 'string' || ref === '') throw new Error('a record ref is needed')
-    return this.source.record(ref)
-  }
-
-  /** One recorded request as the vendor got it, or null. */
-  async vendorView(request: VendorViewRequest): Promise<VendorView | null> {
-    const key = request?.key
-    if (typeof key !== 'number' || !Number.isSafeInteger(key)) return null
-    return this.source.vendorView?.(key) ?? null
-  }
+  overview(request: OverviewRequest): Promise<Overview>
+  providers(): Promise<ProviderEntry[]>
+  reset(): Promise<ResetResult>
+  sessionMasking(request: SessionMaskingRequest): Promise<{ on: boolean }>
+  records(request: RecordsRequest): Promise<QueryReply>
+  record(request: RecordRequest): Promise<RecordDetail | null>
+  vendorView(request: VendorViewRequest): Promise<VendorView | null>
 }
+
+/** The class `ctx.plugin` mounts; built from a protocol, so a retried load still yields a working card. */
+export interface PrivacyGatewayServiceClass {
+  new (ctx: Context, source: OverviewSource): PrivacyGatewayServiceInstance
+}
+
+/** The instance type, so a caller can name what `ctx.get(NAMESPACE)` hands back. */
+export type PrivacyGatewayService = PrivacyGatewayServiceInstance
+
+/**
+ * The Remote service, built against `protocol`: it must extend that package's
+ * own `Service` base (the Gateway reads the `typertRemote` binding off it), so
+ * the class is defined here and not at the top of the module, where a failed
+ * load would leave it extending a stand-in for good.
+ */
+export function createPrivacyGatewayService(protocol: TypertProtocol): PrivacyGatewayServiceClass {
+  const mark = remoteMarker(protocol)
+  class PrivacyGatewayService extends protocol.TypertRemoteService {
+    // a plain field: cordis hands the service out behind a Proxy, which a #field does not survive
+    readonly source: OverviewSource
+
+    constructor(ctx: Context, source: OverviewSource) {
+      super(ctx, NAMESPACE)
+      this.source = source
+    }
+
+    /** The state, the sums and the latest records; with `session`, only that session's. */
+    async overview(request: OverviewRequest): Promise<Overview> {
+      const session = typeof request?.session === 'string' && request.session !== '' ? request.session : undefined
+      return this.source.overview(clampLimit(request?.limit), session)
+    }
+
+    /** The providers with an adapter, for the excludeProviders choice. */
+    async providers(): Promise<ProviderEntry[]> {
+      return this.source.providers?.() ?? []
+    }
+
+    /** Clears the history; the value table stays, so replies on their way are still restored. */
+    async reset(): Promise<ResetResult> {
+      if (!this.source.reset) throw new Error('reset is not offered')
+      return this.source.reset()
+    }
+
+    /** Turns masking on or off for one session; answers whether it is on now. */
+    async sessionMasking(request: SessionMaskingRequest): Promise<{ on: boolean }> {
+      const session = request?.session
+      // the id is written to the switch file and the log: one the host would not make is refused
+      if (!isSessionId(session) || typeof request?.on !== 'boolean') throw new Error(`a session id (1–${MAX_SESSION_ID} of A–Z, a–z, 0–9, _ . : -) and on: true|false are needed`)
+      if (!this.source.setSessionMasking) throw new Error('per-session masking is not offered')
+      return { on: this.source.setSessionMasking(session, request.on) }
+    }
+
+    /** One history query (docs/adr/0039); the answer says whether it is built, paused or done. */
+    async records(request: RecordsRequest): Promise<QueryReply> {
+      if (!this.source.records) throw new Error('history query is not offered')
+      const mode = parseMode(request)
+      if (!mode) throw new Error('a query mode and the fields it names are needed')
+      return this.source.records(mode)
+    }
+
+    /** One stored row by its ref, or null when it is no longer held (docs/adr/0039). */
+    async record(request: RecordRequest): Promise<RecordDetail | null> {
+      if (!this.source.record) throw new Error('record detail is not offered')
+      const ref = request?.ref
+      if (typeof ref !== 'string' || ref === '') throw new Error('a record ref is needed')
+      return this.source.record(ref)
+    }
+
+    /** One recorded request as the vendor got it, or null. */
+    async vendorView(request: VendorViewRequest): Promise<VendorView | null> {
+      const key = request?.key
+      if (typeof key !== 'number' || !Number.isSafeInteger(key)) return null
+      return this.source.vendorView?.(key) ?? null
+    }
+  }
+  for (const method of REMOTE_METHODS) mark(PrivacyGatewayService, method)
+  return PrivacyGatewayService as unknown as PrivacyGatewayServiceClass
+}
+
 
 /**
  * Marks `overview` as a Remote method, as `@Remote('overview')` would: Node
@@ -294,26 +334,30 @@ export class PrivacyGatewayService extends ServiceBase {
  * decorator is applied by hand. Its initializer records the marker on the
  * prototype, which is what the Gateway's source mode reads.
  */
-function markRemote(cls: { prototype: object }, method: string): void {
-  const inits: Array<() => void> = []
-  const decorate = remoteMethod(method) as unknown as (value: unknown, context: unknown) => void
-  decorate((cls.prototype as Record<string, unknown>)[method], {
-    kind: 'method',
-    name: method,
-    static: false,
-    private: false,
-    metadata: undefined,
-    access: { has: (o: object) => method in o, get: (o: Record<string, unknown>) => o[method] },
-    addInitializer: (fn: () => void) => inits.push(fn),
-  })
-  const probe = Object.create(cls.prototype) as object
-  for (const fn of inits) fn.call(probe)
+function remoteMarker(protocol: TypertProtocol): (cls: { prototype: object }, method: string) => void {
+  return (cls, method) => {
+    const inits: Array<() => void> = []
+    const decorate = protocol.Remote(method) as unknown as (value: unknown, context: unknown) => void
+    decorate((cls.prototype as Record<string, unknown>)[method], {
+      kind: 'method',
+      name: method,
+      static: false,
+      private: false,
+      metadata: undefined,
+      access: { has: (o: object) => method in o, get: (o: Record<string, unknown>) => o[method] },
+      addInitializer: (fn: () => void) => inits.push(fn),
+    })
+    const probe = Object.create(cls.prototype) as object
+    for (const fn of inits) fn.call(probe)
+  }
 }
 
-markRemote(PrivacyGatewayService, 'overview')
-markRemote(PrivacyGatewayService, 'records')
-markRemote(PrivacyGatewayService, 'record')
-markRemote(PrivacyGatewayService, 'vendorView')
-markRemote(PrivacyGatewayService, 'providers')
-markRemote(PrivacyGatewayService, 'reset')
-markRemote(PrivacyGatewayService, 'sessionMasking')
+/**
+ * The class the entry mounts when the protocol is there at load time; the entry
+ * builds its own from `createPrivacyGatewayService` so a retried load still gets
+ * a working card.
+ */
+export const PrivacyGatewayService: PrivacyGatewayServiceClass | undefined = (() => {
+  const protocol = loadRemoteProtocol()
+  return protocol === undefined ? undefined : createPrivacyGatewayService(protocol)
+})()

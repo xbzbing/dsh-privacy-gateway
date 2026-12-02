@@ -35,20 +35,23 @@ test('the plugin loads where its optional peers do not resolve', (t) => {
   const script = [
     `const remote = await import(${JSON.stringify(at('remote.ts'))})`,
     `const config = await import(${JSON.stringify(at('config.ts'))})`,
-    'const service = new remote.PrivacyGatewayService({}, { overview: () => ({ active: true }) })',
+    'const first = remote.hasRemoteProtocol()',
+    'const second = remote.hasRemoteProtocol()',
     'console.log(JSON.stringify({',
-    '  protocol: remote.hasRemoteProtocol(),',
-    '  service: typeof remote.PrivacyGatewayService === "function",',
-    '  overview: typeof service.overview === "function",',
+    '  protocol: first,',
+    '  retried: second,',
+    '  serviceClass: remote.PrivacyGatewayService === undefined,',
+    '  factory: typeof remote.createPrivacyGatewayService === "function",',
     '  schema: config.Config === undefined,',
     '  enabled: config.resolveConfig({}).enabled,',
     '}))',
   ].join('\n')
   const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
-  const seen = JSON.parse(out.trim()) as { protocol: boolean; service: boolean; overview: boolean; schema: boolean; enabled: boolean }
+  const seen = JSON.parse(out.trim()) as { protocol: boolean; retried: boolean; serviceClass: boolean; factory: boolean; schema: boolean; enabled: boolean }
   assert.equal(seen.protocol, false, `the copy must see no protocol; something above ${dir} provides it`)
-  assert.equal(seen.service, true, 'the module still loads, so the rest of the entry does too')
-  assert.equal(seen.overview, true, 'the service stays answerable where the fallback base is a plain class')
+  assert.equal(seen.retried, false, 'a failed load is not remembered as a failure, so the entry can ask again')
+  assert.equal(seen.serviceClass, true, 'with no protocol there is no class to mount, and the module still loads')
+  assert.equal(seen.factory, true, 'the factory is what the entry mounts once a retried load succeeds')
   assert.equal(seen.schema, true, 'without schemastery there is no settings form, and nothing else asks for one')
   assert.equal(seen.enabled, true, 'the gateway runs on the defaults the cordis config does not override')
 })

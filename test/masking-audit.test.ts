@@ -211,6 +211,7 @@ test('warned keys and descendants never reach records, JSONL, or Remote payload 
     assert.ok(key)
     noValues(recent)
     noValues(e.records.stats())
+    assert.ok(PrivacyGatewayService, 'the tests run on a host that resolves the optional protocol')
     const service = new PrivacyGatewayService(new Context(), {
       overview: (limit) => ({ active: true, secrets: true, personal: false, record: true, values: e.values, recent: e.records.recent(limit), stats: e.records.stats() }),
       vendorView: (key) => {

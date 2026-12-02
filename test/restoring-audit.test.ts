@@ -36,6 +36,7 @@ function setup(guard: ToolGuard = 'block', shape = false) {
 
 async function remoteText(engine: PrivacyEngine): Promise<string> {
   const ctx = new Context()
+  assert.ok(PrivacyGatewayService, 'the tests run on a host that resolves the optional protocol')
   const fiber = ctx.plugin(PrivacyGatewayService, { overview: () => ({ active: true, secrets: true, personal: false, record: true, values: engine.values, stats: engine.records.stats(), recent: engine.records.recent() }) })
   await fiber
   try {

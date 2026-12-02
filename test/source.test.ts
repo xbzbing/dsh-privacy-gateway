@@ -164,6 +164,7 @@ test('a session id from the browser is checked, and logged quoted', async () => 
   for (const bad of ['', 'a'.repeat(129), 'a\nb', 'a b', 'a/b', '会话', 7, undefined]) assert.equal(isSessionId(bad), false, String(bad))
   const ctx = new Context()
   const asked: string[] = []
+  assert.ok(PrivacyGatewayService, 'the tests run on a host that resolves the optional protocol')
   const fiber = ctx.plugin(PrivacyGatewayService, {
     overview: () => {
       throw new Error('not asked')

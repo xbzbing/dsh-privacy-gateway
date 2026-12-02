@@ -10,7 +10,7 @@ import { makeSkip, routeStream } from './providers.ts'
 import { QueryEngine } from './query.ts'
 import { RecordStore } from './records.ts'
 import type { OverviewSource } from './remote.ts'
-import { hasRemoteProtocol, isSessionId, PrivacyGatewayService } from './remote.ts'
+import { createPrivacyGatewayService, isSessionId, loadRemoteProtocol } from './remote.ts'
 import { SessionSwitches } from './sessions.ts'
 import { StepBook } from './steps.ts'
 import { isMaskedRequest, makeStreamListener, type StreamLlm, type WireChunk, type WireRequest } from './stream.ts'
@@ -131,6 +131,10 @@ export const name = 'dsh-privacy-gateway'
 
 /** The longest title or workspace name a record keeps, in characters (docs/adr/0020). */
 const NAME_CHARS = 200
+
+/** How often, and how far apart, the settings card retries a protocol load that failed at startup. */
+const CARD_RETRIES = 20
+const CARD_RETRY_MS = 250
 
 /** The first `max` characters of `text`, by code point, so no surrogate pair is split. */
 function clipChars(text: string, max: number): string {
@@ -428,38 +432,55 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     }
     // The protocol is an optional peer the host provides: without it there is no
     // Remote service to mount, and the gateway, /privacy and the records are
-    // unaffected (docs/adr/0011). Saying so once beats mounting a service that
-    // cannot answer.
-    if (!hasRemoteProtocol()) {
-      ctx.logger.warn('dsh-privacy-gateway: the settings card is off: @deepseek-ai/dsh-typert-protocol, an optional peer this host provides, does not resolve from this profile. The gateway, /privacy and the records still work.')
-    } else {
+    // unaffected (docs/adr/0011). A load can fail for a moment while another
+    // plugin's install rewrites the profile's node_modules, so a failure is
+    // retried here for a few seconds rather than costing the card until dsh
+    // restarts (the gateway keeps running, so nothing else would show it).
+    // cordis's `plugin` is optional on the structural context; the block above only runs when it is there
+    const mount = ctx.plugin
+    let gaveUp = false
+    let retries = CARD_RETRIES
+    const mountCard = (): void => {
+      const protocol = loadRemoteProtocol()
+      if (protocol === undefined) {
+        if (retries > 0) {
+          retries--
+          setTimeout(mountCard, CARD_RETRY_MS)
+          return
+        }
+        if (gaveUp) return
+        gaveUp = true
+        ctx.logger.warn('dsh-privacy-gateway: the settings card is off: @deepseek-ai/dsh-typert-protocol, an optional peer this host provides, does not resolve from this profile. The gateway, /privacy and the records still work.')
+        return
+      }
       // Mounted right here, while the fiber is still the one running apply().
       // Deferring it behind a dynamic import used to lose the endpoint on a
       // remount: that fiber's teardown could remove the service key after the
       // late registration had added it, leaving the page calling an endpoint
-      // nothing answered (docs/adr/0039).
+      // nothing answered (docs/adr/0039). A retry only ever mounts once.
       try {
-        ctx.plugin(PrivacyGatewayService, source)
+        mount(createPrivacyGatewayService(protocol), source)
       } catch (err) {
         ctx.logger.warn('dsh-privacy-gateway: the settings card has no data', err)
+        return
       }
       // The mount runs on a child fiber, so a failure inside it is that fiber's,
       // not a throw here: the gateway keeps running while every card call answers
       // 404. Say it once, and name the usual cause: a plugin-local cordis or
       // typert-protocol that does not match the host's (docs/adr/0039).
-      if (typeof ctx.get === 'function') {
-        queueMicrotask(() => {
-          let mounted: unknown
-          try {
-            mounted = ctx.get?.('privacyGateway')
-          } catch {
-            mounted = undefined
-          }
-          if (mounted !== undefined) return
-          ctx.logger.warn('dsh-privacy-gateway: the settings card service did not mount; its counts and settings will read as unavailable. Check that @deepseek-ai/cordis and @deepseek-ai/dsh-typert-protocol resolve to the versions the host runs (a link: install uses this package\'s own node_modules)')
-        })
-      }
+      if (typeof ctx.get !== 'function') return
+      queueMicrotask(() => {
+        let mounted: unknown
+        try {
+          mounted = ctx.get?.('privacyGateway')
+        } catch {
+          mounted = undefined
+        }
+        if (mounted !== undefined) return
+        ctx.logger.warn('dsh-privacy-gateway: the settings card service did not mount; its counts and settings will read as unavailable. Check that @deepseek-ai/cordis and @deepseek-ai/dsh-typert-protocol resolve to the versions the host runs (a link: install uses this package\'s own node_modules)')
+      })
     }
+    mountCard()
   }
   // Where each session is in its turns: the host appends `step/start` to the session's log before it makes the
   // call, and this feed hands each entry over, so a record can name the turn and step it went in (docs/adr/0030).
