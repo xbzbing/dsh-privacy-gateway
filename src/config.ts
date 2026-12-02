@@ -1,4 +1,8 @@
-import Schema from '@deepseek-ai/schemastery'
+import { createRequire } from 'node:module'
+
+// type-only: the schema is built at load time from the host's own schemastery copy, so a host
+// without one loses the form instead of failing this module's import
+import type Schema from '@deepseek-ai/schemastery'
 
 /**
  * Plugin configuration (cordis config object, injected via cordis.patch.yml).
@@ -138,35 +142,71 @@ export interface PrivacyGatewayConfig {
   showPanel?: boolean | LiveValue<boolean>
 }
 
-// the cast: a volatile field's input is a boolean and its output a live reference, which Schema<T> has one type for
-export const Config = Schema.object({
-  enabled: Schema.boolean().default(true).volatile(),
-  intercept: Schema.union(['stream', 'dispatcher'] as const).default('dispatcher').volatile().description('工作模式，配置页的「拦截层」。两层使用相同的脱敏规则，但场景范围不同：dispatcher（默认）处理经过全局 undici dispatcher 的 JSON 模型请求，在最终请求体上脱敏；llm/stream 处理经过 DSH llm/stream 的模型调用，在 adapter 序列化前对支持的结构化文本字段脱敏。两层的功能差异与当前 DSH 的 waterfall 限制见 docs/adr/0040 / Working mode, the page’s “Layer”. Both layers use the same masking rules but cover different scenarios: dispatcher (default) masks JSON model requests through the global undici dispatcher at the final request body; llm/stream masks supported structured text fields in DSH llm/stream calls before adapter serialization. See docs/adr/0040 for functional differences and the current DSH waterfall limitation.'),
-  secrets: Schema.boolean().default(true).volatile(),
-  personal: Schema.boolean().default(false).volatile(),
-  words: Schema.array(Schema.string()).default([]).volatile(),
-  allow: Schema.array(Schema.string()).default([]).volatile(),
-  actions: Schema.dict(Schema.union(['mask', 'warn', 'block'] as const)).default({}),
-  toolGuard: Schema.union(['off', 'warn', 'block'] as const).default('off').volatile(),
-  shape: Schema.boolean().default(false).volatile(),
-  restoreLog: Schema.boolean().default(false).volatile(),
-  maskKeys: Schema.boolean().default(true).volatile(),
-  cookieNames: Schema.array(Schema.string()).default([]),
-  cookieKeep: Schema.array(Schema.string()).default(['lang', 'locale', 'theme', 'tz']),
-  protectEnvBlock: Schema.boolean().default(true),
-  protectTools: Schema.boolean().default(true),
-  excludeHosts: Schema.array(Schema.string()).default([]),
-  excludeProviders: Schema.array(Schema.string()).default([]).volatile().description(EXCLUDE_PROVIDERS_DESCRIPTION),
-  maxValues: Schema.number().step(1).min(100).default(5000),
-  record: Schema.boolean().default(true).volatile(),
-  keepDays: Schema.number().step(1).min(1).default(30).volatile(),
-  keepMegabytes: Schema.number().step(1).min(1).default(100),
-  keepRecords: Schema.number().step(1).min(10).default(500),
-  vendorView: Schema.boolean().default(false).volatile(),
-  recordContext: Schema.boolean().default(true).volatile(),
-  // volatile: the configuration page edits these live, without remounting the gateway (docs/adr/0017, 0021)
-  showPanel: Schema.boolean().default(false).volatile().description(SHOW_PANEL_DESCRIPTION),
-}) as unknown as Schema<PrivacyGatewayConfig>
+/**
+ * The schemastery factory, as the package's default export: what `Schema.object`
+ * and the other builders come from.
+ */
+type SchemaFactory = (typeof import('@deepseek-ai/schemastery'))['default']
+
+/** The settings schema the host reads back; only `toJSON()` matters to it. */
+type ConfigSchema = Schema<PrivacyGatewayConfig>
+
+/**
+ * schemastery is an optional peer: the host ships it and builds every plugin's
+ * settings form with it. Declaring it a dependency instead makes pnpm install a
+ * second copy beside the host's (the range cannot admit the host's pre-release),
+ * and every profile install that changes the dependency set rewrites that copy:
+ * a host that imports the plugin inside the window keeps the failure for the
+ * rest of the process. Sharing the host's copy is also what its settings service
+ * reads back. A host that does not offer it loses only the settings form:
+ * `Config` is then undefined, and the gateway runs on `defaults` and
+ * cordis.patch.yml — a static import would fail this whole entry instead.
+ */
+const schemaFactory = ((): SchemaFactory | undefined => {
+  try {
+    const loaded = createRequire(import.meta.url)('@deepseek-ai/schemastery') as { default?: unknown } | undefined
+    const factory = (loaded?.default ?? loaded) as SchemaFactory | undefined
+    return typeof factory?.object === 'function' ? factory : undefined
+  } catch {
+    return undefined
+  }
+})()
+
+/** The configuration form; each field here also needs a `cfg.f.<key>` in both locales (test/fields.test.ts). */
+function settingsSchema(Schema: SchemaFactory): ConfigSchema {
+  // the cast: a volatile field's input is a boolean and its output a live reference, which Schema<T> has one type for
+  return Schema.object({
+    enabled: Schema.boolean().default(true).volatile(),
+    intercept: Schema.union(['stream', 'dispatcher'] as const).default('dispatcher').volatile().description('工作模式，配置页的「拦截层」。两层使用相同的脱敏规则，但场景范围不同：dispatcher（默认）处理经过全局 undici dispatcher 的 JSON 模型请求，在最终请求体上脱敏；llm/stream 处理经过 DSH llm/stream 的模型调用，在 adapter 序列化前对支持的结构化文本字段脱敏。两层的功能差异与当前 DSH 的 waterfall 限制见 docs/adr/0040 / Working mode, the page’s “Layer”. Both layers use the same masking rules but cover different scenarios: dispatcher (default) masks JSON model requests through the global undici dispatcher at the final request body; llm/stream masks supported structured text fields in DSH llm/stream calls before adapter serialization. See docs/adr/0040 for functional differences and the current DSH waterfall limitation.'),
+    secrets: Schema.boolean().default(true).volatile(),
+    personal: Schema.boolean().default(false).volatile(),
+    words: Schema.array(Schema.string()).default([]).volatile(),
+    allow: Schema.array(Schema.string()).default([]).volatile(),
+    actions: Schema.dict(Schema.union(['mask', 'warn', 'block'] as const)).default({}),
+    toolGuard: Schema.union(['off', 'warn', 'block'] as const).default('off').volatile(),
+    shape: Schema.boolean().default(false).volatile(),
+    restoreLog: Schema.boolean().default(false).volatile(),
+    maskKeys: Schema.boolean().default(true).volatile(),
+    cookieNames: Schema.array(Schema.string()).default([]),
+    cookieKeep: Schema.array(Schema.string()).default(['lang', 'locale', 'theme', 'tz']),
+    protectEnvBlock: Schema.boolean().default(true),
+    protectTools: Schema.boolean().default(true),
+    excludeHosts: Schema.array(Schema.string()).default([]),
+    excludeProviders: Schema.array(Schema.string()).default([]).volatile().description(EXCLUDE_PROVIDERS_DESCRIPTION),
+    maxValues: Schema.number().step(1).min(100).default(5000),
+    record: Schema.boolean().default(true).volatile(),
+    keepDays: Schema.number().step(1).min(1).default(30).volatile(),
+    keepMegabytes: Schema.number().step(1).min(1).default(100),
+    keepRecords: Schema.number().step(1).min(10).default(500),
+    vendorView: Schema.boolean().default(false).volatile(),
+    recordContext: Schema.boolean().default(true).volatile(),
+    // volatile: the configuration page edits these live, without remounting the gateway (docs/adr/0017, 0021)
+    showPanel: Schema.boolean().default(false).volatile().description(SHOW_PANEL_DESCRIPTION),
+  }) as unknown as ConfigSchema
+}
+
+/** What the configuration page edits; absent on a host that does not resolve schemastery. */
+export const Config: ConfigSchema | undefined = schemaFactory === undefined ? undefined : settingsSchema(schemaFactory)
 
 export type ResolvedConfig = Required<Omit<PrivacyGatewayConfig, 'showPanel' | 'excludeProviders' | 'intercept'>> & { showPanel: boolean; excludeProviders: string[]; intercept: Intercept }
 

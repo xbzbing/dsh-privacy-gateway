@@ -12,6 +12,7 @@ test('the page’s defaults are the host’s', () => {
 })
 
 test('every field the page edits is volatile, so the settings service lets it be written', () => {
+  assert.ok(Config, 'schemastery is a devDependency: the tests build the real schema')
   const root = Config.toJSON() as unknown as { uid: number; refs: Record<number, { dict?: Record<string, number> }> }
   const dict = root.refs[root.uid]?.dict ?? {}
   for (const f of FIELDS) {

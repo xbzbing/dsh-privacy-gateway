@@ -10,7 +10,7 @@ import { makeSkip, routeStream } from './providers.ts'
 import { QueryEngine } from './query.ts'
 import { RecordStore } from './records.ts'
 import type { OverviewSource } from './remote.ts'
-import { isSessionId, PrivacyGatewayService } from './remote.ts'
+import { hasRemoteProtocol, isSessionId, PrivacyGatewayService } from './remote.ts'
 import { SessionSwitches } from './sessions.ts'
 import { StepBook } from './steps.ts'
 import { isMaskedRequest, makeStreamListener, type StreamLlm, type WireChunk, type WireRequest } from './stream.ts'
@@ -426,31 +426,39 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
         return body === undefined ? null : { key, body }
       },
     }
-    // Mounted right here, while the fiber is still the one running apply().
-    // Deferring it behind a dynamic import used to lose the endpoint on a
-    // remount: that fiber's teardown could remove the service key after the
-    // late registration had added it, leaving the page calling an endpoint
-    // nothing answered (docs/adr/0039).
-    try {
-      ctx.plugin(PrivacyGatewayService, source)
-    } catch (err) {
-      ctx.logger.warn('dsh-privacy-gateway: the settings card has no data', err)
-    }
-    // The mount runs on a child fiber, so a failure inside it is that fiber's,
-    // not a throw here: the gateway keeps running while every card call answers
-    // 404. Say it once, and name the usual cause: a plugin-local cordis or
-    // typert-protocol that does not match the host's (docs/adr/0039).
-    if (typeof ctx.get === 'function') {
-      queueMicrotask(() => {
-        let mounted: unknown
-        try {
-          mounted = ctx.get?.('privacyGateway')
-        } catch {
-          mounted = undefined
-        }
-        if (mounted !== undefined) return
-        ctx.logger.warn('dsh-privacy-gateway: the settings card service did not mount; its counts and settings will read as unavailable. Check that @deepseek-ai/cordis and @deepseek-ai/dsh-typert-protocol resolve to the versions the host runs (a link: install uses this package\'s own node_modules)')
-      })
+    // The protocol is an optional peer the host provides: without it there is no
+    // Remote service to mount, and the gateway, /privacy and the records are
+    // unaffected (docs/adr/0011). Saying so once beats mounting a service that
+    // cannot answer.
+    if (!hasRemoteProtocol()) {
+      ctx.logger.warn('dsh-privacy-gateway: the settings card is off: @deepseek-ai/dsh-typert-protocol, an optional peer this host provides, does not resolve from this profile. The gateway, /privacy and the records still work.')
+    } else {
+      // Mounted right here, while the fiber is still the one running apply().
+      // Deferring it behind a dynamic import used to lose the endpoint on a
+      // remount: that fiber's teardown could remove the service key after the
+      // late registration had added it, leaving the page calling an endpoint
+      // nothing answered (docs/adr/0039).
+      try {
+        ctx.plugin(PrivacyGatewayService, source)
+      } catch (err) {
+        ctx.logger.warn('dsh-privacy-gateway: the settings card has no data', err)
+      }
+      // The mount runs on a child fiber, so a failure inside it is that fiber's,
+      // not a throw here: the gateway keeps running while every card call answers
+      // 404. Say it once, and name the usual cause: a plugin-local cordis or
+      // typert-protocol that does not match the host's (docs/adr/0039).
+      if (typeof ctx.get === 'function') {
+        queueMicrotask(() => {
+          let mounted: unknown
+          try {
+            mounted = ctx.get?.('privacyGateway')
+          } catch {
+            mounted = undefined
+          }
+          if (mounted !== undefined) return
+          ctx.logger.warn('dsh-privacy-gateway: the settings card service did not mount; its counts and settings will read as unavailable. Check that @deepseek-ai/cordis and @deepseek-ai/dsh-typert-protocol resolve to the versions the host runs (a link: install uses this package\'s own node_modules)')
+        })
+      }
     }
   }
   // Where each session is in its turns: the host appends `step/start` to the session's log before it makes the

@@ -58,6 +58,7 @@ test('manifest declares no install-time lifecycle scripts', () => {
 })
 
 test('Config defaults and round-trips through toJSON', () => {
+  assert.ok(Config, 'schemastery is a devDependency: the tests build the real schema')
   const parsed = Config({}) as Record<string, unknown>
   // the fields the configuration page edits are volatile: they come as live references
   assert.equal(liveBool(parsed.showPanel, true), false)
@@ -69,7 +70,8 @@ test('Config defaults and round-trips through toJSON', () => {
   assert.equal(resolveConfig({ enabled: false }).enabled, false)
   assert.equal(resolveConfig({ intercept: 'stream' }).intercept, 'stream')
   assert.equal(resolveConfig({ intercept: 'nope' as never }).intercept, 'dispatcher')
-  assert.doesNotThrow(() => JSON.stringify(Config.toJSON()))
+  const wire = Config.toJSON()
+  assert.doesNotThrow(() => JSON.stringify(wire))
 })
 
 test('resolveConfig clamps what the schema cannot', () => {

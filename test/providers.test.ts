@@ -25,6 +25,7 @@ test('isExcluded matches a provider id in any case, and nothing else', () => {
 })
 
 test('excludeProviders defaults to none and parses through the volatile reference', () => {
+  assert.ok(Config, 'schemastery is a devDependency: the tests build the real schema')
   assert.deepEqual(liveStrings(Config({}).excludeProviders), [])
   assert.deepEqual(liveStrings(Config({ excludeProviders: ['deepseek'] }).excludeProviders), ['deepseek'])
   assert.deepEqual(resolveConfig(Config({ excludeProviders: ['a', 'b'] })).excludeProviders, ['a', 'b'])

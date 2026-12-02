@@ -294,6 +294,7 @@ test('the side-by-side view pretty-prints JSON, picks out each replaced place, a
 })
 
 /** What the settings wire carries: schemastery's toJSON() of the real schema, a reference table, not a nested dict. */
+assert.ok(Config, 'schemastery is a devDependency: the tests build the real schema')
 const WIRE = Config.toJSON() as unknown
 
 test('showPanel’s description holds the words the client half knows it by', () => {

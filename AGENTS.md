@@ -1,6 +1,6 @@
 # AGENTS.md
 
-dsh-privacy-gateway 是 DSH 的进程级脱敏网关（Cordis 插件，host + client 两半）。默认的 `dispatcher` 半把一个 undici dispatcher 挂在全局 dispatcher 前面：发往模型服务的请求里，密钥、凭据、个人信息和自定义敏感词换成占位符；回复里的占位符默认原样进会话日志（明文不进日志），配置页的 `restoreLog` 打开时再换回原值（ADR-0003）。走全局 fetch 的 provider 都经过它；`node:http` 直连、multipart / 表单 / 非 JSON body 和放行名单里的 provider 不经过（见 README「说明」）。另一个 `stream` 半在 `llm/stream` 结构化层、adapter 序列化之前做同样的事，由 volatile 的 `intercept` 二选一，两者互斥（ADR-0040）；因为宿主 `next()` 不接受替换后的 options，它改写后会再调一次 `llm.stream`。ESM（`"type": "module"`）、TypeScript、Node >= 22.19、pnpm。
+dsh-privacy-gateway 是 DSH 的进程级脱敏网关（Cordis 插件，host + client 两半）。默认的 `dispatcher` 半把一个 undici dispatcher 挂在全局 dispatcher 前面：发往模型服务的请求里，密钥、凭据、个人信息和自定义敏感词换成占位符；回复里的占位符默认原样进会话日志（明文不进日志），配置页的 `restoreLog` 打开时再换回原值（ADR-0003）。走全局 fetch 的 provider 都经过它；`node:http` 直连、multipart / 表单 / 非 JSON body 和放行名单里的 provider 不经过（见 README「说明」）。另一个 `stream` 半在 `llm/stream` 结构化层、adapter 序列化之前做同样的事，由 volatile 的 `intercept` 二选一，两者互斥（ADR-0040）；因为宿主 `next()` 不接受替换后的 options，它改写后会再调一次 `llm.stream`。ESM（`"type": "module"`）、TypeScript、Node >= 24.9.0（随 DSH 0.2.2）、pnpm。
 
 每个决策都有 ADR，见 [docs/adr/README.md](docs/adr/README.md)。改行为前先读相关 ADR。
 
@@ -58,13 +58,14 @@ pnpm build    # tsdown 构建 lib/index.js，esbuild 构建 lib/client.js
   - 放行（`enabled` 关、排除的 provider、关闭了脱敏的会话）只能由明确的条件触发。空串、`undefined` 不能被当成放行：曾经因为 `provider: ''` 被当成排除，所有带会话 id 的请求都没脱敏。改 `skip` 或 `providers.ts` 时，补一条「带会话 id、未排除的请求必须脱敏」的回归测试。
   - 落盘文件权限 0600，原子写（临时文件 + rename）。
   - 会让内容原样发出或删除数据的操作，界面上要二次确认（RiskConfirmation）。
+- **宿主共享的包用可选 peer，开发依赖钉 rc 线**：`devDependencies` 里的 `@deepseek-ai/*` 取 DSH 同一个 rc 发布带的版本（现在是 `0.2.2-rc.5` 那组：cordis `4.1.0`、schemastery `3.19.0`、typert-protocol `0.2.2-rc.5`），不钉 alpha 开发线。`engines.node`（`>=24.9.0`，取依赖的 DSH 0.2.2 自己声明的下限）与 `engines.dsh`（`>=0.2.2-rc.1 <0.3.0-0`）是宿主的版本闸门，改支持范围时一起改：宿主只按 `engines.dsh` 判兼容，而它用 `includePrerelease` 判范围，上界写 `<0.3.0` 会把 0.3 的预发布也放进来。`@deepseek-ai/schemastery` 与 `@deepseek-ai/dsh-typert-protocol` 由宿主提供，写在 `peerDependencies` + `peerDependenciesMeta.optional`（只在 `devDependencies` 里留一份给构建与测试），并在启动期用 `createRequire` 包在 `try` 里加载：写成 `dependencies` 时 pnpm 会在 profile 里为插件另装一份（`^3.18.4` 配宿主的 `3.20.0-alpha.2` 实测装成 3.19.0），装卸插件时那份副本被删掉再物化，运行中的宿主恰好 import 到就会把这次失败记到进程结束；而顶层静态 import 一个可选的包，缺了就是整个插件不再加载。
 - **配置页上的字段必须是 volatile**：dsh-settings 只能写 volatile 字段。新增页面字段时同步改 `config.ts`（schema、defaults、resolveConfig，需要热重建的加进 `LIVE_FIELDS`）、`client/fields.ts`、`client/locales/zh.ts` 与 `client/locales/en.ts` 的 `cfg.f.<key>` 与 `.hint`；`test/fields.test.ts` 会核对这些。并排显示的字段（`half`）在组内必须成对。
 - **文案**：`locales/zh.ts` 以 `zh` 为键的来源，`en` 必须有同样的键和同样的 `{参数}`。中文一律写「脱敏」，不写「遮蔽」。
 - **代码注释**用英文，按现有风格写成完整句子，说清原因；不写过程性注释。
 
 ## 文档与提交
 
-- README.md（中文）与 README.en.md 逐条对应，成对修改。README 不提 oc2dsh；安装命令带 `--profile web`。
+- README.md（中文）与 README.en.md 逐条对应，成对修改。README 不提 oc2dsh；安装命令带 `--profile web`。README 只写用户要用的东西：小功能、排障步骤、依赖与实现取舍不进 README，写进 AGENTS.md 或代码注释。
 - 行为或界面有决策性变化时新增 ADR（中文，编号接着最大号），并在 `docs/adr/README.md` 的表里加一行；修改已有决策时在原 ADR 里补充说明。
 - 提交信息用中文 Conventional Commits（`feat:`、`fix:`、`docs:`…），只描述最终状态，不写过程。
 - 只在用户要求时推送：`git push origin main`。发布流程见 ADR-0007，`package.json` 带 `"private": true` 时不会发布。

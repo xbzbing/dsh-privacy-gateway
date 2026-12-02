@@ -1,8 +1,49 @@
+import { createRequire } from 'node:module'
+
 import type { Context } from '@deepseek-ai/cordis'
-import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 
 import type { MaskRecord, Stats } from './records.ts'
 import { MAX_LIMIT, type QueryEvent, type QueryMode, type QueryReply } from './query.ts'
+
+/**
+ * The two pieces this plugin uses from `@deepseek-ai/dsh-typert-protocol`,
+ * typed here rather than imported so the module loads on a host that does not
+ * offer the package at all.
+ */
+export interface TypertProtocol {
+  /** Marks one method as Remote; `markRemote` applies it by hand (no decorator syntax). */
+  Remote(name: string): unknown
+  /** Cordis Service base whose key the Typert Gateway reads. */
+  TypertRemoteService: new (ctx: Context, serviceKey: string) => object
+}
+
+/**
+ * The protocol is an optional peer: the host provides it, and a host that does
+ * not must lose only the settings card (docs/adr/0011), never the gateway. A
+ * static `import` cannot be caught — one unresolvable optional package would
+ * fail this whole entry, and the host keeps that failure for the rest of the
+ * process — so it is loaded through `require`, whose failure `try` sees. Node 24
+ * can require a synchronous ESM graph, which this one is; a Node that cannot
+ * takes the same degraded path as a missing package.
+ */
+const protocol = ((): TypertProtocol | undefined => {
+  try {
+    return createRequire(import.meta.url)('@deepseek-ai/dsh-typert-protocol') as TypertProtocol
+  } catch {
+    return undefined
+  }
+})()
+
+/** Whether this host resolves the optional protocol; absent, the card is off and the gateway still runs. */
+export function hasRemoteProtocol(): boolean {
+  return protocol !== undefined
+}
+
+/** The service base, or a stand-in that registers nothing when the host has no protocol. */
+const ServiceBase: TypertProtocol['TypertRemoteService'] = protocol?.TypertRemoteService ?? class {}
+
+/** The Remote marker, or a decorator that marks nothing when the host has no protocol. */
+const remoteMethod: TypertProtocol['Remote'] = protocol?.Remote ?? (() => () => undefined)
 
 /**
  * What the settings card reads (design §7.4), through the typert Gateway as
@@ -188,7 +229,7 @@ export function parseMode(value: unknown): RecordsRequest | undefined {
   return undefined
 }
 
-export class PrivacyGatewayService extends TypertRemoteService {
+export class PrivacyGatewayService extends ServiceBase {
   // a plain field: cordis hands the service out behind a Proxy, which a #field does not survive
   readonly source: OverviewSource
 
@@ -255,7 +296,7 @@ export class PrivacyGatewayService extends TypertRemoteService {
  */
 function markRemote(cls: { prototype: object }, method: string): void {
   const inits: Array<() => void> = []
-  const decorate = Remote(method) as unknown as (value: unknown, context: unknown) => void
+  const decorate = remoteMethod(method) as unknown as (value: unknown, context: unknown) => void
   decorate((cls.prototype as Record<string, unknown>)[method], {
     kind: 'method',
     name: method,
