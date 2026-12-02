@@ -69,6 +69,72 @@ test('a query reaches a record the memory no longer holds, and counts its unknow
   }
 })
 
+test('a query counts the rows the store read back from disk, once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const first = store(dir, 10)
+    first.add(row({ title: 'a', session: 's-1' }))
+    first.add(row({ title: 'b', session: 's-2' }))
+    first.add(row({ title: 'c', session: 's-1' }))
+    await first.flush()
+    // a second store over the same days is what a remount builds
+    const second = store(dir, 10)
+    await second.loaded
+    second.add(row({ title: 'd', session: 's-1' }))
+    const q = engine(second)
+    const all = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(all.status === 'ready' || all.status === 'partial', JSON.stringify(all))
+    if (all.status === 'ready' || all.status === 'partial') {
+      assert.equal(all.page.matchedRequests, 4)
+      assert.equal(all.page.items.length, 4)
+    }
+    const mine = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', session: 's-1' })
+    assert.ok(mine.status === 'ready' || mine.status === 'partial', JSON.stringify(mine))
+    if (mine.status === 'ready' || mine.status === 'partial') assert.equal(mine.page.matchedRequests, 3)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a query leaves out a row the memory holds for another day', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const yesterday = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
+    const first = store(dir, 10)
+    first.add(row({ title: 'old', time: yesterday }))
+    await first.flush()
+    const second = store(dir, 10)
+    await second.loaded
+    assert.equal(second.recent().length, 1, 'the memory holds the row')
+    const q = engine(second)
+    const today = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.ok(today.status === 'ready' || today.status === 'partial', JSON.stringify(today))
+    if (today.status === 'ready' || today.status === 'partial') assert.equal(today.page.matchedRequests, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a kept row pushed out of the ring during the load is read from disk again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const first = store(dir, 2)
+    for (let i = 0; i < 4; i++) first.add(row({ title: `d${i}` }))
+    await first.flush()
+    const second = store(dir, 2)
+    // added before the load has read the days: the ring keeps it and drops the
+    // oldest row read back from disk
+    second.add(row({ title: 'live' }))
+    await second.loaded
+    const q = engine(second)
+    const reply = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all', limit: 50 })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status === 'ready' || reply.status === 'partial') assert.equal(reply.page.matchedRequests, 5)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a query answers a page at a time and a cursor does not skip a row', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
   try {

@@ -638,6 +638,15 @@ export class RecordStore {
     return this.#ring.filter((r) => this.#live.has(r))
   }
 
+  /**
+   * Every row the memory holds, whether it was read back from disk at mount or
+   * added this run, oldest first. A query counts these rows here and skips
+   * their lines on disk, so one request is never counted twice (docs/adr/0039).
+   */
+  memoryRecords(): readonly MaskRecord[] {
+    return this.#ring
+  }
+
   /** The disk rows already kept in memory, as `day#offset`, so a query counts each once. */
   loadedLocations(): ReadonlySet<string> {
     return this.#loadedAt
@@ -932,12 +941,13 @@ export class RecordStore {
     let older: LoadedRecord[] = []
     let maxKey = 0
     const seen = new Set<number>()
+    // Where each kept row sits, so a query uses the memory copy instead of the
+    // line on disk (docs/adr/0039).
+    const places = new Map<LoadedRecord, string>()
     for (const day of days) {
       const t = emptyTotals()
       const need = this.#o.keepRecords - older.length
       const tail: LoadedRecord[] = []
-      // where each kept row sits, so a query uses this copy instead of the line on disk (docs/adr/0039)
-      const places = new Map<LoadedRecord, string>()
       const lines = createInterface({ input: createReadStream(join(dir, `${day}.jsonl`), { encoding: 'utf8' }), crlfDelay: Infinity })
       let offset = 0
       for await (const line of lines) {
@@ -962,15 +972,22 @@ export class RecordStore {
           }
         }
       }
-      for (const at of places.values()) this.#loadedAt.add(at)
       addTotals(this.#day(day), t)
       older = [...tail, ...older]
     }
     // keys go on from the largest on disk, should the clock have gone back since it was written
     lastKey = Math.max(lastKey, maxKey)
     // Legacy rows get keys only after the validated disk maximum is known, avoiding historical collisions.
-    const kept = older.map((r): MaskRecord => ({ ...r, key: r.key ?? this.#nextKey() }))
-    this.#ring = [...kept, ...this.#ring].slice(-this.#o.keepRecords)
+    const kept: Array<{ row: MaskRecord; at: string | undefined }> = older.map((r) => ({
+      row: { ...r, key: r.key ?? this.#nextKey() },
+      at: places.get(r),
+    }))
+    this.#ring = [...kept.map((k) => k.row), ...this.#ring].slice(-this.#o.keepRecords)
+    // A row added while the load ran can push the oldest kept row out of the
+    // ring; its line must then be read again rather than skipped as a row the
+    // memory holds.
+    const held = new Set(this.#ring)
+    for (const k of kept) if (k.at !== undefined && held.has(k.row)) this.#loadedAt.add(k.at)
   }
 
   #warn(message: string, err: unknown): void {

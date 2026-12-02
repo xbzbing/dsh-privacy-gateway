@@ -118,6 +118,8 @@ export type QueryErrorCode =
 export interface QueryStore {
   /** Settles once the days on disk are in the store, so a query does not count a row twice. */
   loaded?: Promise<void>
+  /** Every row the memory holds, read back from disk at mount or added this run. */
+  memoryRecords(): readonly MaskRecord[]
   liveRecords(): readonly MaskRecord[]
   loadedLocations(): ReadonlySet<string>
   droppedCounts(): ReadonlyMap<string, number>
@@ -151,7 +153,7 @@ interface Place {
   offset: number
   /** The line's fingerprint, so a rewritten file cannot answer for another row. */
   print: string
-  /** The row itself, for one this run holds in memory and no file answers for. */
+  /** The row itself, for one the memory holds: it answers rather than the line. */
   row?: LoadedRecord
 }
 
@@ -163,8 +165,8 @@ interface Candidate extends Place {
    * their context; the record is read again when a row is opened (docs/adr/0039).
    */
   summary: QuerySummary
-  /** The row itself, only for one this run holds in memory and no file answers for. */
-  live?: LoadedRecord
+  /** The row itself, only for one the memory holds (loaded from disk or added this run). */
+  memory?: LoadedRecord
 }
 
 interface Build {
@@ -424,9 +426,12 @@ export class QueryEngine {
       paused: false,
       stamps: new Map(),
     }
-    // A live record wins over the disk row of the same key, as the load does,
-    // and is itself a candidate: no file holds it yet.
-    for (const row of this.#o.store.liveRecords()) {
+    // A row the memory holds wins over its line on disk, as the load does, and
+    // is a candidate itself: the line below skips what the memory answers for.
+    // The memory also holds rows read back at mount, which no other pass counts.
+    for (const row of this.#o.store.memoryRecords()) {
+      const day = dayOf(new Date(row.time))
+      if (day < req.from || day >= req.to) continue
       if (row.key !== undefined) build.seen.add(row.key)
       if (req.session !== undefined && row.session !== req.session) continue
       if (!matches(row, req.event)) continue
@@ -434,7 +439,7 @@ export class QueryEngine {
       build.unmapped += row.unmapped
       build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
       const ref = nextRef(build)
-      build.rows.push({ day: dayOf(new Date(row.time)), offset: -1, print: '', ref, summary: summaryOf(row, ref), live: row })
+      build.rows.push({ day, offset: -1, print: '', ref, summary: summaryOf(row, ref), memory: row })
     }
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.length = this.#o.maxCandidates
@@ -569,7 +574,7 @@ export class QueryEngine {
     if (partial && build.page) return { status: 'partial', page: build.page, queryId: build.id }
     const rows = this.#ordered(build)
     const places = new Map<string, Place>()
-    for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.live ? { row: row.live } : {}) })
+    for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.memory ? { row: row.memory } : {}) })
     const reasons: string[] = []
     if (partial || build.stopped !== undefined) reasons.push(build.stopped ?? 'partial')
     const dropped = [...this.#o.store.droppedCounts()].filter(([day]) => day >= (build.req.from as string) && day < (build.req.to as string))
@@ -697,7 +702,7 @@ export class QueryEngine {
     for (const snap of this.#snapshots.values()) {
       const place = snap.places.get(ref)
       if (!place) continue
-      // a row this run holds in memory: no file answers for it
+      // a row the memory holds answers from it rather than from a line that may have moved
       if (place.row) return { row: place.row, ...(place.row.key !== undefined ? { key: place.row.key } : {}) }
       const path = this.#o.store.dayPath(place.day)
       if (path === undefined) return { code: 'RECORD_UNAVAILABLE', message: 'this record is no longer on disk' }
