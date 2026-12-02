@@ -99,7 +99,7 @@ export function RecordsSection(props: {
   const [page, setPage] = useState(0)
   const [size, setSize] = useState<number>(SIZE)
   const [sizeOpen, setSizeOpen] = useState(false)
-  const [jump, setJump] = useState('')
+  const [jump, setJump] = useState('1')
   const [jumpError, setJumpError] = useState<string | null>(null)
   /**
    * The size a new query asks for. It is held apart from the state above so a
@@ -211,7 +211,7 @@ export function RecordsSection(props: {
     askedFor.current = undefined
     setOpen(null)
     setPage(0)
-    setJump('')
+    setJump('1')
     setJumpError(null)
     setSizeOpen(false)
     // a new query starts from nothing: a page of the old snapshot must not answer for a new one
@@ -262,6 +262,14 @@ export function RecordsSection(props: {
       if (r.value.status === 'building' && r.value.queryId !== undefined) poll(r.value.queryId, ac.signal)
     })
   }
+
+  /**
+   * The box follows the page in hand, so its stepper walks from where the
+   * reader is rather than from the first page (docs/adr/0039).
+   */
+  useEffect(() => {
+    setJump(String(page + 1))
+  }, [page])
 
   /** Asks again from the start: the answer to a snapshot that expired, or a read that failed. */
   const restart = (): void => {
@@ -341,7 +349,6 @@ export function RecordsSection(props: {
       return
     }
     setJumpError(null)
-    setJump('')
     go(target.page)
   }
 
@@ -456,12 +463,13 @@ export function RecordsSection(props: {
             { className: 'pgw-pager__jump' },
             h(Input, {
               value: jump,
-              // a number input, so the browser's own stepper walks the page number
+              // a number input, so the browser's own stepper walks the page number;
+              // no max, or a one-page list would clamp every step back to 1 and a
+              // page past the end is refused by jumpTo with a reason
               type: 'number',
               inputMode: 'numeric',
               autoComplete: 'off',
               min: 1,
-              max: totalPages,
               step: 1,
               className: 'pgw-pager__jump-input',
               'aria-label': t('page.jumpAria'),
