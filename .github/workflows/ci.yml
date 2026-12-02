@@ -23,8 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # package.json engines: >=22.19.0 (undici 8's floor)
-        node: ['22.x', '24.x']
+        # package.json engines: >=24.9.0, the floor DSH 0.2.2 declares
+        node: ['24.x']
     steps:
       - uses: actions/checkout@v7
 
