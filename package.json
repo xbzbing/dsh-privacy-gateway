@@ -1,6 +1,6 @@
 {
   "name": "dsh-privacy-gateway",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "type": "module",
   "description": "Process-wide undici redaction gateway for DSH: masks matched, non-exempt secrets in model request bodies; replies keep placeholders by default, with optional restoration before the session log is written.",
   "icon": "./assets/icon.svg",
@@ -84,9 +84,9 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/schemastery": "3.19.0",
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "3.19.0",
     "@types/node": "^24.0.0",
     "@types/react": "18.3.31",
     "esbuild": "0.28.2",
