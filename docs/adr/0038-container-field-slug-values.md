@@ -22,3 +22,9 @@ issue #4：`export const GATEWAY_CREDENTIAL_HEADER = 'x-dsh-auth-gateway-…'` �
 - 放行的类收窄为：末位是容器词的字段名（`*_HEADER`、`*_ID`、`*_FILE`、`*_NAME`…）下、小写无数字的分段值——协议型 slug 与代号，issue #4 的误伤消失；`allow` 仍是兜底。
 - 仍然脱敏的：值含数字或大写、单段 ≥16 字符（ADR-0036 的 `correcthorsebatterystaple` 不受影响）、容器词表之外的一切字段名（`SECRET_V2`、`token_v2`、`clientsecret`、`DB_PASSWORD_HASH`、`credential_phrase` 都仍遮，有回归断言）、密语词收尾的字段名、URL 口令与自由文本路径、中文路径——ADR-0036 的断言原样保留。
 - 残余漏报面是「容器字段名 + 恰好小写分段无数字的真实口令」；issue 自己的方案只看值形状，连 `DB_PASSWORD=` 下的口令也会放行，本决策比它更窄。残余误伤面是「容器字段名 + 大写或带数字的非密钥值」，用 `allow` 放行，README 能力边界已写明。
+
+## 更新（2026-12-03）
+
+英文名称与中文分隔符组合中的裸 `key` 增加字段左边界：前一字符不得是 ASCII 字母、数字、下划线、点或连字符，与已有冒号/等号裸 `key` 规则一致。避免把 `projectKey：`、`lookup_key是` 的后缀当成密语词；`SECRET_NAMES` 中的明确密语名称仍可带以 `key` 结尾的字段扩展（中间最多 64 个 ASCII 字段字符，或一个空格），保留 `secretKey`、`tokenSigningKey`、`passwordDerivedKey`、`credentialKey` 等原有识别，不泛化任意字段后缀。`keyAt` 值判定不变，不引入容器词或 URL 豁免；厂商密钥、URL 内密码、已知值和自定义敏感词仍独立脱敏。
+
+误报值已经进入进程级值表时，只改配置不会清除映射。本修复不自动回溯删除：同一值也可能曾作为真实凭据出现，自动删除会失去 `known` 保护并影响在途回复还原。安装修复版并重新加载插件后，新引擎清除旧内存；这也会失去只靠 `known` 识别的真实值，旧占位符在重新遇到原值前可能无法还原，沿用 ADR-0009 的边界。已有会话日志与脱敏记录不重写。
