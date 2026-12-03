@@ -42,10 +42,10 @@ function checked58(payload: Buffer): string {
   return encode58(Buffer.concat([payload, checksum]))
 }
 
-function exact(value: string, prefix = '🛡️ ', suffix = ' end', bare = false): void {
+function exact(value: string, prefix = '🛡️ ', suffix = ' end'): void {
   const text = prefix + value + suffix
   const spans = cryptoSpans(text)
-  assert.deepEqual(spans, [{ start: prefix.length, end: prefix.length + value.length, kind: 'PRIVATE_KEY', by: 'rule', ...(bare ? { bare: true } : {}) }])
+  assert.deepEqual(spans, [{ start: prefix.length, end: prefix.length + value.length, kind: 'PRIVATE_KEY', by: 'rule' }])
   assert.equal(text.slice(spans[0]!.start, spans[0]!.end), value)
 }
 
@@ -76,6 +76,27 @@ test('EVM hex requires a nearby explicit private-key cue on the same line', () =
     exact(value, 'private_key=')
   }
   for (const size of [56, 57, 58, 59, 60, 61, 62, 63, 64]) exact('0x' + hex.slice(0, size), 'private_key=')
+})
+
+test('a JSON array element and a next-line assignment still carry the cue', () => {
+  const hex = '0x' + seed.toString('hex')
+  exact(hex, '{"private_key":["', '"]}')
+  exact(hex, 'private_key:\n  ')
+  exact(hex, 'private_key =\n\t')
+  assert.deepEqual(cryptoSpans('{"public_key":["' + hex + '"]}'), [])
+  assert.deepEqual(cryptoSpans('private_key:\n\n  ' + hex), [])
+})
+
+test('the per-request derivation budget bounds expensive candidates', () => {
+  const pairs = [0, 1, 2].map((i) => {
+    const s = createHash('sha256').update('budget-' + i).digest()
+    const pub = Buffer.from(createPublicKey(fromSeed(s)).export({ format: 'jwk' }).x!, 'base64url')
+    return encode58(Buffer.concat([s, pub]))
+  })
+  const text = pairs.join(' ')
+  assert.equal(cryptoSpans(text).length, 3)
+  assert.equal(cryptoSpans(text, { left: 1 }).length, 1)
+  assert.equal(cryptoSpans(text, { left: 0 }).length, 0)
 })
 
 test('EVM private cues do not override a public or hash subject before the cue', () => {
@@ -236,11 +257,11 @@ test('Solana and NEAR exports prove that the second half is the derived Ed25519 
   exact('ed25519:' + encode58(zeroPair))
 })
 
-test('64-byte Solana JSON arrays preserve exact formatting and bare-value status', () => {
+test('64-byte Solana JSON arrays preserve exact formatting', () => {
   const array = '[\n  ' + [...keypair].join(', \n  ') + '\n]'
-  exact(array, '', '', true)
-  exact(array, '{"keypair": ', '}', true)
-  exact(array, '[', ']', true)
+  exact(array, '', '')
+  exact(array, '{"keypair": ', '}')
+  exact(array, '[', ']')
   exact(array, 'keyfile: ', ' prose')
   exact(array, '"', '"')
   exact(JSON.stringify([...keypair]), '{"text":"a: ', ', rest"}')
@@ -253,7 +274,7 @@ test('64-byte Solana JSON arrays preserve exact formatting and bare-value status
   assert.deepEqual(cryptoSpans(JSON.stringify([...sign(null, Buffer.from('array signature'), privateKey)])), [])
   assert.deepEqual(cryptoSpans('["' + values.slice(0, 32).join(',') + '","' + values.slice(32).join(',') + '"]'), [])
   assert.deepEqual(cryptoSpans('[' + values.join(',') + ',]'), [])
-  assert.deepEqual(cryptoSpans('[' + ' '.repeat(4096) + values.join(',') + ']'), [])
+  assert.deepEqual(cryptoSpans('[' + ' '.repeat(16384) + values.join(',') + ']'), [])
 })
 
 const alphabet32 = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'

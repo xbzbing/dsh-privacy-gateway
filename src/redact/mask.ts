@@ -6,7 +6,7 @@ import { tagOf } from './key.ts'
 import type { KnownSpan, ValueTable } from './known.ts'
 import { bodies, hasPlaceholder } from './placeholder.ts'
 import { rules } from './rules.ts'
-import { cryptoSpans, publicWalletHex } from './crypto.ts'
+import { CRYPTO_BUDGET, MAX_KEYPAIR_TEXT, cryptoSpans, publicWalletHex, type CryptoBudget } from './crypto.ts'
 import { mnemonicSpans } from './mnemonic.ts'
 import { phoneSpans } from './phones.ts'
 import { shapeOf, splitName } from './shape.ts'
@@ -110,8 +110,6 @@ export class PrivateArrayTypeError extends Error {
   }
 }
 
-const MAX_KEYPAIR_TEXT = 16384
-
 /** A key holding an identifier the vendor matches against another (tool_call_id against its call's id). */
 function isID(key: string): boolean {
   return key === 'id' || key === 'ids' || key.endsWith('_id') || key.endsWith('_ids') || key.endsWith('Id') || key.endsWith('Ids')
@@ -141,16 +139,16 @@ function isObject(v: unknown): v is Record<string, unknown> {
 }
 
 /** Validate the parsed byte values, not one particular JSON number or whitespace spelling. */
-function canonicalKeypair(raw: string, info: ArrayInfo): string | undefined {
+function canonicalKeypair(raw: string, info: ArrayInfo, room: CryptoBudget): string | undefined {
   if (info.length !== 64 || !info.numbers) return undefined
   const value: unknown = JSON.parse(raw)
-  return canonicalKeypairValue(value)
+  return canonicalKeypairValue(value, room)
 }
 
-function canonicalKeypairValue(value: unknown): string | undefined {
+function canonicalKeypairValue(value: unknown, room: CryptoBudget): string | undefined {
   if (!Array.isArray(value) || value.length !== 64 || !value.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)) return undefined
   const canonical = JSON.stringify(value)
-  return cryptoSpans(canonical).some((f) => f.start === 0 && f.end === canonical.length) ? canonical : undefined
+  return cryptoSpans(canonical, room).some((f) => f.start === 0 && f.end === canonical.length) ? canonical : undefined
 }
 
 /**
@@ -278,6 +276,8 @@ interface Pass {
   route: string
   preview: boolean
   hits: Hit[]
+  /** Ed25519 derivations left for this request; created on first use. */
+  budget?: CryptoBudget
   warned?: Array<[string, string]>
   trueforms?: Array<[string, string]>
   /** A key's audit text, independent of its wire text. */
@@ -388,7 +388,7 @@ export class Masker {
     let found: Found[] = !knownOnly && o.words && o.words.length > 0 ? wordSpans(s, o.words) : []
     if (!knownOnly) {
       // Proven private-key formats precede generic named values; phrases stay one secret, not individual words.
-      if (o.secrets) found.push(...cryptoSpans(s), ...mnemonicSpans(s))
+      if (o.secrets) found.push(...cryptoSpans(s, this.#room(pass)), ...mnemonicSpans(s))
       for (const r of rules) {
         if (r.cat === 'secret' ? !o.secrets : !o.personal) continue
         found.push(...ruleSpans(r, forRules, lowerRules, view))
@@ -408,13 +408,16 @@ export class Masker {
     if (cookies.length > 0) found = [...cookies, ...found.filter((f) => f.by === 'word' || !cookies.some((c) => overlaps(f, c)))]
     found = noNumbers(s, noIDs(s, found))
     if (view) found = inRaw(raw, view, found)
-    // Raw JSON membership decides array syntax; decoded escaped quotes are not JSON delimiters.
-    found = found.map((f) => f.bare === true ? { ...f, bare: false } : f)
     return escaped ? inStrings(raw, found) : found
   }
 
+  /** One derivation budget per masked string pass; the whole request shares it. */
+  #room(pass: Pass): CryptoBudget {
+    return (pass.budget ??= { left: CRYPTO_BUDGET })
+  }
+
   /** Only complete numeric arrays of 64 parsed values receive expensive keypair validation. */
-  #parsedArrays(raw: string): Array<{ start: number; end: number; canonical: string; bare: boolean }> {
+  #parsedArrays(raw: string, room: CryptoBudget): Array<{ start: number; end: number; canonical: string; bare: boolean }> {
     if (!raw.includes('[')) return []
     try { JSON.parse(raw) } catch (err) { if (err instanceof SyntaxError) return []; throw err }
     const out: Array<{ start: number; end: number; canonical: string; bare: boolean }> = []
@@ -423,13 +426,13 @@ export class Masker {
       if (text.startsWith('[') && text.endsWith(']')) {
         let decoded: unknown
         try { decoded = JSON.parse(text) } catch (err) { if (!(err instanceof SyntaxError)) throw err }
-        const canonical = canonicalKeypairValue(decoded)
+        const canonical = canonicalKeypairValue(decoded, room)
         if (canonical !== undefined) out.push({ start: info.start + 1, end: info.end - 1, canonical, bare: false })
       }
       return value
     }, undefined, {
       arrayFn: (_path, _shown, _key, wire, _segments, info) => {
-        const canonical = canonicalKeypair(wire, info)
+        const canonical = canonicalKeypair(wire, info, room)
         if (canonical !== undefined) out.push({ start: info.start, end: info.end, canonical, bare: true })
       },
     })
@@ -456,7 +459,7 @@ export class Masker {
     if (raw.length < 3 || (!o.secrets && !o.personal && !(o.words && o.words.length > 0))) return none
     const view = escaped && raw.includes('\\') ? decodedView(raw) : undefined
     let found = this.#find(raw, view, escaped, pass, knownOnly)
-    const arrays = o.secrets && !knownOnly && !canonicalArray ? this.#parsedArrays(raw) : []
+    const arrays = o.secrets && !knownOnly && !canonicalArray ? this.#parsedArrays(raw, this.#room(pass)) : []
     const byStart = new Map(arrays.map((array) => [array.start, array]))
     if (arrays.length > 0) {
       found = found.filter((f) => f.by !== 'rule' || f.kind !== 'PRIVATE_KEY' || byStart.get(f.start)?.end !== f.end)
@@ -636,8 +639,10 @@ export class Masker {
       return r.text === name && r.shown === name ? undefined : { text: r.text, shown: r.shown }
     }
     const arrayFn = (_path: string, shown: string, _key: string, raw: string, segments: readonly string[], info: ArrayInfo): void => {
-      if (!this.#options.secrets || !under(segments, args) || under(segments, defs) || (protectTools && under(segments, TOOL_ROOTS))) return
-      const canonical = canonicalKeypair(raw, info)
+      // Verified keypairs are refused wherever a bare array would change type,
+      // not only under tool arguments (docs/adr/0041).
+      if (!this.#options.secrets || under(segments, defs) || (protectTools && under(segments, TOOL_ROOTS))) return
+      const canonical = canonicalKeypair(raw, info, this.#room(pass))
       if (canonical === undefined) return
       if (this.#options.context) pass.at = placeOf(doc, shown, segments)
       this.#arrayPolicy(raw, canonical, pass)

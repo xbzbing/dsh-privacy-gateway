@@ -355,6 +355,9 @@ export class PrivacyEngine implements RedactionEngine {
 
   #rememberAudit(forms: ReadonlyArray<readonly [string, string]>): void {
     for (const [value, placeholder] of forms) {
+      // Audit strings are host, title, path and short prose; a 16KB keypair
+      // cannot occur in them and would only inflate every later projection.
+      if (value.length > 1024) continue
       this.#auditForms.delete(value)
       this.#auditForms.set(value, placeholder)
       if (this.#auditForms.size > this.#table.maxValues) {
@@ -545,9 +548,10 @@ export class PrivacyEngine implements RedactionEngine {
 }
 
 /** Canonical stand-ins are opaque; decoded literal matches map back to the original escaped text. */
-function literalProjector(known: ReadonlyArray<readonly [string, string]>, standIns: readonly string[] = known.map(([, placeholder]) => placeholder)): (text: string) => string {
+function literalProjector(known: ReadonlyArray<readonly [string, string]>, standIns: readonly string[] = known.map(([, placeholder]) => placeholder), maxLength = Infinity): (text: string) => string {
   const byForm = new Map<string, string>()
   for (const [value, placeholder] of warnedForms(known)) {
+    if (value.length > maxLength) continue
     const decoded = decodedView(value).text
     for (const candidate of [value, decoded, decodedView(decoded).text]) {
       if (candidate !== '') for (const form of [candidate, candidate.toLowerCase(), candidate.toUpperCase()]) byForm.set(form, placeholder)
@@ -607,7 +611,9 @@ function warnedView(text: string, warned: MaskResult['warned'], standIns: readon
 /** Audit replaces known literals independently of wire exemptions, with one matcher per request. */
 function auditProjection(masker: Masker, known: ReadonlyArray<readonly [string, string]>): (text: string) => string | undefined {
   try {
-    const project = literalProjector(known)
+    // Audit text is short by construction; long forms only make the projector
+    // bigger and slower without ever matching.
+    const project = literalProjector(known, undefined, 1024)
     return (text) => {
       try { return masker.preview(project(text)).text } catch { return undefined }
     }

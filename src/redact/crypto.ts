@@ -2,14 +2,23 @@ import { createHash, createPrivateKey, createPublicKey } from 'node:crypto'
 
 import type { Found } from './ids.ts'
 
+/** Per-request cap on Ed25519 seed/public derivations: each is ~85µs of synchronous work. */
+export interface CryptoBudget { left: number }
+
+export const CRYPTO_BUDGET = 256
+
+/** The longest private-key text that may be remembered for exact restoration. */
+export const MAX_KEYPAIR_TEXT = 16384
+
 /**
  * Wallet exports are secrets only when their format distinguishes them from
  * hashes, addresses and signatures. Unprefixed hex needs a nearby private-key
  * cue; checksummed exports and Ed25519 seed/public pairs prove their own kind.
  * The source spans stay in UTF-16 because the masking pipeline slices strings.
  */
-export function cryptoSpans(text: string): Found[] {
+export function cryptoSpans(text: string, budget?: CryptoBudget): Found[] {
   const found: Found[] = []
+  const room: CryptoBudget = budget ?? { left: CRYPTO_BUDGET }
   // Maximal runs prevent retries at every suffix of an oversized encoded value.
   const tokens = /(?:ed25519:|(?:ed25519|secp256k1|secp256r1)-priv-0x|AGE-SECRET-KEY-1|secret-extended-key-(?:main|test)1)?[A-Za-z0-9]+/g
   // Every supported encoded export has an alphanumeric payload run of at least 51 characters.
@@ -20,24 +29,15 @@ export function cryptoSpans(text: string): Found[] {
       const value = match[0]
       const end = start + value.length
       if (value.length < 51 || value.length > 310 || word(text[start - 1]) || word(text[end])) continue
-      if (walletToken(text, start, value)) found.push({ start, end, kind: 'PRIVATE_KEY', by: 'rule' })
+      if (walletToken(text, start, value, room)) found.push({ start, end, kind: 'PRIVATE_KEY', by: 'rule' })
     }
   }
-  let cursor = 0
-  let quoted = false
-  let escaped = false
   for (let start = text.indexOf('['); start >= 0; start = text.indexOf('[', start + 1)) {
-    // One quote-state pass prevents a textual array inside JSON from becoming
-    // a bare replacement, without reparsing every prefix of the request body.
-    while (cursor < start) {
-      const c = text[cursor++]
-      if (escaped) escaped = false
-      else if (quoted && c === '\\') escaped = true
-      else if (c === '"') quoted = !quoted
-    }
-    const pair = keypairArray(text, start, quoted)
+    // The wire's JSON membership is decided once in `inStrings`; this scanner
+    // only reports where a complete keypair array starts and ends.
+    const pair = keypairArray(text, start, room)
     if (!pair) continue
-    found.push({ start, end: pair.end, kind: 'PRIVATE_KEY', by: 'rule', ...(pair.bare ? { bare: true } : {}) })
+    found.push({ start, end: pair.end, kind: 'PRIVATE_KEY', by: 'rule' })
     start = pair.end - 1
   }
   return found.sort((a, b) => a.start - b.start || a.end - b.end)
@@ -79,7 +79,7 @@ function scalar(bytes: Buffer, order = SECP256K1_ORDER): boolean {
   return n > 0n && n < order
 }
 
-function walletToken(text: string, start: number, value: string): boolean {
+function walletToken(text: string, start: number, value: string, room: CryptoBudget): boolean {
   if (/^(?:ed25519|secp256k1|secp256r1)-priv-0x[0-9a-fA-F]{64}$/.test(value)) {
     // AIP-80 prefixes identify a private seed or scalar, not a public key.
     return value.startsWith('ed25519') || scalar(Buffer.from(value.slice(-64), 'hex'),
@@ -101,38 +101,51 @@ function walletToken(text: string, start: number, value: string): boolean {
     const hex = value.replace(/^0x/i, '')
     return scalar(Buffer.from(hex.padStart(64, '0'), 'hex')) && privateContext(text, start)
   }
-  if (value.startsWith('ed25519:')) return seedAndPublic(base58(value.slice(8)))
+  if (value.startsWith('ed25519:')) return seedAndPublic(base58(value.slice(8)), room)
   if (/^[xyztuvYZUV]prv/.test(value)) return bip32(value)
   if (value.length === 51 || value.length === 52) return wif(value)
-  if (value.length >= 64 && value.length <= 88) return seedAndPublic(base58(value))
+  if (value.length >= 64 && value.length <= 88) return seedAndPublic(base58(value), room)
   return false
 }
 
 function walletSubject(text: string, start: number): string {
   const raw = text.slice(Math.max(0, start - 64), start).split(/[\r\n]/).at(-1)!
+  // A key may be the first element of a JSON array: the bracket and quote
+  // belong to the container, not to the subject that names the value.
+  const subject = raw.replace(/\[\s*["'`“‘「『]?\s*$/, '')
   // Operators can name a hash or public derivative before their private-key
   // argument. Check the complete adjacent subject, but not an earlier field
   // separated by statement punctuation or a JSON container boundary.
   let boundary = -1
   let parentheses = 0
-  for (let i = raw.length - 1; i >= 0; i--) {
-    const c = raw[i]!
+  for (let i = subject.length - 1; i >= 0; i--) {
+    const c = subject[i]!
     if (c === ')') parentheses++
     else if (c === '(') parentheses = Math.max(0, parentheses - 1)
     else if (parentheses === 0 && ',;{}[]'.includes(c)) { boundary = i; break }
   }
   // Identifier separators and case transitions expose whole words without
   // mistaking a vendor name such as HashiCorp for a hash operator.
-  return raw.slice(boundary + 1).replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+  return subject.slice(boundary + 1).replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase()
 }
 
 const PRIVATE_WALLET_CUE = /(?:\b(?:private|priv)(?: ?key)?\b|\b(?:signing|signer|deployer)\b|\bnew\s+(?:\w+\.)?wallet\s*\(|私钥|私鑰)/
 const PUBLIC_WALLET_CUE = /\b(?:public|pub|hash|sha\d*|digest|checksum|fingerprint|address|addr|tx|transaction|id)\b/
 
+const cuedSubject = (subject: string): boolean => PRIVATE_WALLET_CUE.test(subject) && !PUBLIC_WALLET_CUE.test(subject)
+
 function privateContext(text: string, start: number): boolean {
-  const subject = walletSubject(text, start)
-  return PRIVATE_WALLET_CUE.test(subject) && !PUBLIC_WALLET_CUE.test(subject)
+  if (cuedSubject(walletSubject(text, start))) return true
+  // YAML and wrapped assignments put the value on the line after the name;
+  // a blank line in between means a new paragraph, not the same field.
+  const lines = text.slice(Math.max(0, start - 512), start).split(/\r?\n/)
+  if (lines.length < 2 || lines[lines.length - 1]!.trim() !== '') return false
+  const previous = lines[lines.length - 2]!
+  // Only an assignment continues onto the next line; a bare cue word above
+  // ("signer") does not name the value below it.
+  if (previous.trim() === '' || !/[:=]\s*$/.test(previous)) return false
+  return cuedSubject(walletSubject(previous + ' ', previous.length))
 }
 
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
@@ -184,8 +197,12 @@ function bip32(value: string): boolean {
 
 const ED25519_PKCS8 = Buffer.from('302e020100300506032b657004220420', 'hex')
 
-function seedAndPublic(bytes: Buffer): boolean {
+function seedAndPublic(bytes: Buffer, room?: CryptoBudget): boolean {
   if (bytes.length !== 64) return false
+  if (room !== undefined) {
+    if (room.left <= 0) return false
+    room.left--
+  }
   const key = createPrivateKey({ key: Buffer.concat([ED25519_PKCS8, bytes.subarray(0, 32)]), format: 'der', type: 'pkcs8' })
   const publicKey = createPublicKey(key).export({ format: 'der', type: 'spki' })
   return publicKey.subarray(-32).equals(bytes.subarray(32))
@@ -262,9 +279,9 @@ function sapling(value: string): boolean {
   return scalar(ask, JUBJUB_ORDER) && (nsk.every((b) => b === 0) || scalar(nsk, JUBJUB_ORDER))
 }
 
-function keypairArray(text: string, start: number, quoted: boolean): { end: number; bare: boolean } | undefined {
+function keypairArray(text: string, start: number, room: CryptoBudget): { end: number } | undefined {
   // A fixed window bounds malformed arrays and unusually large whitespace runs.
-  const limit = Math.min(text.length, start + 4096)
+  const limit = Math.min(text.length, start + MAX_KEYPAIR_TEXT)
   let i = start + 1
   const space = (): void => { while (i < limit && /[\t\r\n ]/.test(text[i]!)) i++ }
   const bytes = Buffer.alloc(64)
@@ -278,13 +295,5 @@ function keypairArray(text: string, start: number, quoted: boolean): { end: numb
     space()
     if (i >= limit || text[i++] !== (k === 63 ? ']' : ',')) return undefined
   }
-  if (!seedAndPublic(bytes)) return undefined
-  // The parent JSON pipeline quotes bare replacements, but not string contents.
-  let left = start - 1
-  let right = i
-  while (left >= Math.max(0, start - 4096) && /[\t\r\n ]/.test(text[left]!)) left--
-  while (right < Math.min(text.length, i + 4096) && /[\t\r\n ]/.test(text[right]!)) right++
-  const bare = !quoted && (left < 0 || ':,['.includes(text[left]!)) &&
-    (right === text.length || ',}]'.includes(text[right]!))
-  return { end: i, bare }
+  return seedAndPublic(bytes, room) ? { end: i } : undefined
 }

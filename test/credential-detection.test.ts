@@ -95,6 +95,21 @@ test('scannable Ark and Cloudflare credential prefixes are masked', () => {
   }
 })
 
+test('structure words before KEY name identifiers, not credentials', () => {
+  const repo = ['git.acme.dev', 'team-alpha', 'widget-service'].join('/')
+  for (const name of ['PROJECT_KEY', 'PUBLIC_KEY', 'ORDER_KEY', 'INDEX_KEY', 'PARTITION_KEY']) {
+    const { masker, table } = setup()
+    assert.equal(masker.maskText(`${name}="${repo}"`).n, 0, name)
+    assert.equal(table.size, 0, name)
+    assert.equal(masker.maskText(`see ${repo} please`).n, 0, name)
+  }
+  // An explicit credential word before the suffix still masks.
+  for (const name of ['SERVICE_X_KEY', 'ENCRYPTION_KEY', 'PROJECT_API_KEY']) {
+    const { masker } = setup()
+    assert.equal(masker.maskText(`${name}="${VALUE}"`).n, 1, name)
+  }
+})
+
 test('upper-case KEY and PASS fields exclude public and bookkeeping key names', () => {
   for (const name of ['SERVICE_X_KEY', 'DB_PASS', 'APP_KEY', 'ENCRYPTION_KEY']) {
     const { masker, table } = setup()

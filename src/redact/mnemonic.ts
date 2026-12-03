@@ -15,6 +15,8 @@ const QUOTES: Readonly<Record<string, string>> = { '"': '"', "'": "'", '`': '`',
 const alpha = (c: string | undefined): boolean => c !== undefined && /[A-Za-z]/.test(c)
 const space = (c: string | undefined): boolean => c !== undefined && /\s/.test(c)
 const paragraph = (s: string): boolean => /\n[^\S\n]*\n/.test(s)
+/** Characters that end a complete phrase in prose: ASCII and CJK punctuation, quotes and brackets. */
+const TERMINATORS = new Set(['"', "'", '`', '”', '’', '」', '』', ';', '!', '?', ')', ']', '}', ',', '，', '、', '。', '：', ':', '—', '–', '-'])
 
 /** Drain a rejected lexical run once so its seed words cannot become new cues. */
 function nextRun(text: string, start: number): number {
@@ -38,27 +40,51 @@ function phraseEnd(text: string, start: number, quote: string | undefined): numb
   const limit = Math.min(text.length, start + MAX_PHRASE_CHARS)
   let at = start
   let count = 0
+  /** End of the last phrase whose word count is supported. */
+  let lastEnd: number | undefined
   while (at < limit) {
     const wordStart = at
     while (at < limit && alpha(text[at])) at++
-    if (at === limit && at < text.length) return undefined
-    if (at === wordStart || at - wordStart > 8 || !WORDS.has(text.slice(wordStart, at).toLowerCase())) return undefined
+    if (at === limit && at < text.length) return quote === undefined ? lastEnd : undefined
+    if (at === wordStart || at - wordStart > 8 || !WORDS.has(text.slice(wordStart, at).toLowerCase())) {
+      // A word off the list ends a complete phrase: the prose after a mnemonic
+      // must not hide the words before it. A quoted value that does not close
+      // at a supported count is a longer string, not a phrase to mask.
+      return quote === undefined ? lastEnd : undefined
+    }
+    // More words than any supported phrase: do not mask a prefix of a longer run.
     if (++count > 25) return undefined
     const end = at
     const gapStart = at
     while (at < limit && space(text[at])) at++
-    if (at === limit && at < text.length) return undefined
+    if (at === limit && at < text.length) return quote === undefined ? lastEnd : undefined
     const gap = text.slice(gapStart, at)
-    if (gap.length > MAX_GAP_CHARS) return undefined
-    if (paragraph(gap)) return quote === undefined && COUNTS.has(count) ? end : undefined
-    if (alpha(text[at])) continue
-    if (!COUNTS.has(count)) return undefined
-    if (quote !== undefined) return text[at] === quote ? end : undefined
-    if (at === text.length || '"\'`”’」』;!?)]}'.includes(text[at] as string)) return end
+    if (gap.length > MAX_GAP_CHARS) return quote === undefined ? lastEnd : undefined
+    if (paragraph(gap)) {
+      if (quote === undefined && COUNTS.has(count)) return end
+      return quote === undefined ? lastEnd : undefined
+    }
+    if (COUNTS.has(count)) lastEnd = end
+    if (alpha(text[at])) {
+      if (quote !== undefined || !COUNTS.has(count)) continue
+      // A complete phrase followed by a word that is not on the list ends here;
+      // another wordlist word may extend it to a longer supported phrase.
+      let next = at
+      while (next < limit && alpha(text[next])) next++
+      if (next - at <= 8 && WORDS.has(text.slice(at, next).toLowerCase())) continue
+      return end
+    }
+    if (quote !== undefined) return COUNTS.has(count) && text[at] === quote ? end : undefined
+    // A longer run that simply ends is not a supported phrase; only a
+    // delimiter after unsupported words falls back to the last complete one.
+    if (!COUNTS.has(count)) return at >= text.length ? undefined : lastEnd
+    if (at === text.length || TERMINATORS.has(text[at] as string)) return end
     if (text[at] === '.' && (at + 1 === text.length || space(text[at + 1]))) return end
-    return undefined
+    // Any other delimiter still ends a complete value; dropping the phrase
+    // because of the character after it would send the words in clear.
+    return end
   }
-  return undefined
+  return quote === undefined && COUNTS.has(count) ? lastEnd : undefined
 }
 
 /**

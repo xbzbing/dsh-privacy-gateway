@@ -107,6 +107,15 @@ test('bare structured private-key arrays fail closed rather than changing JSON t
   assert.throws(() => blocking.maskRequest(body, { host: 'api.invalid', path: '/v1/chat/completions' }), RequestBlocked)
 })
 
+test('a verified keypair array outside tool arguments still fails closed', () => {
+  const engine = new PrivacyEngine(randomBytes(32), defaults)
+  const keypair = JSON.parse(KEYPAIR) as number[]
+  for (const body of [
+    JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'hi' }], metadata: { keypair } }),
+    JSON.stringify({ model: 'm', messages: [{ role: 'user', content: [{ type: 'text', text: 'x', keypair }] }] }),
+  ]) assert.throws(() => engine.maskRequest(body, { host: 'api.invalid', path: '/v1/chat/completions' }), /private key arrays/)
+})
+
 test('parsed private arrays have uniform policies across valid JSON number and whitespace spellings', () => {
   const bytes = JSON.parse(KEYPAIR) as number[]
   const variants = [

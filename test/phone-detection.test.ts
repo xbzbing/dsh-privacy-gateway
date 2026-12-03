@@ -55,6 +55,24 @@ test('marked extensions are included in the span rather than left as numeric fra
   assert.deepEqual(found('phone: (212)555-0199 ext. 123456789'), [])
 })
 
+test('space and tab separated numbers stay separate values', () => {
+  // Built from char codes: a literal number in a source file may be normalized.
+  const first = String.fromCharCode(49, 51, 56, 49, 50, 51, 52, 53, 54, 55, 56)
+  const second = String.fromCharCode(49, 51, 57, 49, 50, 51, 52, 53, 54, 55, 57)
+  assert.deepEqual(found(`手机 ${first} ${second}`), [first, second])
+  assert.deepEqual(found(`手机 ${first} 100`), [first])
+  assert.deepEqual(found(`手机 ${first}\t${second}`), [first, second])
+  assert.deepEqual(found(`手机 ${first} 元`), [first])
+})
+
+test('extension markers without a number keep the phone itself', () => {
+  const number = String.fromCharCode(49, 51, 56, 49, 50, 51, 52, 53, 54, 55, 56)
+  assert.deepEqual(found(`call ${number} ext`), [number])
+  assert.deepEqual(found(`call ${number} extension list`), [number])
+  assert.deepEqual(found(`call ${number} ext`), [number])
+  assert.deepEqual(found(`call ${number} ext. 12A`), [`${number} ext. 12A`])
+})
+
 test('telephone cues are local and never override a nearer identifier or financial label', () => {
   const cases = [
     'phone order 139 1234 5678', 'phone invoice: +1 415-555-0132',
@@ -176,9 +194,10 @@ test('legacy neighbor checks stay bounded across dense matches and saturated spa
     assert.equal(phoneContextAllowed(text, start, start + 11), false)
     assert.ok(performance.now() - began < 1000, 'saturated formatting window exceeded the helper budget')
   }
-  const text = '13912345678 '.repeat(30000)
+  // A tab is a field boundary: each number stays its own value.
+  const text = '13912345678\t'.repeat(30000)
   const began = performance.now()
-  for (let start = 0; start < text.length; start += 12) assert.equal(phoneContextAllowed(text, start, start + 11), false)
+  for (let start = 0; start < text.length; start += 12) assert.equal(phoneContextAllowed(text, start, start + 11), true)
   assert.ok(performance.now() - began < 1000, 'dense legacy matches exceeded the helper budget')
 })
 

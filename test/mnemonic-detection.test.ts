@@ -32,9 +32,25 @@ test('quoted assignments and bare values use exact original UTF16 spans', () => 
 })
 
 test('dictionary text and instructions without an immediate value do not match', () => {
-  for (const text of [PHRASE, 'Please save your recovery phrase in a secure place.', 'A mnemonic uses entropy and a checksum.', 'seed: ' + VECTOR.slice(0, 11).join(' '), 'seed: ' + PHRASE + ' ability', 'seed: ' + PHRASE + ' notaword']) {
+  for (const text of [PHRASE, 'Please save your recovery phrase in a secure place.', 'A mnemonic uses entropy and a checksum.', 'seed: ' + VECTOR.slice(0, 11).join(' '), 'seed: ' + PHRASE + ' ability']) {
     assert.deepEqual(mnemonicSpans(text), [])
   }
+  // A complete phrase followed by prose is still a mnemonic: the words before
+  // the prose must not be sent in clear.
+  const trailing = mnemonicSpans('seed: ' + PHRASE + ' notaword')
+  assert.equal(trailing.length, 1)
+  assert.equal(trailing[0]!.end, 'seed: '.length + PHRASE.length)
+})
+
+test('a complete phrase ends at prose punctuation and at the next YAML key', () => {
+  for (const text of [
+    '助记词：' + PHRASE + '。请保存',
+    '助记词：' + PHRASE + '，请保存',
+    'seed: ' + PHRASE + ', ok',
+    'seed: ' + PHRASE + ' - note',
+    'mnemonic: ' + PHRASE + '\naddress: 0x1234',
+    'seed: ' + PHRASE + '\nnote: hello',
+  ]) expectPhrase(text, PHRASE)
 })
 
 test('a rejected phrase cannot reinterpret seed words as cues for a partial suffix', () => {
@@ -98,7 +114,14 @@ test('invalid tokens reject the complete candidate rather than part of a word', 
     assert.deepEqual(mnemonicSpans('seed: "' + words.join(' ') + '"'), [])
   }
   for (const suffix of [' ability', ' notaword', '_suffix', '.invalid', ', ability']) {
-    assert.deepEqual(mnemonicSpans('mnemonic: ' + PHRASE + suffix), [])
+    const spans = mnemonicSpans('mnemonic: ' + PHRASE + suffix)
+    // Another wordlist word is a longer (unsupported) phrase; other delimiters
+    // end a complete phrase and it stays masked.
+    if (suffix === ' ability') assert.deepEqual(spans, [])
+    else {
+      assert.equal(spans.length, 1, suffix)
+      assert.equal(spans[0]!.end, 'mnemonic: '.length + PHRASE.length, suffix)
+    }
   }
 })
 
