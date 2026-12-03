@@ -7,7 +7,8 @@
  * as it was, so the parts of a request nobody masked stay byte for byte what
  * the agent sent.
  */
-export type StringFn = (path: string, shown: string, key: string, value: string, segments: readonly string[]) => string | readonly Edit[]
+export interface StringInfo { start: number; end: number; escaped: boolean }
+export type StringFn = (path: string, shown: string, key: string, value: string, segments: readonly string[], info: StringInfo) => string | readonly Edit[]
 
 /**
  * A key as it goes, or undefined to keep it: `path` is where the object
@@ -16,6 +17,12 @@ export type StringFn = (path: string, shown: string, key: string, value: string,
  * on the wire (docs/adr/0029).
  */
 export type KeyFn = (path: string, shown: string, name: string, segments: readonly string[]) => string | { text?: string; shown?: string } | undefined
+
+/** Array syntax metadata allows bounded validators to skip nonnumeric or wrong-sized containers. */
+export interface ArrayInfo { start: number; end: number; length: number; numbers: boolean }
+
+/** Observes one complete array literal without changing its JSON type or wire bytes. */
+export type ArrayFn = (path: string, shown: string, key: string, raw: string, segments: readonly string[], info: ArrayInfo) => void
 
 /**
  * A change to one string's decoded text: `text` in place of value[start:end].
@@ -40,7 +47,7 @@ function rawOffsets(text: string, i: number, end: number): Int32Array {
 }
 
 /** The walked text, or null when `text` is not one JSON value. */
-export function walkJSON(text: string, fn: StringFn, keyFn?: KeyFn, options: { rejectDuplicateKeys?: boolean } = {}): string | null {
+export function walkJSON(text: string, fn: StringFn, keyFn?: KeyFn, options: { rejectDuplicateKeys?: boolean; arrayFn?: ArrayFn } = {}): string | null {
   const out: string[] = []
   let last = 0
 
@@ -123,9 +130,15 @@ export function walkJSON(text: string, fn: StringFn, keyFn?: KeyFn, options: { r
       }
     }
     if (c === '[') {
+      const start = i
       i = ws(i + 1)
-      if (text[i] === ']') return i + 1
+      if (text[i] === ']') {
+        options.arrayFn?.(path, shown, key, text.slice(start, i + 1), segments, { start, end: i + 1, length: 0, numbers: true })
+        return i + 1
+      }
+      let numbers = true
       for (let n = 0; ; n++) {
+        if (text[i] !== '-' && !/[0-9]/.test(text[i] as string)) numbers = false
         const childPath = join(path, String(n))
         // an array's strings are under the key the array is
         i = value(i, childPath, shown === path ? childPath : join(shown, String(n)), key, [...segments, String(n)])
@@ -135,7 +148,10 @@ export function walkJSON(text: string, fn: StringFn, keyFn?: KeyFn, options: { r
           i = ws(i + 1)
           continue
         }
-        if (text[i] === ']') return i + 1
+        if (text[i] === ']') {
+          options.arrayFn?.(path, shown, key, text.slice(start, i + 1), segments, { start, end: i + 1, length: n + 1, numbers })
+          return i + 1
+        }
         return -1
       }
     }
@@ -144,7 +160,7 @@ export function walkJSON(text: string, fn: StringFn, keyFn?: KeyFn, options: { r
       if (s.end < 0) return -1
       const v = decode(i, s.end, s.escaped)
       if (v === undefined) return -1
-      const t = fn(path, shown, key, v, segments)
+      const t = fn(path, shown, key, v, segments, { start: i, end: s.end, escaped: s.escaped })
       if (typeof t !== 'string') {
         if (t.length === 0) return s.end
         // only the edits are written anew: the bytes between them are the literal's own

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomBytes } from 'node:crypto'
+import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 
 import { defaults, resolveConfig, type PrivacyGatewayConfig, type ToolGuard } from '../src/config.ts'
 import { PrivacyEngine, RequestBlocked } from '../src/engine.ts'
@@ -42,6 +42,23 @@ function blockText(chunks: readonly WireChunk[]): string {
 
 function liveText(chunks: readonly WireChunk[]): string {
   return chunks.flatMap((c) => (c.type === 'text-delta' || c.type === 'reasoning-delta') && typeof c.text === 'string' ? [c.text] : []).join('')
+}
+
+/** A 64-byte `seed || public` Ed25519 array, derived here so no key literal sits in this file. */
+function keypairArray(): number[] {
+  const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1))
+  const key = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8' })
+  return [...seed, ...createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32)]
+}
+
+/** One assistant tool call as the structured layer carries it: `arguments` holds the model's JSON text. */
+function toolCallRequest(args: unknown): WireRequest {
+  return {
+    provider: 'anthropic',
+    model: 'm',
+    sessionId: 's',
+    messages: [{ role: 'assistant', content: [{ type: 'tool-call', id: 'c', name: 'save', arguments: args }] }],
+  }
 }
 
 test('structured outbound masks all supported fields, preserves identities and records safe places', () => {
@@ -704,4 +721,87 @@ test('a reply cut off before its end is recorded as partial', async () => {
   const record = engine.records.recent()[0]
   assert.equal(record?.detection?.unknown.state, 'partial')
   assert.deepEqual(record?.detection?.unknown.reasons, ['incomplete-reply'])
+})
+
+test('stream half masks deterministic secrets in text blocks', () => {
+  // A mnemonic is a secret and a phone is personal data: the two categories
+  // have their own switches, and personal data is off by default.
+  const { engine } = setup({ personal: true })
+  const mnemonic = [...Array<string>(11).fill('abandon'), 'about'].join(' ')
+  // Built from char codes: a literal number in a source file may be normalized.
+  const phone = String.fromCharCode(43, 52, 52, 32, 55, 55, 48, 48, 32, 57, 48, 48, 49, 50, 51)
+  const content = `mnemonic: ${mnemonic}\nphone: ${phone}`
+  const options: WireRequest = { provider: 'openai', model: 'm', sessionId: 's', messages: [{ role: 'user', content }] }
+  const outcome = maskStructuredRequest(engine, options, 'openai', undefined, 'chat')
+  assert.equal(outcome.changed, true)
+  const sent = JSON.stringify(outcome.request)
+  assert.ok(!sent.includes(mnemonic), 'no mnemonic word run reaches the vendor')
+  assert.ok(!sent.includes(phone), 'no phone number reaches the vendor')
+  assert.match(sent, /⟦DSH_REDACTED:SECRET_[a-z2-7]{8}⟧/)
+  assert.match(sent, /⟦DSH_REDACTED:PHONE_[a-z2-7]{8}⟧/)
+  assert.ok((options.messages?.[0]?.content as string).includes(mnemonic), 'the original request is never mutated')
+  outcome.finish()
+  const records = JSON.stringify(engine.records.recent(5))
+  assert.ok(!records.includes(mnemonic))
+  assert.ok(!records.includes(phone))
+})
+
+test('stream half fails closed on a bare keypair array in tool arguments', async () => {
+  const keypair = keypairArray()
+  const options = toolCallRequest(JSON.stringify({ keypair }))
+  const { engine } = setup()
+  assert.throws(() => maskStructuredRequest(engine, options, 'anthropic', undefined, 'chat'), (err: unknown) => {
+    assert.ok(err instanceof Error)
+    assert.equal(err.name, 'PrivateArrayTypeError')
+    assert.match(err.message, /private key arrays in structured JSON/)
+    return true
+  })
+  assert.equal(engine.records.recent(1)[0]?.failed, true, 'the refusal is recorded')
+  let streamed = 0
+  let nexted = 0
+  const listener = makeStreamListener({
+    engine,
+    llm: () => ({ stream: () => { streamed++; return (async function* () {})() } }),
+    excluded: () => [],
+    sessionOff: () => false,
+    enabled: () => true,
+    logger: { info: () => {}, warn: () => {} },
+  })
+  const next = () => { nexted++; return (async function* () {})() }
+  await assert.rejects(() => collect(listener(options, next)), /masking failed, request not sent/)
+  assert.equal(streamed, 0, 'the adapter is never asked to send the request')
+  assert.equal(nexted, 0)
+  assert.ok(!JSON.stringify(engine.records.recent(5)).includes(JSON.stringify(keypair)))
+})
+
+test('stream half fails closed on tool arguments that are an object, not JSON text', () => {
+  // `tool_use.input` (Anthropic) and `functionCall.args` (Gemini) are wire
+  // shapes, and the dispatcher half covers them where they occur
+  // (test/deterministic-integration.test.ts): the structured layer has
+  // neither block, for its tool calls carry the model's JSON text. What can
+  // reach this half is a call whose payload is an object, and that shape must
+  // not be sent.
+  const { engine } = setup()
+  const options = toolCallRequest({ keypair: keypairArray() })
+  assert.throws(() => maskStructuredRequest(engine, options, 'anthropic', undefined, 'chat'), (err: unknown) => {
+    assert.ok(err instanceof UnhandledShape, 'an unreadable payload is named, not guessed at')
+    assert.match(err.message, /not text/)
+    return true
+  })
+  assert.equal(engine.records.recent(1)[0]?.failed, true)
+})
+
+test('stream half warns without leaking the array into records', () => {
+  const { engine } = setup({ actions: { ...defaults.actions, PRIVATE_KEY: 'warn' } })
+  const keypair = keypairArray()
+  const options = toolCallRequest(JSON.stringify({ keypair }))
+  const outcome = maskStructuredRequest(engine, options, 'anthropic', undefined, 'chat')
+  assert.equal(outcome.changed, false)
+  assert.equal(outcome.request, options, 'warn sends the arguments exactly as they came')
+  assert.ok(JSON.stringify(outcome.request).includes(JSON.stringify(keypair)))
+  outcome.finish()
+  const record = engine.records.recent(1)[0]
+  assert.equal(record?.warned, 1)
+  assert.ok(record?.values.some((v) => v.action === 'warn'))
+  assert.ok(!JSON.stringify(engine.records.recent(5)).includes(JSON.stringify(keypair)), 'the record keeps a context slice, never the value')
 })

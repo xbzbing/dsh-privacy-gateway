@@ -6,6 +6,8 @@
  */
 import { ALNUM, TOKEN_CH, basicValue, bearerValue, fieldAt, keyAt, namedAt, namedValue, notASlug, notAVariable, pemBody, secretValue } from './checks.ts'
 import { chineseID, emailAt, hiddenInURL, luhn, phoneAt, realEmail } from './personal.ts'
+import { tunnelValue, upperCredentialAt } from './credentials.ts'
+import { phoneContextAllowed } from './phones.ts'
 
 export { ALNUM, TOKEN_CH, notASlug }
 
@@ -30,6 +32,8 @@ export interface Rule {
   ok?: (value: string) => boolean
   /** Checks the value s[a:b] by what is around it. */
   at?: (s: string, a: number, b: number) => boolean
+  /** Explicit prose assignments supply credential context to identifier filters, never to records. */
+  field?: string
   /** What turns the rule on: the secrets, or personal data (off by default). */
   cat: 'secret' | 'personal'
 }
@@ -67,6 +71,13 @@ const lower = (xs: readonly string[]): string[] => xs.map((x) => x.toLowerCase()
 
 const NAME_CH = /[A-Za-z0-9_.-]/
 const at = (_s: string, i: number): number => i
+const wordAt = (s: string, i: number): number => i === 0 || !NAME_CH.test(s[i - 1] as string) ? i : -1
+/** Read a bounded whole env-field name, not an arbitrary suffix of a long identifier. */
+const envField = (s: string, i: number): number => {
+  let from = i
+  while (from > 0 && i - from < 128 && NAME_CH.test(s[from - 1] as string)) from--
+  return from === 0 || !NAME_CH.test(s[from - 1] as string) ? from : -1
+}
 /** key alone: before its quote, if it has one, the text starts or a character no name has. */
 const bareKey = (s: string, i: number): number => {
   let k = i
@@ -114,6 +125,7 @@ export const rules: readonly Rule[] = [
   s({ kind: 'API_KEY', re: /sk-(?:ant-|proj-|or-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/g, markers: ['sk-'], bound: TOKEN_CH, ok: notASlug }),
   // a gateway's or a relay's own: oc_sk_…, or_sk_…
   s({ kind: 'API_KEY', re: /[a-z]{2,4}_sk_[A-Za-z0-9_-]{20,}/g, markers: ['_sk_'], bound: TOKEN_CH, ok: secretValue }),
+  s({ kind: 'API_KEY', re: /ark-[A-Za-z0-9][A-Za-z0-9_-]{15,1023}/g, markers: ['ark-'], bound: TOKEN_CH, ok: secretValue }),
   s({ kind: 'API_KEY', re: /(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,})/g, markers: ['gh', 'github_pat_', 'glpat-'], bound: TOKEN_CH }),
   s({ kind: 'API_KEY', re: /AIza[0-9A-Za-z_-]{35}/g, markers: ['AIza'], bound: TOKEN_CH }),
   s({ kind: 'API_KEY', re: /xox[abposr]-[0-9A-Za-z-]{10,}/g, markers: ['xox'], bound: TOKEN_CH }),
@@ -123,6 +135,10 @@ export const rules: readonly Rule[] = [
   // Alibaba Cloud's AccessKey ID and Tencent Cloud's SecretId: no word character after them
   s({ kind: 'API_KEY', re: /LTAI[0-9A-Za-z]{12,20}/g, markers: ['LTAI'], bound: ALNUM + '_' }),
   s({ kind: 'API_KEY', re: /AKID[0-9A-Za-z]{28,36}/g, markers: ['AKID'], bound: ALNUM + '_' }),
+  // Cloudflare documents unique scannable prefixes, but not a public checksum algorithm.
+  s({ kind: 'API_KEY', re: /cf(?:ut|at|k|oat)_[A-Za-z0-9_-]{40,1024}/g, markers: ['cfut_', 'cfat_', 'cfk_', 'cfoat_'], bound: TOKEN_CH }),
+  s({ kind: 'API_KEY', re: /v1\.0-[a-fA-F0-9]{16,128}-[a-fA-F0-9]{40,1024}/g, markers: ['v1.0-'], bound: TOKEN_CH }),
+  s({ kind: 'TOKEN', re: /eyJhIjoi[A-Za-z0-9+/_-]{40,1024}={0,2}/g, markers: ['eyJhIjoi'], bound: TOKEN_CH + '+/=', ok: tunnelValue }),
   s({
     kind: 'API_KEY',
     re: /(?:hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,}|xai-[A-Za-z0-9]{40,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{50,}|dop_v1_[a-f0-9]{64}|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})/g,
@@ -157,6 +173,22 @@ export const rules: readonly Rule[] = [
     ok: namedValue,
     at: namedAt,
   }),
+  s({
+    kind: 'SECRET',
+    re: new RegExp(`[A-Za-z0-9_.-]{1,128}_(?:KEY|PASS)${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_CH}{8,${MAX_SECRET}})(?!${SECRET_CH})`, 'yd'),
+    fold: ['_key', '_pass'], anchor: envField, ok: namedValue, at: upperCredentialAt,
+  }),
+  s({
+    kind: 'SECRET',
+    re: new RegExp(`x-auth-(?:user-service-)?key${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_CH}{16,${MAX_SECRET}})(?!${SECRET_CH})`, 'yid'),
+    fold: ['x-auth-'], anchor: wordAt, ok: namedValue, at: namedAt, field: 'credential',
+  }),
+  // Only a complete credential subject plus an explicit verb introduces a prose value.
+  s({
+    kind: 'SECRET',
+    re: new RegExp(`(?:password|passwd|pwd|secret|token|credential|api[ _-]?key|access[ _-]?key|private[ _-]?key)${QUOTE}[ \\t]{1,16}(?:is|equals)(?:[ \\t]{1,16}|[ \\t]{0,16}[:：][ \\t]{0,16})${QUOTE}(${SECRET_CH}{7,${MAX_SECRET - 1}}[A-Za-z0-9_\\-/+=~!@#%^&*])(?![A-Za-z0-9_\\-/+=~!@#%^&*])`, 'yid'),
+    fold: SECRET_STARTS, anchor: wordAt, ok: namedValue, at: fieldAt, field: 'credential',
+  }),
   // a field called key and nothing more ("key": "oc_sk_…"): only a long value of letters and digits both
   s({
     kind: 'SECRET',
@@ -186,7 +218,7 @@ export const rules: readonly Rule[] = [
 
   p({ kind: 'EMAIL', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/y, fold: ['@'], anchor: localPart, bound: ALNUM + '_%+-', ok: realEmail, at: emailAt }),
   p({ kind: 'ID_CARD', re: /[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]/g, bound: ALNUM, ok: chineseID }),
-  p({ kind: 'PHONE', re: /(?:\+?86[- ]?)?1[3-9]\d{9}/g, bound: ALNUM, at: phoneAt }),
+  p({ kind: 'PHONE', re: /(?:\+?86[- ]?)?1[3-9]\d{9}/g, bound: ALNUM, at: (s, a, b) => phoneAt(s, a, b) && phoneContextAllowed(s, a, b) }),
   p({ kind: 'BANK_CARD', re: /[3-6]\d{3}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?/g, bound: ALNUM, ok: luhn }),
 ]
 

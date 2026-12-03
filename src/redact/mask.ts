@@ -6,12 +6,15 @@ import { tagOf } from './key.ts'
 import type { KnownSpan, ValueTable } from './known.ts'
 import { bodies, hasPlaceholder } from './placeholder.ts'
 import { rules } from './rules.ts'
+import { CRYPTO_BUDGET, MAX_KEYPAIR_TEXT, cryptoSpans, publicWalletHex, type CryptoBudget } from './crypto.ts'
+import { mnemonicSpans } from './mnemonic.ts'
+import { phoneSpans } from './phones.ts'
 import { shapeOf, splitName } from './shape.ts'
-import { asJSON, KEPT, walkJSON, type Edit } from './json.ts'
+import { asJSON, KEPT, walkJSON, type ArrayInfo, type Edit } from './json.ts'
 import { envBlockRanges, TOOL_ROOTS, under, type Range } from '../protect.ts'
 
 export interface MaskOptions {
-  /** API keys, tokens, passwords, private keys, cookies. */
+  /** API keys, tokens, passwords, private keys, mnemonic phrases and cookies. */
   secrets: boolean
   /** Emails, phone numbers, ID and bank card numbers. */
   personal?: boolean
@@ -98,6 +101,15 @@ export interface MaskResult {
   trueforms?: Array<[value: string, placeholder: string]>
 }
 
+/** Unsupported array types carry no input data in their error or cause. */
+export class PrivateArrayTypeError extends Error {
+  constructor(reason: 'type' | 'size' = 'type') {
+    super(reason === 'type' ? 'private key arrays in structured JSON cannot be safely replaced without changing their type' :
+      'private key array text exceeds the safe exact-restoration limit')
+    this.name = 'PrivateArrayTypeError'
+  }
+}
+
 /** A key holding an identifier the vendor matches against another (tool_call_id against its call's id). */
 function isID(key: string): boolean {
   return key === 'id' || key === 'ids' || key.endsWith('_id') || key.endsWith('_ids') || key.endsWith('Id') || key.endsWith('Ids')
@@ -124,6 +136,19 @@ const DEF_ITEMS = new Set(['additional_tools', 'tool_search_output'])
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+/** Validate the parsed byte values, not one particular JSON number or whitespace spelling. */
+function canonicalKeypair(raw: string, info: ArrayInfo, room: CryptoBudget): string | undefined {
+  if (info.length !== 64 || !info.numbers) return undefined
+  const value: unknown = JSON.parse(raw)
+  return canonicalKeypairValue(value, room)
+}
+
+function canonicalKeypairValue(value: unknown, room: CryptoBudget): string | undefined {
+  if (!Array.isArray(value) || value.length !== 64 || !value.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)) return undefined
+  const canonical = JSON.stringify(value)
+  return cryptoSpans(canonical, room).some((f) => f.start === 0 && f.end === canonical.length) ? canonical : undefined
 }
 
 /**
@@ -171,7 +196,7 @@ function argPaths(doc: unknown): Array<readonly string[]> {
     const t = typeof v.type === 'string' ? v.type : ''
     for (const [k, c] of Object.entries(v)) {
       const p = [...path, k]
-      if ((k === 'input' && (t === 'tool_use' || t === 'server_tool_use')) || (k === 'args' && (key === 'functionCall' || key === 'function_call'))) {
+      if ((k === 'input' && (t === 'tool_use' || t === 'server_tool_use')) || (k === 'args' && (key === 'functionCall' || key === 'function_call')) || (k === 'arguments' && key === 'function' && isObject(c))) {
         args.push(p)
         continue
       }
@@ -251,6 +276,8 @@ interface Pass {
   route: string
   preview: boolean
   hits: Hit[]
+  /** Ed25519 derivations left for this request; created on first use. */
+  budget?: CryptoBudget
   warned?: Array<[string, string]>
   trueforms?: Array<[string, string]>
   /** A key's audit text, independent of its wire text. */
@@ -314,8 +341,9 @@ export class Masker {
    * remembered is the value unescaped, so the reply gets back what the agent
    * wrote. Nothing inside `keep` is touched.
    */
-  maskText(raw: string, escaped = false, keep: readonly Range[] = [], at?: Place): MaskResult {
-    const pass: Pass = { route: '', preview: false, hits: [], ...(this.#options.context && at ? { at } : {}) }
+  maskText(raw: string, escaped = false, keep: readonly Range[] = [], at?: Place, trueforms?: Array<[string, string]>): MaskResult {
+    // Audit values use an explicit request-owned sink, never the public text result.
+    const pass: Pass = { route: '', preview: false, hits: [], ...(trueforms ? { trueforms } : {}), ...(this.#options.context && at ? { at } : {}) }
     const { text, n } = this.#mask(raw, escaped, keep, pass)
     return { text, n, hits: pass.hits }
   }
@@ -359,31 +387,89 @@ export class Masker {
     const cookies = !knownOnly && o.secrets ? cookieSpans(s, o.cookies, lower) : []
     let found: Found[] = !knownOnly && o.words && o.words.length > 0 ? wordSpans(s, o.words) : []
     if (!knownOnly) {
+      // Proven private-key formats precede generic named values; phrases stay one secret, not individual words.
+      if (o.secrets) found.push(...cryptoSpans(s, this.#room(pass)), ...mnemonicSpans(s))
       for (const r of rules) {
         if (r.cat === 'secret' ? !o.secrets : !o.personal) continue
         found.push(...ruleSpans(r, forRules, lowerRules, view))
       }
       // The grammar scanner needs actual quotes, not the rule view's escape stand-ins.
       if (o.secrets) found.push(...multilineSpans(s, escaped ? raw : undefined, view))
+      if (o.personal) found.push(...phoneSpans(s))
     }
     if (o.secrets || o.personal) {
       const known = (): KnownSpan[] => this.#table.knownSpans(s, this.#covers)
       const spans = pass.preview ? known() : this.#memo.spans(pass.route, this.#fingerprint, s, known)
       for (const k of spans) found.push({ ...k, by: 'known' })
     }
+    // Generic secret field rules must not learn an explicitly public private-key derivative as a new secret.
+    // Explicit words, cookies and genuinely known values remain authoritative.
+    found = found.filter((f) => f.by !== 'rule' || f.kind !== 'SECRET' || !publicWalletHex(s, f.start, f.end))
     if (cookies.length > 0) found = [...cookies, ...found.filter((f) => f.by === 'word' || !cookies.some((c) => overlaps(f, c)))]
     found = noNumbers(s, noIDs(s, found))
     if (view) found = inRaw(raw, view, found)
     return escaped ? inStrings(raw, found) : found
   }
 
+  /** One derivation budget per masked string pass; the whole request shares it. */
+  #room(pass: Pass): CryptoBudget {
+    return (pass.budget ??= { left: CRYPTO_BUDGET })
+  }
+
+  /** Only complete numeric arrays of 64 parsed values receive expensive keypair validation. */
+  #parsedArrays(raw: string, room: CryptoBudget): Array<{ start: number; end: number; canonical: string; bare: boolean }> {
+    if (!raw.includes('[')) return []
+    try { JSON.parse(raw) } catch (err) { if (err instanceof SyntaxError) return []; throw err }
+    const out: Array<{ start: number; end: number; canonical: string; bare: boolean }> = []
+    walkJSON(raw, (_path, _shown, _key, value, _segments, info) => {
+      const text = value.trim()
+      if (text.startsWith('[') && text.endsWith(']')) {
+        let decoded: unknown
+        try { decoded = JSON.parse(text) } catch (err) { if (!(err instanceof SyntaxError)) throw err }
+        const canonical = canonicalKeypairValue(decoded, room)
+        if (canonical !== undefined) out.push({ start: info.start + 1, end: info.end - 1, canonical, bare: false })
+      }
+      return value
+    }, undefined, {
+      arrayFn: (_path, _shown, _key, wire, _segments, info) => {
+        const canonical = canonicalKeypair(wire, info, room)
+        if (canonical !== undefined) out.push({ start: info.start, end: info.end, canonical, bare: true })
+      },
+    })
+    return out
+  }
+
+  /** Reuse ordinary non-mask auditing without recursively revalidating an already canonical array. */
+  #arrayPolicy(raw: string, canonical: string, pass: Pass): void {
+    if (this.#allow.has(raw.toLowerCase()) || this.#allow.has(canonical.toLowerCase())) return
+    if (raw.length > MAX_KEYPAIR_TEXT) throw new PrivateArrayTypeError('size')
+    const before = pass.hits.length
+    this.#mask(canonical, true, [], pass, false, true)
+    const hit = pass.hits[before]
+    if (hit && raw !== canonical) {
+      pass.trueforms?.push([raw, hit.placeholder])
+      if (hit.action === 'warn') pass.warned?.push([raw, hit.placeholder])
+    }
+  }
+
   /** The masked string, how many values went, and each change as an edit of `raw`. */
-  #mask(raw: string, escaped: boolean, keep: readonly Range[], pass: Pass, knownOnly = false): { text: string; n: number; edits: Edit[] } {
+  #mask(raw: string, escaped: boolean, keep: readonly Range[], pass: Pass, knownOnly = false, canonicalArray = false): { text: string; n: number; edits: Edit[] } {
     const o = this.#options
     const none = { text: raw, n: 0, edits: [] }
     if (raw.length < 3 || (!o.secrets && !o.personal && !(o.words && o.words.length > 0))) return none
     const view = escaped && raw.includes('\\') ? decodedView(raw) : undefined
     let found = this.#find(raw, view, escaped, pass, knownOnly)
+    const arrays = o.secrets && !knownOnly && !canonicalArray ? this.#parsedArrays(raw, this.#room(pass)) : []
+    const byStart = new Map(arrays.map((array) => [array.start, array]))
+    if (arrays.length > 0) {
+      found = found.filter((f) => f.by !== 'rule' || f.kind !== 'PRIVATE_KEY' || byStart.get(f.start)?.end !== f.end)
+      found.push(...arrays.map((array): Found => ({ start: array.start, end: array.end, kind: 'PRIVATE_KEY', by: 'rule', bare: escaped && array.bare })))
+    }
+    const allowed = (f: Found, value: string): boolean => {
+      if (this.#allow.has(value.toLowerCase())) return true
+      const array = byStart.get(f.start)
+      return array?.end === f.end && this.#allow.has(array.canonical.toLowerCase())
+    }
     if (found.length === 0) return none
     // nothing inside a placeholder already there: masking again changes nothing.
     // A placeholder the model wrote back with a bracket dropped or in another
@@ -399,6 +485,17 @@ export class Masker {
     // nor inside a made-up key already there: one that came back unrestored is not a key of its own
     if (this.#table.shapes > 0) fixed.push(...this.#table.shapeSpans(raw))
     if (fixed.length > 0) found = found.filter((f) => !fixed.some((r) => overlaps(f, r)))
+    // Keep exact raw forms bounded like PEM values; pathological formatting must not fill the value or audit tables.
+    if (found.some((f) => byStart.get(f.start)?.end === f.end &&
+      (escaped ? unescaped(raw.slice(f.start, f.end)) : raw.slice(f.start, f.end)).length > MAX_KEYPAIR_TEXT &&
+      !allowed(f, escaped ? unescaped(raw.slice(f.start, f.end)) : raw.slice(f.start, f.end)))) {
+      throw new PrivateArrayTypeError('size')
+    }
+    // A string placeholder cannot preserve a bare array's type on restoration; never silently leak or coerce it.
+    if (found.some((f) => f.bare === true && f.kind === 'PRIVATE_KEY' && raw[f.start] === '[' && raw[f.end - 1] === ']' && o.actions?.[f.kind] === undefined &&
+      !allowed(f, escaped ? unescaped(raw.slice(f.start, f.end)) : raw.slice(f.start, f.end)))) {
+      throw new PrivateArrayTypeError()
+    }
     // the first to start, and of those the longest, wins where they overlap;
     // of two the same, the one found first (a key in API_KEY=… is an API_KEY)
     found.sort((a, b) => a.start - b.start || b.end - a.end)
@@ -448,7 +545,7 @@ export class Masker {
       next = f.end
       const written = raw.slice(f.start, f.end)
       const v = escaped ? unescaped(written) : written
-      if (this.#allow.has(v.toLowerCase())) continue
+      if (allowed(f, v)) continue
       const action = o.actions?.[f.kind]
       const h = hint(f.kind, v, PERSONAL_KINDS.has(f.kind))
       if (action !== undefined) {
@@ -541,6 +638,15 @@ export class Masker {
       n += r.n
       return r.text === name && r.shown === name ? undefined : { text: r.text, shown: r.shown }
     }
+    const arrayFn = (_path: string, shown: string, _key: string, raw: string, segments: readonly string[], info: ArrayInfo): void => {
+      // Verified keypairs are refused wherever a bare array would change type,
+      // not only under tool arguments (docs/adr/0041).
+      if (!this.#options.secrets || under(segments, defs) || (protectTools && under(segments, TOOL_ROOTS))) return
+      const canonical = canonicalKeypair(raw, info, this.#room(pass))
+      if (canonical === undefined) return
+      if (this.#options.context) pass.at = placeOf(doc, shown, segments)
+      this.#arrayPolicy(raw, canonical, pass)
+    }
     const out = walkJSON(
       body,
       (_path, shown, key, s, segments) => {
@@ -562,6 +668,7 @@ export class Masker {
         return r.edits
       },
       keyFn,
+      { arrayFn },
     )
     // JSON.parse took it, so the walker must too: anything else is our bug
     if (out === null) throw new Error('request body is JSON but could not be walked')

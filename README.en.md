@@ -104,13 +104,17 @@ Two things are handled the same way as in `dispatcher`, for the same reason: a `
 
 | Kind | What | Switch |
 | --- | --- | --- |
-| `API_KEY` | OpenAI / Anthropic `sk-…`, GitHub / GitLab tokens, Google `AIza…`, Slack `xox…`, Stripe, AWS `AKIA…`, Alibaba Cloud `LTAI…`, Tencent Cloud `AKID…`, Hugging Face, Groq, xAI, npm, PyPI, DigitalOcean, SendGrid and other prefixes | `secrets` |
-| `TOKEN` | JWTs | `secrets` |
-| `PRIVATE_KEY` | PEM private key blocks | `secrets` |
-| `PASSWORD` / `SECRET` | Passwords in URLs, fields named password / secret / token, Chinese phrases such as 「密码为…」「密钥是…」 | `secrets` |
+| `API_KEY` | Recognizable prefixes for OpenAI / Anthropic, GitHub / GitLab, Google, Slack, Stripe, AWS, Alibaba Cloud, Tencent Cloud, Ark, Cloudflare, Hugging Face, Groq, xAI, npm, PyPI, DigitalOcean and SendGrid | `secrets` |
+| `TOKEN` | JWTs and supported Cloudflare tunnel token formats | `secrets` |
+| `PRIVATE_KEY` | PEM keys; EVM hex with explicit private-key context, and supported WIF, BIP32, Solana/NEAR, Sui/Aptos, Stellar, Nostr, age and Zcash Sapling exports | `secrets` |
+| `PASSWORD` / `SECRET` | URL passwords, explicit credential fields, upper-case credential `*_KEY` / `*_PASS` names, explicit Chinese/English assignments and labelled English mnemonic phrases | `secrets` |
 | `COOKIE` | `Cookie` / `Set-Cookie` headers, `curl -b`, cookies.txt, Playwright storageState, HAR, common session cookie names (`BDUSS`, `JSESSIONID` and others) | `secrets` |
-| `EMAIL` / `PHONE` / `ID_CARD` / `BANK_CARD` | Email addresses, mainland China mobile numbers, ID card numbers (check digit), bank card numbers (Luhn) | `personal` |
+| `EMAIL` / `PHONE` / `ID_CARD` / `BANK_CARD` | Email addresses, mainland mobile and supported international/landline formats, ID card numbers (check digit), bank card numbers (Luhn) | `personal` |
 | `TERM` | The words listed in the `words` config | whenever there are words |
+
+Wallet exports are recognized by their format, checksum or key correspondence, not certified as real or usable wallets; unimplemented formats can still be missed. Mnemonics require an explicit label, the English BIP39 vocabulary and supported lengths of 12/15/18/21/24/25 words; 25 words are only a vocabulary-compatible candidate, not proof of a valid BIP39 checksum. Names and addresses are not automatically recognized and can still be added to `words`. Grouped, international and landline numbers require a supported country code or nearby telephone context, not a complete worldwide numbering-plan database.
+
+Solana key arrays in text or JSON strings are masked. A bare array elsewhere in the body (tool parameters, `metadata`, content blocks) cannot retain its type through the existing string-placeholder protocol, so a detected private array stops the request. Explicit `allow`, `warn`, `block` policies and disabled categories still apply; arrays are not silently converted into strings.
 
 A value masked once is masked with the same placeholder wherever else the request has it (its finder is `known`), `url` / `image_url` included; a signed URL (an S3 presigned one, say) goes as it is, since masking one character breaks it ([ADR-0004](docs/adr/0004-protected-regions.md)). History sent to the same host again keeps the bytes it went with before, so the prompt cache still hits.
 
@@ -133,12 +137,14 @@ someone@gmail.com                                                    → EMAIL
 - `EMAIL`, `PHONE`, `ID_CARD` and `BANK_CARD` are off until 「脱敏个人信息」 is on.
 - A word in 「自定义敏感词」 is replaced where it appears and recorded as `TERM`; a value in 「永不脱敏的值」 or `allow` goes out as it is.
 - A private key goes whole: `-----BEGIN` to `-----END`, or a truncated one with only the opening lines and base64.
-- A documentation domain (`example.com`, `.example`) is no email; a phone number needs 11 digits, an ID card its check digit, a bank card its Luhn sum.
+- A documentation domain (`example.com`, `.example`) is no email; a mainland mobile has 11 digits, while grouped/international/landline numbers use supported formats and context; an ID card needs its check digit and a bank card its Luhn sum.
 - English named rules (`password =`, `api_key:`, `"key":` and their YAML/TOML blocks) exclude valid file names and relative file paths: segments are separated only by `/`, each is nonempty and uses only letters, digits, `.`, `_` and `-`, and the last segment has a file name and an extension of a known kind (model weights such as `onnx`, `safetensors`, `gguf`, archives, pictures, sound and video, documents and data). Credentials containing `/` but no known extension do not gain this exemption; CJK wordings such as 「密钥为」 and 「密码：」, and Windows backslash paths, do not get this file-based exemption. Custom words, known values and independent vendor-key rules still apply ([ADR-0026](docs/adr/0026-file-name-values.md)).
 - Named YAML `|` / `>` blocks and complete TOML triple-quoted strings with simple ASCII field names of at most 256 characters and contiguous tokens of at most 1024 characters on each nonempty line use the named-value checks per line; headers, quotes, indentation, newlines and following fields stay intact, with finder `rule`. Fragments are not joined, and multiword passphrases or TOML escape/continuation reconstruction are not handled ([ADR-0036](docs/adr/0036-named-field-values.md)).
 - One value seen again gets the same placeholder.
 - A secret shorter than 8 characters (`abc123`, `666666`, `888888`: a short password) is no value: it goes as written and makes no record. It is guessed in no time, so masking it only promises a protection that is not there — and the value table never matched anything that short as known anyway ([ADR-0031](docs/adr/0031-no-short-or-template-values.md)).
 - A value typed to stand for a key is no value: eight or more of one character in a row (`sk-proj-xxxx…`, `AKIA0000…`), or one that says what it is (`your_api_key`, `example`, `changeme`, `placeholder`, `dummy`, `***`). A random key has such a run with a chance below one in a billion, and a vendor's real test key (`sk_test_…`) is still masked ([ADR-0031](docs/adr/0031-no-short-or-template-values.md)).
+
+These template exclusions apply to generic credential rules. Format-validated private keys and complete mnemonic candidates are not skipped merely for weak or repeated key bytes, or valid vocabulary such as `example`.
 - The name of a cryptographic algorithm is no value: names like `SCRAM-SHA-512` and `PBKDF2WithHmacSHA256` are published in a spec for anyone to read, so masking one hides nothing; they go as they are ([ADR-0033](docs/adr/0033-algorithm-names.md)).
 - A key is masked the way a value is: the key in `{"metadata": {"sk-…": …}}` goes as a placeholder and comes back in the reply when `restoreLog` is on. The protocol's own keys (`model`, `role`, `type`, `name`, `id` and so on), the tool definitions and a tool call's argument names are never touched ([ADR-0029](docs/adr/0029-mask-json-keys.md)).
 
@@ -176,7 +182,7 @@ In the order a reader is most likely to assume otherwise:
 
 - A secret no rule matches is not masked: tokens of a custom shape, ciphertext, fragments split across places.
 - Deliberately left alone: values shorter than 8 characters, values typed to stand for a key (`sk-…xxxx`, `changeme`), algorithm names (`SCRAM-SHA-512`), values that look like a file name ([ADR-0031](docs/adr/0031-no-short-or-template-values.md), [ADR-0033](docs/adr/0033-algorithm-names.md), [ADR-0026](docs/adr/0026-file-name-values.md)).
-- There is no semantic judgement: rules and a word list only. Customer names, codenames and internal terms have to go into `words`; misses and false positives are both possible.
+- No recognition model is introduced: deterministic rules, validation and word lists are used. Customer names, codenames and internal terms have to go into `words`; misses and false positives are both possible.
 - A source constant whose field name contains a secret word may be judged a value when it is a name: a protocol-shaped slug (lower case, joined by `-`/`_`, each segment under 16 characters) under a field name ending in a container word (`header`, `id`, `file`, `name`…) is no longer mistaken for one ([ADR-0038](docs/adr/0038-container-field-slug-values.md)); put anything else confirmed not to be a secret into `allow`.
 - Masking matches contiguous strings: hex dumps, encoded values and fragments requiring reconstruction are not reassembled. Contiguous tokens in named YAML/TOML blocks can match per line, but this does not decode or reconstruct the whole scalar's semantic value; the same file may still read differently through a text tool and a hex tool.
 - Images are not OCR'd; binary content goes out as it is.

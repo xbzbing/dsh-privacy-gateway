@@ -31,6 +31,7 @@ const KEY_PREFIXES = [
   'sk_live_', 'sk_test_', 'rk_live_', 'rk_test_', 'github_pat_', 'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'glpat-',
   'xoxa-', 'xoxb-', 'xoxo-', 'xoxp-', 'xoxr-', 'xoxs-', 'dop_v1_', 'whsec_', 'pypi-', 'gsk_', 'xai-', 'npm_', 'hf_', 'SG.',
   'AKIA', 'ASIA', 'AIza', 'LTAI', 'AKID', 'sk-',
+  'ark-', 'cfut_', 'cfat_', 'cfk_', 'cfoat_', 'v1.0-',
 ].sort((a, b) => b.length - a.length)
 
 /** A gateway's or a relay's own key prefix (oc_sk_, or_sk_), as the API_KEY rule finds them. */

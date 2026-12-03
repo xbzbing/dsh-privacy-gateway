@@ -74,9 +74,9 @@ export interface PrivacyGatewayConfig {
    * the adapter resolution run twice (docs/adr/0040).
    */
   intercept?: Intercept | LiveValue<Intercept>
-  /** Mask secrets: API keys, tokens, passwords, private keys, cookies. */
+  /** Mask secrets: API keys, tokens, passwords, private keys, mnemonic phrases and cookies. */
   secrets?: boolean
-  /** Mask personal data: emails, mainland phone, ID card and bank card numbers. */
+  /** Mask personal data: emails, supported phone formats, ID card and bank card numbers. */
   personal?: boolean
   /** Your own words (a project's code name, a customer's name), masked wherever they are, as written. */
   words?: string[]
