@@ -170,11 +170,12 @@ export const rules: readonly Rule[] = [
   s({ kind: 'PASSWORD', re: cjkNamed(CJK_PASSWORD_NAMES), fold: lower(CJK_PASSWORD_NAMES), anchor: at, ok: notAVariable }),
   // a key, a secret or a token after its name the same way: 密钥为 …, 令牌是 …
   s({ kind: 'SECRET', re: cjkNamed(CJK_KEY_NAMES), fold: lower(CJK_KEY_NAMES), anchor: at, at: keyAt }),
-  // an English name before 为, 為, 是 or ：, as a Chinese message has it: apikey 为 …, token 是 …
+  // A bare key must not be the suffix of projectKey; explicit credential names keep their optional key suffix.
+  // An English name before 为, 為, 是 or ：, as a Chinese message has it: apikey 为 …, token 是 …
   s({
     kind: 'SECRET',
     re: new RegExp(
-      `(?:${SECRET_NAMES.join('|')}|api[ ]key|access[ ]key|secret[ ]key|key|\\bpin(?:[ ]?code)?)${QUOTE}[ \\t]*(?:[为為是][ \\t]*[:：]?|：)[ \\t]*(?:\\\\?["'“「])?(${SECRET_CH}{3,${MAX_SECRET}}[A-Za-z0-9_\\-/+=~!@#%^&*])`,
+      `(?:(?:${SECRET_NAMES.join('|')})(?:[A-Za-z0-9_.-]{0,64}key| key)?|api[ ]key|access[ ]key|(?<![A-Za-z0-9_.-])key|\\bpin(?:[ ]?code)?)${QUOTE}[ \\t]*(?:[为為是][ \\t]*[:：]?|：)[ \\t]*(?:\\\\?["'“「])?(${SECRET_CH}{3,${MAX_SECRET}}[A-Za-z0-9_\\-/+=~!@#%^&*])`,
       'yid',
     ),
     markers: ['为', '為', '是', '：'],
