@@ -72,14 +72,30 @@ type Indexed = RegExpExecArray & { indices?: Array<[number, number] | undefined>
 function push(r: Rule, s: string, m: Indexed, out: Found[], view?: DecodedView): void {
   const g = m.length > 1 ? m.indices?.[1] : undefined
   let a = g ? g[0] : m.index
-  const b = g ? g[1] : m.index + m[0].length
+  let b = g ? g[1] : m.index + m[0].length
   // Only a quote directly after an assignment separator opens a named value.
   // A quote after the JSON string's own opening quote belongs to the credential.
   // Swapping `view.text` in for `r.at` relies on DecodedView's equal-length,
   // one-to-one offsets described above.
-  const opening = view && s[a] === IN_VALUE && view.text[a] === '"' && /[:=][ \t]*$/.test(s.slice(m.index, a))
-  if (opening) a++
-  if (takes(r, s, a, b, opening ? view.text : s)) out.push({ start: a, end: b, kind: r.kind, by: 'rule' })
+  const prefix = s.slice(m.index, a)
+  const prose = r.field === 'credential' && /\b(?:is|equals)(?:[ \t]+|[ \t]*[:：][ \t]*)["']?$/i.test(prefix)
+  const assignment = /[:=][ \t]*$/.test(prefix) || prose
+  const opening = view && s[a] === IN_VALUE && view.text[a] === '"' && assignment
+  if (opening) {
+    a++
+    // A closing prose quote followed by punctuation can be an escape stand-in in the rule view.
+    // Read the actual decoded delimiters so it cannot become part of the remembered credential.
+    let closed = false
+    for (let i = a; i < b; i++) {
+      if (view.text[i] === '\\') { i++; continue }
+      if (view.text[i] === '"') { b = i; closed = true; break }
+    }
+    if (!closed && view.text[b] !== '"') return
+  } else if (prose && /["']$/.test(prefix) && s[b] !== prefix.at(-1)) {
+    // Quoted prose is one contiguous value; do not learn only the first word of an unsupported passphrase.
+    return
+  }
+  if (takes(r, s, a, b, opening ? view.text : s)) out.push({ start: a, end: b, kind: r.kind, by: 'rule', ...(r.field ? { field: r.field } : {}) })
 }
 
 /** The values r finds in s; `lower` is lowerASCII(s), made once for all the rules. */
@@ -245,6 +261,14 @@ export function inStrings(s: string, found: Found[]): Found[] {
   }
   const out: Found[] = []
   for (const f of found) {
+    if (f.kind === 'PRIVATE_KEY' && s[f.start] === '[' && s[f.end - 1] === ']') {
+      // A verified keypair must stay whole. Its raw JSON membership, not a decoded quote-state guess, determines its type.
+      const membership = where[f.start]
+      let same = true
+      for (let i = f.start; i < f.end; i++) if (where[i] !== membership) { same = false; break }
+      if (same) out.push({ ...f, bare: membership === 0 })
+      continue
+    }
     let a = f.start
     while (a < f.end && where[a] === 0) a++
     if (a === f.end) {

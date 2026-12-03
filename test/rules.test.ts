@@ -195,7 +195,7 @@ test('the user’s words are masked as TERM; allowed values go as written', () =
 test('a value masked once is masked as known wherever it shows up again', () => {
   const { masker, table } = setup()
   masker.maskText('DB_PASSWORD=Hunt3rPass9')
-  const out = masker.maskText('the password is Hunt3rPass9, keep it safe')
+  const out = masker.maskText('the value is Hunt3rPass9, keep it safe')
   assert.equal(out.n, 1)
   assert.equal(out.hits[0]?.by, 'known')
   assert.equal(table.get(out.hits[0]?.placeholder ?? ''), 'Hunt3rPass9')

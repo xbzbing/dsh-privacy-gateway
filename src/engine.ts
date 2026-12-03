@@ -1,7 +1,7 @@
 import type { ResolvedConfig } from './config.ts'
 import { valuesOf, whatOf, RecordStore, type DetectionActivity, type LoadedRecord, type MaskRecord } from './records.ts'
 import { ValueTable } from './redact/known.ts'
-import { Masker, type Hit, type MaskResult, type Place } from './redact/mask.ts'
+import { Masker, PrivateArrayTypeError, type Hit, type MaskResult, type Place } from './redact/mask.ts'
 import { jsonEscape, walkJSON } from './redact/json.ts'
 import { decodedView } from './redact/find.ts'
 import { bodies } from './redact/placeholder.ts'
@@ -221,14 +221,18 @@ export class PrivacyEngine implements RedactionEngine {
   maskStructuredText(text: string, meta: StructuredMaskMeta = {}): StructuredMaskResult | null {
     if (!this.active || (meta.tool === true && this.#protectTools)) return null
     const keep = this.#protectEnvBlock && meta.env === true ? envBlockRanges(text) : []
-    const r = this.#masker.maskText(text, false, keep, meta.at)
+    const trueforms: Array<[string, string]> = []
+    const r = this.#masker.maskText(text, false, keep, meta.at, trueforms)
+    this.#rememberAudit(trueforms)
     return this.#structuredResult(r)
   }
 
   /** Masks a tool call's arguments as JSON text of its own, preserving its escapes. */
   maskStructuredJSON(text: string, meta: StructuredMaskMeta = {}): StructuredMaskResult | null {
     if (!this.active) return null
-    const r = this.#masker.maskText(text, true, [], meta.at)
+    const trueforms: Array<[string, string]> = []
+    const r = this.#masker.maskText(text, true, [], meta.at, trueforms)
+    this.#rememberAudit(trueforms)
     return this.#structuredResult(r)
   }
 
@@ -253,11 +257,12 @@ export class PrivacyEngine implements RedactionEngine {
     const auditMasker = this.#auditMasker
     const known = [...this.#auditForms, ...this.#table.trueforms()]
     const project = auditProjection(auditMasker, known)
-    const rawModel = fields.model
+    // Failed structured masking cannot certify arbitrary display labels; retain only routing/session references.
+    const rawModel = fields.failed ? undefined : fields.model
     const model = rawModel !== undefined ? project(rawModel) : undefined
     const shownHost = project(info.host) ?? ''
     const shownSession = fields.session !== undefined ? project(fields.session) : undefined
-    const names = fields.session !== undefined ? this.#names?.(fields.session) : undefined
+    const names = !fields.failed && fields.session !== undefined ? this.#names?.(fields.session) : undefined
     const title = names?.title !== undefined ? project(names.title) : undefined
     const workspace = names?.workspace !== undefined ? project(names.workspace) : undefined
     const hits = fields.hits.map((hit) => auditHit(hit, project))
@@ -434,8 +439,8 @@ export class PrivacyEngine implements RedactionEngine {
     const known = [...this.#auditForms, ...this.#table.trueforms()]
     let project: (text: string) => string | undefined
     // Raw metadata is used only for lookups and routing; every persisted string has its own audit projection.
-    const base = () => {
-      const names = info.session ? this.#names?.(info.session) : undefined
+    const base = (labels = true) => {
+      const names = labels && info.session ? this.#names?.(info.session) : undefined
       const session = info.session ? project(info.session) : undefined
       const title = names?.title !== undefined ? project(names.title) : undefined
       const workspace = names?.workspace !== undefined ? project(names.workspace) : undefined
@@ -455,9 +460,10 @@ export class PrivacyEngine implements RedactionEngine {
       r = masker.maskJSON(body, info.host)
     } catch (err) {
       project = auditProjection(auditMasker, known)
-      const rawModel = modelInPath(info.path)
+      const labels = !(err instanceof PrivateArrayTypeError)
+      const rawModel = labels ? modelInPath(info.path) : undefined
       const model = rawModel !== undefined ? project(rawModel) : undefined
-      this.records.add({ ...base(), ...(model ? { model } : {}), tookMs: elapsed(started), n: 0, values: [], restored: 0, unmapped: 0, failed: true }, info.session)
+      this.records.add({ ...base(labels), ...(model ? { model } : {}), tookMs: elapsed(started), n: 0, values: [], restored: 0, unmapped: 0, failed: true }, info.session)
       throw err
     }
     if (r === null) return null

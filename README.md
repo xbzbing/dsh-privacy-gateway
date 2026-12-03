@@ -104,13 +104,17 @@ flowchart LR
 
 | kind | 内容 | 开关 |
 | --- | --- | --- |
-| `API_KEY` | OpenAI / Anthropic `sk-…`、GitHub / GitLab 令牌、Google `AIza…`、Slack `xox…`、Stripe、AWS `AKIA…`、阿里云 `LTAI…`、腾讯云 `AKID…`、Hugging Face、Groq、xAI、npm、PyPI、DigitalOcean、SendGrid 等前缀 | `secrets` |
-| `TOKEN` | JWT | `secrets` |
-| `PRIVATE_KEY` | PEM 私钥块 | `secrets` |
-| `PASSWORD` / `SECRET` | URL 里的密码、名为 password / secret / token 的字段、中文「密码为…」「密钥是…」 | `secrets` |
+| `API_KEY` | OpenAI / Anthropic、GitHub / GitLab、Google、Slack、Stripe、AWS、阿里云、腾讯云、Ark、Cloudflare、Hugging Face、Groq、xAI、npm、PyPI、DigitalOcean、SendGrid 等可识别前缀 | `secrets` |
+| `TOKEN` | JWT、支持格式的 Cloudflare tunnel token | `secrets` |
+| `PRIVATE_KEY` | PEM 私钥；带明确私钥语境的 EVM hex，以及 WIF、BIP32、Solana/NEAR、Sui/Aptos、Stellar、Nostr、age、Zcash Sapling 的支持导出格式 | `secrets` |
+| `PASSWORD` / `SECRET` | URL 密码、明确敏感字段、大写凭据 `*_KEY` / `*_PASS`、中英文明确赋值提示，以及带提示词的英语助记词 | `secrets` |
 | `COOKIE` | `Cookie` / `Set-Cookie` 头、`curl -b`、cookies.txt、Playwright storageState、HAR、常见会话 cookie 名（`BDUSS`、`JSESSIONID` 等） | `secrets` |
-| `EMAIL` / `PHONE` / `ID_CARD` / `BANK_CARD` | 邮箱、大陆手机号、身份证号（校验位）、银行卡号（Luhn） | `personal` |
+| `EMAIL` / `PHONE` / `ID_CARD` / `BANK_CARD` | 邮箱、大陆手机及支持格式的国际号/固话、身份证号（校验位）、银行卡号（Luhn） | `personal` |
 | `TERM` | 配置里 `words` 列出的词 | 有词就脱敏 |
+
+钱包导出按格式、校验和或密钥对应关系识别，不证明钱包真实或可用；未包含的格式仍可能漏检。助记词需要明确提示词、英语 BIP39 词表及支持的 12/15/18/21/24/25 词长度，25 词只是词表兼容候选，不证明 BIP39 校验有效；不识别人名和地址，仍可加入 `words`。电话的分组、国际号与固话需要支持的国家码或近邻电话语境，不是完整全球号码库。
+
+文本或 JSON 字符串里的 Solana 密钥数组会脱敏；真正工具参数里的裸数组无法用现有字符串占位符无损保持类型，检测到时阻断请求。明确的 `allow`、`warn`、`block` 策略及关闭的类别仍按配置处理，不会悄悄把数组改成字符串。
 
 脱敏过的值在请求的其它地方再出现，也按同一个占位符脱敏（finder 记为 `known`），`url` / `image_url` 里的也算；带签名的 URL（S3 预签名等）原样发出，改了会失效（[ADR-0004](docs/adr/0004-protected-regions.md)）。同一个 host 重发的历史保持原来的字节，prompt cache 照样命中。
 
@@ -133,12 +137,14 @@ someone@gmail.com                                                    → EMAIL
 - `EMAIL`、`PHONE`、`ID_CARD`、`BANK_CARD` 默认不换，打开「脱敏个人信息」才生效。
 - 「自定义敏感词」里的词按词替换，记为 `TERM`；「永不脱敏的值」和 `allow` 里的原样发出。
 - 私钥整段一起换：`-----BEGIN` 到 `-----END`，或只有开头一段 base64 的截断私钥。
-- 文档域名（`example.com`、`.example`）不算邮箱；手机号要 11 位、身份证要过校验位、银行卡要过 Luhn，否则不换。
+- 文档域名（`example.com`、`.example`）不算邮箱；大陆手机要 11 位，分组/国际号/固话另按支持的格式与上下文判断；身份证要过校验位、银行卡要过 Luhn，否则不换。
 - 英文具名规则（`password =`、`api_key:`、`"key":`，以及对应的 YAML/TOML 块）排除合法文件名或相对文件路径：路径仅以 `/` 分段，每段只由字母数字与 `.` `_` `-` 组成、非空，末段有文件名且扩展名是已知的文件类型（模型权重 `onnx`/`safetensors`/`gguf` 等、压缩包、图片音视频、文档数据）。含 `/` 但没有已知扩展名的凭据不因此豁免；CJK 写法（如「密钥为」「密码：」）与 Windows 反斜杠路径不享受此文件判据豁免。自定义敏感词、已知值和独立的厂商密钥规则仍生效（[ADR-0026](docs/adr/0026-file-name-values.md)）。
 - 具名 YAML `|` / `>` 块和完整 TOML 三引号字符串中，简单 ASCII 字段名总长不超过 256、每个非空行都是不超过 1024 字符的连续 token 时，按行沿用具名规则脱敏；块头、引号、缩进、换行及后续字段不动，finder 仍为 `rule`。不拼接分段值，不处理多词口令或 TOML 内部转义/续行重组（[ADR-0036](docs/adr/0036-named-field-values.md)）。
 - 同一个值重复出现，占位符相同。
 - 短于 8 个字符的秘密（`abc123`、`666666`、`888888` 这类口令）不算值：照原样发出，也不进记录。它们随时能被爆破，遮住只是给人一种并不存在的保护；值表本来也不把这么短的值当作已知值（[ADR-0031](docs/adr/0031-no-short-or-template-values.md)）。
 - 明显是占位写法的值不算值：8 个以上相同字符连排（`sk-proj-xxxx…`、`AKIA0000…`），或自带「这是占位」说明（`your_api_key`、`example`、`changeme`、`placeholder`、`dummy`、`***`）。随机 key 出现 8 连排的概率低于十亿分之一，`sk_test_…` 这种真测试 key 照旧脱敏（[ADR-0031](docs/adr/0031-no-short-or-template-values.md)）。
+
+以上模板过滤用于通用密钥规则；经格式校验的私钥和完整助记词不会仅因为密钥弱、字节重复或助记词含 `example` 等合法词汇而跳过。
 - 加密算法的名字不算值：`SCRAM-SHA-512`、`PBKDF2WithHmacSHA256` 这类名字写在规范里、人人可读，遮住什么都不保护，原样发出（[ADR-0033](docs/adr/0033-algorithm-names.md)）。
 - 键名和值一样脱敏：`{"metadata": {"sk-…": …}}` 里的键名也换成占位符，`restoreLog` 打开时回复里再换回来；协议自身的键（`model`、`role`、`type`、`name`、`id` 等）、工具定义和工具调用的参数名不动（[ADR-0029](docs/adr/0029-mask-json-keys.md)）。
 
@@ -176,7 +182,7 @@ someone@gmail.com                                                    → EMAIL
 
 - 规则没命中的密钥不脱敏：自定义格式的令牌、加密或编码后的密文、拆成多段的片段。
 - 故意不脱敏的：短于 8 个字符的值、占位写法（`sk-…xxxx`、`changeme`）、算法名（`SCRAM-SHA-512`）、像文件名的值（[ADR-0031](docs/adr/0031-no-short-or-template-values.md)、[ADR-0033](docs/adr/0033-algorithm-names.md)、[ADR-0026](docs/adr/0026-file-name-values.md)）。
-- 没有语义判断：只有规则和词表。客户名、项目代号、内部术语要自己加进 `words`；漏检和误伤都可能存在。
+- 不引入模型：使用确定性规则、校验和词表。客户名、项目代号、内部术语要自己加进 `words`；漏检和误伤都可能存在。
 - 字段名里带 secret 词的源码常量可能被具名规则当成值脱敏（值其实是名字）：末位是容器词（`header`、`id`、`file`、`name`…）的字段名下、小写且以 `-`/`_` 分段每段短于 16 字符的协议型 slug 已不再误判（[ADR-0038](docs/adr/0038-container-field-slug-values.md)），其余的确认后放进 `allow`。
 - 脱敏按连续字符串匹配：hex 转储、编码或拆分后才拼出的值不重组；具名 YAML/TOML 块里的连续 token 可逐行匹配，但不等于解码或还原整块的语义值——同一份文件经文本工具和 hex 工具读到的内容仍可能不一致。
 - 图片不做 OCR，二进制内容原样发出。
