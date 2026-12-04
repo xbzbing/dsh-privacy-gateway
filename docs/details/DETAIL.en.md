@@ -10,7 +10,7 @@ If this project helps you, please give it a star 🌟
 
 ## Features
 
-- **Masking**: API keys (OpenAI, Anthropic, GitHub, AWS, Alibaba Cloud, Tencent Cloud and other prefixes), JWTs, PEM private keys, passwords in URLs and fields, and cookies; optionally email addresses, phone numbers, ID card and bank card numbers, and your own words.
+- **Masking**: API keys (OpenAI, Anthropic, GitHub, AWS, Alibaba Cloud, Tencent Cloud and other prefixes), JWTs, PEM private keys, passwords in URLs and fields, and cookies; wallet exports (WIF, BIP32, Solana/NEAR, Sui/Aptos, Stellar, Nostr, age, Zcash Sapling, EVM hex with context), labelled English BIP39 phrases and upper-case `*_KEY` / `*_PASS` credentials are recognised by format and checksum rather than by a model; optionally email addresses, phone numbers (mainland and supported international/landline formats), ID card and bank card numbers, and your own words.
 - **Reply placeholders stay unrestored by default**: a reply's placeholders reach the agent and the session log as they are; with `restoreLog` on, JSON replies are restored whole and SSE replies event by event, including a placeholder split between two events.
 - **Cache-friendly**: one value is the same placeholder every turn, so the prompt cache still hits.
 - **An action per kind**: mask, send as written and record (warn), or not send the request at all (block).

@@ -10,7 +10,7 @@
 
 ## 功能
 
-- **脱敏**：API key（OpenAI、Anthropic、GitHub、AWS、阿里云、腾讯云等前缀）、JWT、PEM 私钥、URL 和字段里的密码、cookie；可选脱敏邮箱、手机号、身份证号、银行卡号，以及自己配置的词。
+- **脱敏**：API key（OpenAI、Anthropic、GitHub、AWS、阿里云、腾讯云等前缀）、JWT、PEM 私钥、URL 和字段里的密码、cookie；钱包导出（WIF、BIP32、Solana/NEAR、Sui/Aptos、Stellar、Nostr、age、Zcash Sapling、带语境的 EVM hex）、带提示词的英语 BIP39 助记词、大写凭据 `*_KEY` / `*_PASS` 按格式与校验识别，不依赖模型；可选脱敏邮箱、手机号（大陆及支持格式的国际号与固话）、身份证号、银行卡号，以及自己配置的词。
 - **回复占位符默认不还原**：回复里的占位符原样进会话日志和 agent；打开 `restoreLog` 后 JSON 回复整包还原，SSE 流式回复逐条事件还原，占位符被切在两条事件之间也能拼回。
 - **保持缓存**：同一个值每轮都是同一个占位符，prompt cache 照常命中。
 - **按 kind 选动作**：脱敏、照发并记录（warn），或整个请求不发（block）。
