@@ -17,7 +17,7 @@ DSH 的进程级脱敏网关。发给模型的文本中，命中规则且未被�
 dsh plugin --profile web add dsh-privacy-gateway@latest
 
 # 同一版本的 GitHub Release 附件（预发布也发在这里）
-dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/releases/download/v0.7.0/dsh-privacy-gateway-0.7.0.tgz
+dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/releases/download/v0.7.1/dsh-privacy-gateway-0.7.1.tgz
 ```
 
 默认 web profile 首次安装即用，无需重启。更新已安装的插件，使用插件页的更新功能；手动替换时，先停用并卸载旧版本，再安装并启用新版本。

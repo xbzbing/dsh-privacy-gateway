@@ -1,6 +1,6 @@
 {
   "name": "dsh-privacy-gateway",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "type": "module",
   "description": "Text redaction for DSH model calls via dispatcher or llm/stream: masks matched, non-exempt secrets; replies keep placeholders by default, with optional restoration.",
   "icon": "./assets/icon.svg",

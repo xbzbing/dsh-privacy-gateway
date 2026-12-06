@@ -9,7 +9,7 @@
 
 ## Decision
 
-- **CI**（`ci.yml`）：push 到 main、每个 PR、手动触发时，在 Node 22.x 与 24.x 上跑 `pnpm install --frozen-lockfile` → typecheck → 单测 → 构建、打包与 `assert-pack`。
+- **CI**（`ci.yml`）：push 到 main、每个 PR、手动触发时，在 Node 24.x 上跑 `pnpm install --frozen-lockfile` → typecheck → 单测 → 构建、打包与 `assert-pack`。发布工作流同样使用 Node 24.x，与当前 `engines.node >=24.9.0` 的基线一致。
 - **发布**（`release.yml`）：push 到 main 且改动 `package.json`，或手动触发。
   - `package.json` 带 `"private": true` 时什么都不做。首次正式发布前删掉这一行。
   - 版本号含 `-`（`0.1.0-rc.1`）是预发布：只建 GitHub prerelease 并附 tgz，不发 npm。
