@@ -179,8 +179,12 @@ interface Build {
   /** The byte the unread tail starts at, and the tail itself. */
   base: number
   rest: string
-  /** The open file, kept across slices so a resume reads on from the next line. */
-  handle?: FileHandle
+  /** A dropped build must not resume work after an outstanding filesystem operation. */
+  cancelled: boolean
+  /** One scan owns the offsets; simultaneous resumes share its result. */
+  flight?: Promise<QueryReply>
+  /** Idle builds expire without keeping a file open between slices. */
+  expiresAt: number
   /** Keys already met, newest first, so the first row read is the winner. */
   seen: Set<number>
   rows: Candidate[]
@@ -290,15 +294,18 @@ function matches(row: LoadedRecord, event: QueryEvent): boolean {
  * so a big day costs one buffer and not the whole file. The last line of a
  * file a crash cut short is read as a line and then rejected by the decoder.
  */
-async function* lines(file: string, from: number): AsyncGenerator<{ offset: number; line: string }> {
+async function* lines(file: string, from: number, active: () => boolean): AsyncGenerator<{ offset: number; line: string }> {
   const handle = await open(file, 'r')
   try {
+    if (!active()) return
     const buffer = Buffer.allocUnsafe(READ_CHUNK)
     let offset = from
     let start = from
     let rest = ''
     for (;;) {
+      if (!active()) return
       const { bytesRead } = await handle.read(buffer, 0, READ_CHUNK, offset)
+      if (!active()) return
       if (bytesRead === 0) break
       offset += bytesRead
       rest += buffer.toString('utf8', 0, bytesRead)
@@ -333,6 +340,9 @@ export class QueryEngine {
   readonly #tag = randomUUID().replace(/-/g, '').slice(0, 6)
   #seq = 0
   #snapSeq = 0
+  #disposed = false
+  #disposing?: Promise<void>
+  readonly #pending = new Set<Promise<unknown>>()
 
   constructor(options: QueryOptions) {
     this.#o = {
@@ -350,35 +360,67 @@ export class QueryEngine {
   }
 
   /** The mode the caller asked for, answered from a build or a snapshot. */
-  async run(mode: QueryMode): Promise<QueryReply> {
+  run(mode: QueryMode): Promise<QueryReply> {
+    return this.#track(async () => {
+      const reply = await this.#run(mode)
+      // A slice can be revoked while its finally is still closing the file.
+      if (this.#disposed || ((reply.status === 'paused' || reply.status === 'building') && !this.#builds.has(reply.queryId))) return this.#expired()
+      return reply
+    })
+  }
+
+  async #run(mode: QueryMode): Promise<QueryReply> {
+    if (this.#disposed) return this.#expired()
     this.#expire()
     if (mode.mode === 'start') return this.#start(mode)
     if (mode.mode === 'page') return this.#page(mode)
     const build = this.#builds.get(mode.queryId)
-    if (!build) return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this query is no longer held' }
+    if (!build) return this.#expired()
+    build.expiresAt = this.#o.now().getTime() + this.#o.ttlMs
     if (mode.mode === 'poll') return this.#state(build)
     if (mode.mode === 'cancel') {
       this.#drop(build.id)
+      await build.flight
       return { status: 'error', code: 'UNSUPPORTED_CAPABILITY', message: 'cancelled' }
     }
     if (mode.mode === 'partial') return this.#publish(build, true)
     return this.#resume(build)
   }
 
-  /** Drops what is waiting and stops; records already published stay until they expire. */
-  dispose(): void {
+  /** Stops admission immediately and waits for outstanding scans and their file cleanup. */
+  dispose(): Promise<void> {
+    if (this.#disposing) return this.#disposing
+    this.#disposed = true
     for (const id of [...this.#builds.keys()]) this.#drop(id)
+    this.#disposing = Promise.allSettled([...this.#pending]).then(() => { this.#snapshots.clear() })
+    return this.#disposing
   }
 
-  /** Drops one build, closing the file it held across slices. */
+  /** Tracks work while it waits for the store or filesystem, so disposal can drain it. */
+  #track<T>(work: () => Promise<T>): Promise<T> {
+    const pending = work()
+    this.#pending.add(pending)
+    return pending.finally(() => { this.#pending.delete(pending) })
+  }
+
+  #expired(): QueryReply {
+    return { status: 'error', code: 'CURSOR_EXPIRED', message: 'this query is no longer held' }
+  }
+
+  #owns(build: Build): boolean {
+    return !this.#disposed && !build.cancelled && this.#builds.get(build.id) === build
+  }
+
+  /** Revokes ownership; an outstanding scan closes its own local handle in finally. */
   #drop(id: string): void {
     const build = this.#builds.get(id)
     if (build === undefined) return
+    build.cancelled = true
     this.#builds.delete(id)
-    void build.handle?.close().catch(() => {})
   }
 
   #state(build: Build): QueryReply {
+    if (!this.#owns(build)) return this.#expired()
     if (build.done) return this.#publish(build, false)
     if (build.stopped !== undefined && build.page) return { status: 'partial', page: build.page, queryId: build.id }
     if (build.stopped !== undefined) {
@@ -406,8 +448,10 @@ export class QueryEngine {
     // the store's own read of the day files comes first: a row it kept in
     // memory is counted there, and the query must not count it again
     if (this.#o.store.loaded) await this.#o.store.loaded
+    if (this.#disposed) return this.#expired()
     this.#trim()
     const files = (await this.#o.store.dayFiles()).filter((d) => d >= req.from && d < req.to)
+    if (this.#disposed) return this.#expired()
     const id = `q${this.#tag}-${++this.#seq}`
     const build: Build = {
       id,
@@ -425,6 +469,8 @@ export class QueryEngine {
       done: files.length === 0,
       paused: false,
       stamps: new Map(),
+      cancelled: false,
+      expiresAt: this.#o.now().getTime() + this.#o.ttlMs,
     }
     // A row the memory holds wins over its line on disk, as the load does, and
     // is a candidate itself: the line below skips what the memory answers for.
@@ -441,86 +487,111 @@ export class QueryEngine {
       const ref = nextRef(build)
       build.rows.push({ day, offset: -1, print: '', ref, summary: summaryOf(row, ref), memory: row })
     }
+    this.#builds.set(id, build)
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.length = this.#o.maxCandidates
       build.stopped = 'too-many-matches'
       return this.#state(build)
     }
-    this.#builds.set(id, build)
-    return this.#pump(build)
+    return this.#scan(build)
+  }
+
+  /** Concurrent resumes cannot race the same offsets or open a second file. */
+  #scan(build: Build): Promise<QueryReply> {
+    if (build.flight) return build.flight
+    build.paused = false
+    const flight = this.#pump(build).finally(() => {
+      if (build.flight === flight) build.flight = undefined
+      if (this.#owns(build)) build.expiresAt = this.#o.now().getTime() + this.#o.ttlMs
+    })
+    build.flight = flight
+    return flight
   }
 
   /**
-   * One slice, then the state. The file stays open across slices and the
-   * unread tail stays in the build, so a resume continues at the next line
-   * rather than at a byte it has to guess (docs/adr/0039).
+   * One slice owns its file until finally. Offsets and the unread tail survive
+   * a pause, but an idle query owns no descriptor. Reopening validates the file
+   * identity so a replacement cannot join content from two files (docs/adr/0039).
    */
   async #pump(build: Build): Promise<QueryReply> {
     const until = this.#o.now().getTime() + this.#o.sliceMs
-    while (!build.done) {
-      const day = build.files[build.index] as string
-      const path = this.#o.store.dayPath(day)
-      if (path === undefined) {
-        build.stopped = 'unreadable'
-        return this.#state(build)
-      }
-      if (!build.handle) {
+    let handle: FileHandle | undefined
+    try {
+      while (!build.done) {
+        if (!this.#owns(build)) return this.#expired()
+        const day = build.files[build.index] as string
+        const path = this.#o.store.dayPath(day)
+        if (path === undefined) {
+          build.stopped = 'unreadable'
+          return this.#state(build)
+        }
+        if (!handle) {
+          try {
+            handle = await open(path, 'r')
+            if (!this.#owns(build)) return this.#expired()
+            const stat = await handle.stat()
+            if (!this.#owns(build)) return this.#expired()
+            const stamp = `${stat.dev}:${stat.ino}`
+            const previous = build.stamps.get(day)
+            if ((previous !== undefined && previous !== stamp) || stat.size < build.offset) {
+              build.stopped = 'unreadable'
+              return this.#state(build)
+            }
+            build.stamps.set(day, stamp)
+          } catch {
+            build.stopped = 'unreadable'
+            return this.#state(build)
+          }
+        }
+        let cut = build.rest.indexOf('\n')
+        let lines = 0
+        while (cut >= 0) {
+          const line = build.rest.slice(0, cut)
+          build.rest = build.rest.slice(cut + 1)
+          const at = build.base
+          build.base += Buffer.byteLength(line) + 1
+          this.#take(build, day, line, at)
+          if (build.stopped !== undefined) return this.#state(build)
+          // A zero-budget slice still advances; budgets are checked every MIN_LINES
+          // lines so the clock does not dominate scans of large files.
+          if (++lines >= MIN_LINES && this.#o.now().getTime() >= until) {
+            build.paused = true
+            return this.#state(build)
+          }
+          cut = build.rest.indexOf('\n')
+        }
+        const buffer = Buffer.allocUnsafe(READ_CHUNK)
+        let bytesRead: number
         try {
-          build.handle = await open(path, 'r')
+          const read = await handle.read(buffer, 0, READ_CHUNK, build.offset)
+          if (!this.#owns(build)) return this.#expired()
+          bytesRead = read.bytesRead
         } catch {
           build.stopped = 'unreadable'
           return this.#state(build)
         }
-        build.offset = 0
-        build.base = 0
-        build.rest = ''
-      }
-      let cut = build.rest.indexOf('\n')
-      let lines = 0
-      while (cut >= 0) {
-        const line = build.rest.slice(0, cut)
-        build.rest = build.rest.slice(cut + 1)
-        const at = build.base
-        build.base += Buffer.byteLength(line) + 1
-        this.#take(build, day, line, at)
-        if (build.stopped !== undefined) return this.#state(build)
-        // the budget is checked after a line, so a slice of no time still
-        // advances: a scan that never moves is a scan that never ends
-        // the budget is looked at every MIN_LINES lines: a slice that checks
-        // after each line would spend a slice on one line of a big file
-        if (++lines >= MIN_LINES && this.#o.now().getTime() >= until) {
+        if (bytesRead === 0) {
+          await handle.close()
+          handle = undefined
+          if (!this.#owns(build)) return this.#expired()
+          build.rest = ''
+          build.index++
+          build.offset = 0
+          build.base = 0
+          if (build.index >= build.files.length) build.done = true
+          continue
+        }
+        build.offset += bytesRead
+        build.rest += buffer.toString('utf8', 0, bytesRead)
+        if (this.#o.now().getTime() >= until) {
           build.paused = true
           return this.#state(build)
         }
-        cut = build.rest.indexOf('\n')
       }
-      const buffer = Buffer.allocUnsafe(READ_CHUNK)
-      let bytesRead: number
-      try {
-        const read = await build.handle.read(buffer, 0, READ_CHUNK, build.offset)
-        bytesRead = read.bytesRead
-      } catch {
-        build.stopped = 'unreadable'
-        return this.#state(build)
-      }
-      if (bytesRead === 0) {
-        await build.handle.close().catch(() => {})
-        build.handle = undefined
-        build.rest = ''
-        build.index++
-        build.offset = 0
-        build.base = 0
-        if (build.index >= build.files.length) build.done = true
-        continue
-      }
-      build.offset += bytesRead
-      build.rest += buffer.toString('utf8', 0, bytesRead)
-      if (this.#o.now().getTime() >= until) {
-        build.paused = true
-        return this.#state(build)
-      }
+      return this.#publish(build, false)
+    } finally {
+      await handle?.close()
     }
-    return this.#publish(build, false)
   }
 
   /** One line: the winner of its key, and a candidate when it is what was asked for. */
@@ -559,7 +630,7 @@ export class QueryEngine {
     if (build.stopped !== undefined) {
       return { status: 'paused', queryId: build.id, scanned: build.index, total: build.files.length, canResume: false, reason: build.stopped }
     }
-    return this.#pump(build)
+    return this.#scan(build)
   }
 
   /** The rows in the order the page shows them: by key, then the old rows with none. */
@@ -570,6 +641,7 @@ export class QueryEngine {
   }
 
   #publish(build: Build, partial: boolean): QueryReply {
+    if (!this.#owns(build)) return this.#expired()
     // a page asked for twice is the same page: a build goes on, a snapshot does not
     if (partial && build.page) return { status: 'partial', page: build.page, queryId: build.id }
     const rows = this.#ordered(build)
@@ -698,7 +770,16 @@ export class QueryEngine {
    * RECORD_UNAVAILABLE rather than another row (docs/adr/0039). The ref names
    * its own build (`nextRef`), so no other query's snapshot can answer for it.
    */
-  async detail(ref: string): Promise<{ row: LoadedRecord; key?: number } | { code: QueryErrorCode; message: string }> {
+  detail(ref: string): Promise<{ row: LoadedRecord; key?: number } | { code: QueryErrorCode; message: string }> {
+    return this.#track(async () => {
+      const found = await this.#detail(ref)
+      // Iterator cleanup is awaited before this last admission check.
+      return this.#disposed ? { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' } : found
+    })
+  }
+
+  async #detail(ref: string): Promise<{ row: LoadedRecord; key?: number } | { code: QueryErrorCode; message: string }> {
+    if (this.#disposed) return { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' }
     for (const snap of this.#snapshots.values()) {
       const place = snap.places.get(ref)
       if (!place) continue
@@ -707,14 +788,15 @@ export class QueryEngine {
       const path = this.#o.store.dayPath(place.day)
       if (path === undefined) return { code: 'RECORD_UNAVAILABLE', message: 'this record is no longer on disk' }
       try {
-        for await (const line of lines(path, place.offset)) {
+        for await (const line of lines(path, place.offset, () => !this.#disposed)) {
+          if (this.#disposed) return { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' }
           if (line.offset !== place.offset) return { code: 'RECORD_UNAVAILABLE', message: 'this record has moved' }
           if (printOf(line.line) !== place.print) return { code: 'SNAPSHOT_INVALIDATED', message: 'this record has changed' }
           const row = decodeRecord(line.line)
           if (!row) return { code: 'RECORD_UNAVAILABLE', message: 'this record cannot be read' }
           return { row, ...(row.key !== undefined ? { key: row.key } : {}) }
         }
-        return { code: 'RECORD_UNAVAILABLE', message: 'this record is no longer on disk' }
+        return { code: 'RECORD_UNAVAILABLE', message: this.#disposed ? 'this query is no longer held' : 'this record is no longer on disk' }
       } catch {
         return { code: 'READ_FAILED', message: 'this record could not be read' }
       }
@@ -747,6 +829,6 @@ export class QueryEngine {
   #expire(): void {
     const now = this.#o.now().getTime()
     for (const [id, snap] of this.#snapshots) if (Date.parse(snap.expiresAt) <= now) this.#snapshots.delete(id)
-    for (const [id, build] of this.#builds) if (build.done) this.#drop(id)
+    for (const [id, build] of this.#builds) if (build.done || (!build.flight && build.expiresAt <= now)) this.#drop(id)
   }
 }

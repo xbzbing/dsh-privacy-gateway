@@ -10,8 +10,33 @@ import { dayOf, RecordStore, type MaskRecord } from '../src/records.ts'
 const DAY = dayOf(new Date())
 const TO = dayOf(new Date(Date.now() + 24 * 3600 * 1000))
 
+interface Fixture {
+  stores: RecordStore[]
+  engines: QueryEngine[]
+}
+
+const fixtures = new Map<string, Fixture>()
+const owners = new WeakMap<RecordStore, Fixture>()
+
 function store(dir: string, keepRecords = 2): RecordStore {
-  return new RecordStore({ dir, keepDays: 30, keepBytes: 1024 * 1024, keepRecords })
+  const fixture = fixtures.get(dir) ?? { stores: [], engines: [] }
+  fixtures.set(dir, fixture)
+  const s = new RecordStore({ dir, keepDays: 30, keepBytes: 1024 * 1024, keepRecords })
+  fixture.stores.push(s)
+  owners.set(s, fixture)
+  return s
+}
+
+/** Dispose every query, including unnamed ones, before the store and its directory. */
+async function cleanup(dir: string): Promise<void> {
+  const fixture = fixtures.get(dir)
+  try {
+    for (const q of fixture?.engines ?? []) await q.dispose()
+    for (const s of fixture?.stores ?? []) await s.close()
+  } finally {
+    fixtures.delete(dir)
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 /** One record as the engine would write it; `over` carries what a test cares about. */
@@ -30,7 +55,9 @@ function row(over: Partial<Omit<MaskRecord, 'key'>> = {}): Omit<MaskRecord, 'key
 }
 
 function engine(s: RecordStore, over: Partial<ConstructorParameters<typeof QueryEngine>[0]> = {}): QueryEngine {
-  return new QueryEngine({ store: s, sliceMs: 1000, ttlMs: 60_000, ...over })
+  const q = new QueryEngine({ store: s, sliceMs: 1000, ttlMs: 60_000, ...over })
+  owners.get(s)?.engines.push(q)
+  return q
 }
 
 /** Asks for the next slice until the scan is done. */
@@ -65,7 +92,7 @@ test('a query reaches a record the memory no longer holds, and counts its unknow
       assert.equal(reply.page.items[0]?.unmapped, 2)
     }
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -92,7 +119,7 @@ test('a query counts the rows the store read back from disk, once', async () => 
     assert.ok(mine.status === 'ready' || mine.status === 'partial', JSON.stringify(mine))
     if (mine.status === 'ready' || mine.status === 'partial') assert.equal(mine.page.matchedRequests, 3)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -111,7 +138,7 @@ test('a query leaves out a row the memory holds for another day', async () => {
     assert.ok(today.status === 'ready' || today.status === 'partial', JSON.stringify(today))
     if (today.status === 'ready' || today.status === 'partial') assert.equal(today.page.matchedRequests, 0)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -131,7 +158,7 @@ test('a kept row pushed out of the ring during the load is read from disk again'
     assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
     if (reply.status === 'ready' || reply.status === 'partial') assert.equal(reply.page.matchedRequests, 5)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -155,7 +182,7 @@ test('a query answers a page at a time and a cursor does not skip a row', async 
     const refs = new Set([...first.page.items, ...second.page.items].map((r) => r.ref))
     assert.equal(refs.size, 4, 'the two pages must not repeat a row')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -178,7 +205,7 @@ test('a page can be asked for by the row it starts at, without walking there', a
     const refs = (reply: typeof byCursor): string[] => (reply.status === 'ready' || reply.status === 'partial' ? reply.page.items.map((r) => r.ref) : [])
     assert.deepEqual(refs(byRow), refs(byCursor), 'the row asked for is the page a cursor would reach')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -205,7 +232,7 @@ test('a page takes the size asked for, and a cursor keeps the size the snapshot 
     // a ref names its build and its place, so a page of another query cannot claim it
     assert.match(then.page.items[0]?.ref ?? '', /^q[0-9a-f]{6}-\d+:r2$/)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -231,7 +258,7 @@ test('a row past the last one reads as an empty page, and a row past the snapsho
     const unknown = await run(q, { mode: 'page', snapshotId: 's9-9', index: 0 })
     assert.equal(unknown.status, 'error')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -259,7 +286,7 @@ test('the snapshot lives while the reader pages, not only until it was published
     assert.equal(gone.status, 'error')
     if (gone.status === 'error') assert.equal(gone.code, 'CURSOR_EXPIRED')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -278,7 +305,7 @@ test('a scan that runs out of its slice keeps its place and goes on when asked',
     if (reply.status !== 'ready' && reply.status !== 'partial') return
     assert.equal(reply.page.matchedRequests, 30, 'resuming must not count a row twice')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -310,7 +337,7 @@ test('a published page is frozen while the scan goes on', async () => {
     assert.ok('row' in kept, 'the frozen page still answers for its rows')
     assert.ok(count > 0)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -335,7 +362,7 @@ test('a rewritten line answers SNAPSHOT_INVALIDATED rather than another row', as
     assert.ok('code' in found, 'a changed line must not answer for the old row')
     assert.equal(found.code, 'SNAPSHOT_INVALIDATED')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -363,7 +390,7 @@ test('a mode that names the wrong fields is refused', async () => {
     const missing = await run(q, { mode: 'poll', queryId: 'nope' })
     assert.equal(missing.status, 'error')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -402,7 +429,7 @@ test('a busy range keeps summaries rather than records, and stops with a reason 
     }
     assert.equal(seen.length, 6, 'every row is reachable a page at a time')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -432,7 +459,7 @@ test('a ref of one query never opens a row of another at the same place', async 
     assert.equal(openA.row.session, 's1')
     assert.equal(openB.row.session, 's2')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -456,7 +483,7 @@ test('a ref from before a remount opens nothing in the new host', async () => {
     const opened = await after.detail(old)
     assert.ok('code' in opened && opened.code === 'RECORD_UNAVAILABLE', JSON.stringify(opened))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -480,7 +507,7 @@ test('the live cap counts snapshots, so a reader who keeps querying does not pil
     const kept = await run(q, { mode: 'page', snapshotId: two.page.snapshotId, index: 0 })
     assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -507,7 +534,7 @@ test('the cap drops a waiting build before a snapshot a reader holds', async () 
     const kept = await run(q, { mode: 'page', snapshotId: part.page.snapshotId, index: 0 })
     assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -540,7 +567,7 @@ test('the cap drops the snapshot nobody has read lately, not the one just publis
     const kept = await run(q, { mode: 'page', snapshotId: a.page.snapshotId, index: 0 })
     assert.ok(kept.status === 'ready' || kept.status === 'partial', JSON.stringify(kept))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -562,7 +589,7 @@ test('a cap of zero still holds the page it just published', async () => {
     const next = await run(q, { mode: 'page', snapshotId: reply.page.snapshotId, index: 2, limit: 2 })
     assert.ok(next.status === 'ready' || next.status === 'partial', JSON.stringify(next))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
 
@@ -580,6 +607,6 @@ test('a query that names no page size gets the list default of 20', async () => 
     assert.equal(reply.page.matchedRequests, 25)
     assert.notEqual(reply.page.nextCursor, undefined, 'the rows past the first page are reachable')
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await cleanup(dir)
   }
 })
