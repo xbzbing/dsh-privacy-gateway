@@ -3,6 +3,8 @@
 - 状态：Accepted（2026-10-31）
 - 相关：`src/views.ts`、`src/engine.ts`、`src/remote.ts`、`src/client/VendorView.ts`、设计 §7.5、§13 R14
 
+适用范围：保留最终 body 的功能仅用于 `dispatcher`。`llm/stream` 在 adapter 序列化前工作，不能提供最终发出内容，切换到它时清除已保留的副本；这不影响该层对支持文本字段的脱敏。见 [ADR-0040](0040-llm-stream-and-intercept-modes.md)。
+
 ## Context
 
 magpie 的「观测 › 脱敏」页把脱敏前后的请求左右并排，用户能直接核对厂商看到了什么、脱敏有没有动到不该动的地方。要做到这点就得每个请求留一份 body 副本，内存代价大（R14）。另一个问题是脱敏前的原文含真值：放进 RPC 送到浏览器，统计界面「从不出现值」的约定就破了（ADR-0008、ADR-0011）。

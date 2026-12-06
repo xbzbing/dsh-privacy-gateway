@@ -3,6 +3,8 @@
 - 状态：Accepted（2026-10-31）
 - 相关：`src/dispatcher.ts`、`src/index.ts`、ADR-0003、ADR-0004
 
+适用范围：本 ADR 记录默认 `dispatcher` 模式的拦截与传输边界，不代表整个插件只支持 JSON 或全局 fetch。另一个互斥模式 `llm/stream` 在序列化前脱敏已支持的文本字段，后续 multipart／表单或 `node:http` 等传输不影响已完成的替换，见 [ADR-0040](0040-llm-stream-and-intercept-modes.md)。
+
 ## Context
 
 目标是两件事同时成立：厂商看不到密钥明文；agent 无感，模型回复里的占位符在到达 agent 前换回真值（`restoreLog` 打开时；默认不换，占位符到达 agent 与会话日志，见 ADR-0003）。还要覆盖所有 provider，包括 oc2dsh 这类插件 adapter。

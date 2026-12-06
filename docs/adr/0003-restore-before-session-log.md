@@ -3,6 +3,8 @@
 - 状态：Accepted（2026-10-28 拍板；2026-11-20 改为开关，默认不还原）
 - 相关：`src/redact/restore.ts`、`src/dispatcher.ts`、`src/config.ts`、ADR-0001、ADR-0021
 
+模式范围：下文 HTTP 字节、压缩与请求头的处理描述属于 `dispatcher`。`llm/stream` 在结构化回复块上还原，同样由 `restoreLog` 控制、发生在工具执行与日志落盘前，见 [ADR-0040](0040-llm-stream-and-intercept-modes.md)。两模式默认不还原都只约束回复中的占位符，不清洗用户输入、工具输出和已落盘历史。
+
 ## Context
 
 dispatcher 在 HTTP 层还原的是 adapter 收到的字节，agent loop 再从这些字节组装 assistant 消息和工具调用并落盘。user 消息则在用户发送时就已落盘，早于网关。所以还原在哪一层，直接决定会话日志里是真值还是占位符。

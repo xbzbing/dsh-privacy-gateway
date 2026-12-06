@@ -68,8 +68,8 @@ export interface PrivacyGatewayConfig {
   enabled?: boolean
   /**
    * Keep the undici global dispatcher path (the default), or mask structured
-   * requests on the llm/stream waterfall. The stream half covers every call
-   * that goes through `llm/stream` and sends a masked one through the waterfall
+   * text on the llm/stream waterfall. The stream half masks supported fields
+   * of calls through `llm/stream` and sends a masked one through the waterfall
    * again, so the provider still gets one request while upstream middleware and
    * the adapter resolution run twice (docs/adr/0040).
    */
@@ -106,11 +106,11 @@ export interface PrivacyGatewayConfig {
   cookieNames?: string[]
   /** Cookie names never masked. */
   cookieKeep?: string[]
-  /** Leave every `<env>` … `</env>` block byte for byte (oc2dsh's free-lane gate checks it). */
+  /** Preserve `<env>` … `</env>` blocks in host-generated text (the free-lane gate checks them). */
   protectEnvBlock?: boolean
-  /** Leave the request's `tools` array byte for byte (the gate checks the injected tool definitions). */
+  /** Preserve tool definitions, including stream toolHistory, but not tool-call arguments or results. */
   protectTools?: boolean
-  /** Extra `host` or `host:port` entries whose requests are never rewritten. */
+  /** Dispatcher-only `host` or `host:port` opt-outs; stream has no final endpoint yet. */
   excludeHosts?: string[]
   /**
    * Provider ids (deepseek, oc2dsh, …) whose model requests go on unmasked and
@@ -128,11 +128,11 @@ export interface PrivacyGatewayConfig {
   keepMegabytes?: number
   /** Records kept in memory for the command and the settings card. */
   keepRecords?: number
-  /** Keep in memory what the vendor got for the latest recorded requests, for the side-by-side view (docs/adr/0016). */
+  /** Dispatcher only: keep sent-body copies in memory for comparison (docs/adr/0016). */
   vendorView?: boolean
   /** Each value in a record keeps where it was and about 80 characters each side, as sent (docs/adr/0024). */
   recordContext?: boolean
-  /** A JSON key that reads as a value is masked too, the protocol's own keys aside (docs/adr/0029). */
+  /** Dispatcher only: mask unprotected final JSON keys; stream text masking is independent (docs/adr/0029). */
   maskKeys?: boolean
   /**
    * Offer a Privacy tab at the top of the session, in its view strip (docs/adr/0017).

@@ -67,3 +67,13 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - **因此没有「更全面」的整体结论**：按 DSH 模型调用场景 stream 更宽，按单条请求最终发出的内容 dispatcher 更宽；`maskKeys`、`vendorView` 与记录里的 host 属于「这一层手上有什么」，是次要差异，不再作为选层的主要理由。
 - **`llm/stream` 的 multipart 能力要说准**：它能覆盖 multipart／表单，指序列化之前已支持的文本字段已被替换；文件内容、图片数据与这一层不认识的字段仍不在范围内，不能写成「multipart 一律覆盖」。
 - **当前 DSH 没有统一的最佳拦截点**：要「一次调用只走一遍水瀑、又看得见最终内容」，需要宿主提供可替换 options 的 transform/next 语义，或一个位于 adapter 序列化之后、具体传输之前的统一拦截点；两者当前都没有，所以只能二选一，同时启用两个半会重复脱敏、重复记录、重复还原。这一条已写进 README「工作模式 → 当前 DSH 的限制」与详情页，配置页的拦截层说明同步改成场景范围表述（`white-space: pre-line` 保留分段）。
+
+## 文档范围补充
+
+不改变上述行为，现行用户文档统一按以下边界表述；先前「不生效」只指相应功能，不表示 stream 文本脱敏失效：
+
+- **`maskKeys` 不控制 stream 文本脱敏**：它只改 dispatcher 最终 JSON 的非保护键名。stream 不改结构键；消息中写成文本的 JSON 仍按内容脱敏，不区分其中的键和值。
+- **非 JSON 支持不需要额外开关**：选择 stream 后，默认规则就对已支持且未被豁免的文本字段脱敏，adapter 随后序列化成 multipart／表单不影响替换；默认模式仍是 dispatcher，不是默认安装就扫描任意非 JSON body。附件、未知块、任意 metadata／顶层字段和拦截后才新增的内容不在这项保证里。
+- **按模式限定传输能力**：非 JSON 原样放行、HTTP 编码处理与升级拒绝都是 dispatcher 路径的描述。`node:http` 或独立 HTTP 客户端只要在 DSH `llm/stream` 拦截之后运行，支持的文本已脱敏；不经过这条调用路径的请求仍不覆盖。
+- **排除与记录的 host**：stream 尚未取得 adapter 的实际端点，记录沿用 provider 路由，`excludeHosts` 仅用于 dispatcher；stream 的明确放行使用 `enabled`、会话开关与 `excludeProviders`。
+- **用户说明分层**：README 与详情页保留核心功能、模式对比、常用配置和安全边界，细小功能与实现取舍留在相关 ADR 和 AGENTS。历史发布说明保留当时状态。

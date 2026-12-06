@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Privacy Gateway",
-    "description": "Masks secrets in outgoing model requests; replies keep their placeholders in the session log by default, and restoreLog puts them back, for every provider.",
+    "description": "Text redaction for model calls: dispatcher handles final JSON, while llm/stream handles supported text before serialization. Matched, non-exempt values become placeholders; replies keep them by default, with optional restoreLog restoration.",
     "detail": "docs/details/DETAIL.en.md"
   }
 }

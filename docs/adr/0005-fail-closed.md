@@ -3,6 +3,8 @@
 - 状态：Accepted（2026-10-31）
 - 相关：`src/dispatcher.ts`
 
+模式范围：下文 body 读取、编码与非 JSON 放行描述属于 `dispatcher`。`llm/stream` 在序列化前处理已支持的文本字段，后续非 JSON body 不影响已完成的脱敏；已支持字段的载荷形状错误会失败，不代表未知块和任意扩展字段都被扫描或阻断。见 [ADR-0040](0040-llm-stream-and-intercept-modes.md)。
+
 ## Context
 
 脱敏器抛异常时只有两种选择：照原样发出（fail-open），或不发（fail-closed）。fail-open 等于静默把密钥发给厂商，与本插件的首要目标冲突。fail-closed 的代价是：插件的 bug 会让全部 LLM 流量中断。
@@ -23,6 +25,8 @@
 - 备选「fail-open + 大声告警」已否决：它让插件 bug 直接变成密钥外泄。
 
 ## 裸私钥数组的类型边界
+
+「请求体任何位置」指 dispatcher 的候选模型 JSON body；stream 仅在支持的文本与工具调用 JSON arguments 中执行相应检测，不遍历任意 `metadata`、顶层扩展字段或未知内容块，不能把这一类型策略当成这些位置已被扫描的保证。
 
 Solana 64-byte seed/public 数组能被确定性校验，但现有字符串占位符无法无损表达裸数组类型。因此普通文本及 JSON 字符串内容里的完整数组正常脱敏；请求体任何位置（工具参数、`metadata`、content 块、顶层字段）的裸数组在 mask 策略下检测后阻断，不悄悄转成字符串也不漏发。字符串型 arguments 与 Anthropic/Gemini 对象参数采用相同策略；原始 JSON 字符串归属由 `inStrings` 按原始成员关系判定，不靠全局解码后的引号状态猜测。
 

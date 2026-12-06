@@ -1,6 +1,8 @@
 # AGENTS.md
 
-dsh-privacy-gateway 是 DSH 的进程级脱敏网关（Cordis 插件，host + client 两半）。默认的 `dispatcher` 半把一个 undici dispatcher 挂在全局 dispatcher 前面：发往模型服务的请求里，密钥、凭据、个人信息和自定义敏感词换成占位符；回复里的占位符默认原样进会话日志（明文不进日志），配置页的 `restoreLog` 打开时再换回原值（ADR-0003）。走全局 fetch 的 provider 都经过它；`node:http` 直连、multipart / 表单 / 非 JSON body 和放行名单里的 provider 不经过（见 README「说明」）。另一个 `stream` 半在 `llm/stream` 结构化层、adapter 序列化之前做同样的事，由 volatile 的 `intercept` 二选一，两者互斥（ADR-0040）；因为宿主 `next()` 不接受替换后的 options，它改写后会再调一次 `llm.stream`。ESM（`"type": "module"`）、TypeScript、Node >= 24.9.0（随 DSH 0.2.2）、pnpm。
+dsh-privacy-gateway 是 DSH 的进程级脱敏网关（Cordis 插件，host + client 两半）。命中规则且未被豁免的敏感文本在发给模型前换成占位符；回复里的占位符默认原样交给 agent 和会话日志，`restoreLog` 打开时再换回真值（ADR-0003）。用户输入和工具输出可能早于网关落盘，不受默认不还原的保证约束。
+
+volatile 的 `intercept` 在两种模式间切换，两者互斥，共用规则、值表和记录（ADR-0040）：`dispatcher`（默认）处理经过 undici 全局 dispatcher、可识别为模型请求的最终 POST JSON body，能看到 adapter 新增的内容与最终键名；非 JSON body（multipart／表单）原样放行，绕过全局 dispatcher 的传输不覆盖。`stream` 在 DSH `llm/stream` 上、adapter 序列化前处理支持的文本字段，后续用 multipart／表单、WebSocket、`node:http` 或独立 HTTP 客户端不影响已完成的脱敏，但附件、任意结构字段、绕过 `llm/stream` 的调用与拦截后新增的内容不覆盖。`maskKeys` 仅最终 JSON 键名功能不适用，消息中的 JSON 文本仍按内容脱敏；`vendorView` 也只适用于 dispatcher。`excludeHosts` 只用于 dispatcher，stream 尚未取得实际 host，应使用 `excludeProviders`。因为宿主 `next()` 不接受替换后的 options，stream 改写后会再调一次 `llm.stream`，厂商仍只收到一个请求。ESM（`"type": "module"`）、TypeScript、Node >= 24.9.0（随 DSH 0.2.2）、pnpm。
 
 每个决策都有 ADR，见 [docs/adr/README.md](docs/adr/README.md)。改行为前先读相关 ADR。
 
@@ -11,7 +13,7 @@ src/
   index.ts        插件入口：读配置、装网关、注册 /privacy、挂 Remote 服务、llm/stream 监听
   config.ts       schemastery 配置；volatile 字段、LIVE_FIELDS、liveMark、resolveConfig、defaults
   dispatcher.ts   MaskingDispatcher：改写请求 body、流式还原回复；脱敏失败则不发（fail closed）
-  stream.ts       llm/stream 半：adapter 序列化前脱敏结构化请求，回复块在工具执行前还原；认不出的形状不发；记录与 dispatcher 半同样带 detection 与匿名 unknown
+  stream.ts       llm/stream 半：adapter 序列化前脱敏支持的文本，回复块在工具执行前还原；支持字段的载荷形状错误时不发，未知块原样保留；记录与 dispatcher 半同样带 detection 与匿名 unknown
   engine.ts       PrivacyEngine：Masker/Restorer/值表/记录的组合；reconfigure 热替换规则
   providers.ts    AsyncLocalStorage 上下文：把 llm/stream 的 provider 与会话 id 带到 dispatcher
   sessions.ts     关闭了脱敏的会话名单（状态目录的 sessions.json）
@@ -44,13 +46,15 @@ pnpm build    # tsdown 构建 lib/index.js，esbuild 构建 lib/client.js
 
 ## 本地调试
 
-- 装进 dsh profile 用 `file:`：在仓库根目录执行 `dsh plugin --profile web remove dsh-privacy-gateway`，再 `dsh plugin --profile web add file:$PWD`。`file:` 是拷贝，所以 `pnpm build` 之后必须重装才生效——host 与 client 都读 profile 里那份拷贝，只刷新页面不够。重装不用重启 dsh。
+- 装进 dsh profile 用 `file:`：在仓库根目录执行 `dsh plugin --profile web remove dsh-privacy-gateway`，再 `dsh plugin --profile web add file:$PWD`。`file:` 是拷贝，所以 `pnpm build` 之后必须重装才生效——host 与 client 都读 profile 里那份拷贝，只刷新页面不够。重装不用重启 dsh，但要连停用与启用一起做，只跑 remove/add 会留下半更新状态，见下面第三条。
 - 重装后确认 `plugin_manager` 里 `include:dsh-privacy-gateway` 是 active；不是就对它 `set_plugin` 关再开，强制重挂载。不要替用户杀进程或另起实例。
+- 换版本必须让宿主经历一次卸载与装载，四步走完：`plugin_manager` 把 `include:dsh-privacy-gateway` 置 `disabled` → `dsh plugin --profile web remove` → `dsh plugin --profile web add …` → 置回 `enabled`。`dsh plugin` 只是把参数转给 profile 目录里的 pnpm，只改磁盘上的 `package.json`、`pnpm-lock.yaml` 与 `node_modules`，不通知运行中的宿主：插件还挂在宿主里时替换文件，宿主既不会卸载旧条目也不会登记新条目，设置服务里属于本插件的那个命名空间就缺了。症状是网关、统计卡与「隐私保护」标签页照常工作（它们走 Remote），只有配置页显示「读不到设置：宿主没有提供设置服务，或插件的 host 端还没加载新版本」；重启 dsh 不恢复，缺的是那次卸载/装载，重启只是拿同一份旧账本重新挂一次。只做 remove/add 两步就会留下这个半更新状态，见 2026-12-04 从 `file:` 切到 npm `0.7.0` 的那次。
 - 不要用 `link:`：那时插件的模块从**本仓库**的 `node_modules` 解析，`@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-typert-protocol` 的 devDependencies 必须与宿主成对，错配时 `TypertRemoteService` 在子 fiber 里抛错（typert 0.2.2 在 cordis 4.2 上读 `ctx.root`），网关照跑而统计卡与配置页的数据全部 404；宿主还会缓存旧的解析路径，重装撞 ENOENT，只能重启 dsh。`test/mount.test.ts` 用真实 Cordis 挂载并取一次 overview，这类问题先在这里失败。
 
 ## 约定
 
 - **只用 dsh/Cordis 官方扩展点**：`ctx.effect`、`ctx.inject`、`ctx.on('llm/stream')`、`ctx.plugin`、`slots`（`plugins.row.config`、`plugins.bundle.config`、`conversation.view`）、`dsh.bundle` patch、client `inject` 声明。不碰宿主运行时内部。
+- 包名、Cordis 行名、loader id、设置命名空间都是 `dsh-privacy-gateway`；schema 不放 `.transform()` 或带回调的节点，不挂安装期生命周期脚本。其它 dispatcher 插件按 ADR-0012 的 `chainTo`、`below`、`release`、`downstreams` 合成契约接入。
 - **界面用官方控件**：`@deepseek-ai/dsh-client-ui-primitives`（Switch、Menu、Button、Input、Tag、SegmentedControl、RiskConfirmation、图标），类型在 `src/client/primitives.d.ts` 里按需声明；颜色、圆角、边框用 `--dsw-*` 变量。排版照官方设置页：标题和说明在左，开关和下拉框在右。
 - **安全不变量**：
   - 记录、日志、统计、Remote 返回值里永远不出现被脱敏的真值（ADR-0008）。记录里的提示只有首尾几个字符（ADR-0019）；上下文文字取自发出的内容，warn 照发的值也换成占位符（ADR-0024）。改这些路径时要有「不含真值」的断言。
@@ -67,6 +71,7 @@ pnpm build    # tsdown 构建 lib/index.js，esbuild 构建 lib/client.js
 ## 文档与提交
 
 - README.md（中文）与 README.en.md 逐条对应，成对修改。README 不提 oc2dsh；安装命令带 `--profile web`。README 只写用户要用的东西：小功能、排障步骤、依赖与实现取舍不进 README，写进 AGENTS.md 或代码注释。
+- 两模式的边界逐层写明：不要把 dispatcher 的非 JSON／传输限制推广为整个插件的限制；stream 的 `maskKeys` 是最终键名功能不适用，不是文本脱敏失效。非 JSON 支持必须限定为序列化前已支持文本的替换，不承诺解析附件或任意 body 字段。README、详情页与双语配置提示同步。
 - 行为或界面有决策性变化时新增 ADR（中文，编号接着最大号），并在 `docs/adr/README.md` 的表里加一行；修改已有决策时在原 ADR 里补充说明。
 - 提交信息用中文 Conventional Commits（`feat:`、`fix:`、`docs:`…），只描述最终状态，不写过程。
 - 只在用户要求时推送：`git push origin main`。发布流程见 ADR-0007，`package.json` 带 `"private": true` 时不会发布。

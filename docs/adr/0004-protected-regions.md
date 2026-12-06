@@ -3,6 +3,8 @@
 - 状态：Accepted（2026-10-31）
 - 相关：`src/protect.ts`、`src/redact/mask.ts`、配置 `protectEnvBlock` / `protectTools`
 
+模式范围：下文最终 body、JSON 字节与 URL 字段的遍历属于 `dispatcher`。`llm/stream` 仅处理支持的结构化文本：同样保护宿主 `<env>` 文本和工具定义（含 `toolHistory`），但工具调用参数与工具结果不因 `protectTools` 而豁免；未知块和任意扩展字段不在扫描范围内，见 [ADR-0040](0040-llm-stream-and-intercept-modes.md)。
+
 ## Context
 
 oc2dsh 的免费车道 gate 校验三样东西：payload、连接栈、session id。任何一样被破坏，请求都会收到 429，而且没有 `retry-after`。

@@ -3,6 +3,8 @@
 - 状态：Accepted（2026-11-02）
 - 相关：`src/redact/json.ts`、`src/redact/mask.ts`、`src/config.ts`、`src/engine.ts`、`src/client/fields.ts`、ADR-0004、ADR-0008、ADR-0015、ADR-0024、ADR-0028
 
+适用范围：`maskKeys` 是 `dispatcher` 模式下改写最终 JSON 键名的功能。`llm/stream` 不改结构键，这个开关不适用，但支持的文本字段仍脱敏；消息里写成文本的 JSON 按整段内容扫描，不区分其中的键和值，不由 `maskKeys` 控制。两层范围见 [ADR-0040](0040-llm-stream-and-intercept-modes.md)。
+
 ## Context
 
 网关只把 JSON 的字符串**值**交给查找器，键从不参与脱敏。这留下两个口子，本质是同一个：

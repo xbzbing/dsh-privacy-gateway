@@ -2,7 +2,7 @@
   "name": "dsh-privacy-gateway",
   "version": "0.7.0",
   "type": "module",
-  "description": "Process-wide undici redaction gateway for DSH: masks matched, non-exempt secrets in model request bodies; replies keep placeholders by default, with optional restoration before the session log is written.",
+  "description": "Text redaction for DSH model calls via dispatcher or llm/stream: masks matched, non-exempt secrets; replies keep placeholders by default, with optional restoration.",
   "icon": "./assets/icon.svg",
   "license": "MIT",
   "author": "xbzbing <xbzbing@gmail.com>",

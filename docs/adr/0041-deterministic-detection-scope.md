@@ -9,6 +9,8 @@
 
 ## Decision
 
+扫描位置按模式限定：以下规则只作用于所选层可见且未被豁免的内容。「请求体任何位置」指 dispatcher 的候选模型 JSON；stream 的裸数组类型检测限于支持的文本与工具调用 JSON arguments，不扫描任意 metadata、顶层扩展字段、未知内容块或附件。识别规则相同不代表两层扫描对象相同，见 [ADR-0040](0040-llm-stream-and-intercept-modes.md)。
+
 1. **钱包导出只认能自证的格式**：WIF（base58check + 版本 + 标量）、BIP32/SLIP-132 私有版本、Solana 64 字节 seed‖public（Ed25519 实算）、NEAR `ed25519:`、Sui `suiprivkey`、Aptos AIP-80、Stellar seed、Nostr `nsec`、age、Zcash Sapling。EVM 64 位 hex 与 64 字节 base58 需要邻近的私钥语境；public/hash/address 提示是否决项。xpub、npub、G 地址、签名等公开派生不遮。
 2. **助记词**：只认带明确提示词（seed/mnemonic/recovery/助记词…）的英语 BIP39 词表短语，接受 12/15/18/21/24 词（25 词只是词表兼容候选）；**不校验 BIP39 checksum**——词表与长度不是钱包真实性的证明。整个短语记为一个 `SECRET`。词数组、编号/逗号列表、无提示文本不在范围内；完整短语后跟散文、中文标点或 YAML 下一字段时仍按短语遮蔽。
 3. **电话**：多格式（E.164、国家码、国内分组、分机），固定位数与本地语境结合。空格/制表符分隔的多个号码各自独立；扩展号标记后没有数字时保留号码本身，1–6 位扩展（可带一个字母）并入 span；货币或时间单位后缀、相邻标识符与数字片段是否决项。

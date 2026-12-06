@@ -1,23 +1,38 @@
 # Privacy Gateway
 
-Adds a redaction gateway to the dsh process. When a request to a model has a secret in it, such as an API key, a token or a cookie, the value goes out as a placeholder; by default the placeholders in the model's reply reach the agent and the session log as they are, without replacing them with real values, and `restoreLog` puts them back before the log is written. User input and tool output are logged before the gateway acts and can still contain sensitive originals.
+Text redaction for DSH model calls: matched, non-exempt secrets, credentials, personal data and custom terms become placeholders before they are sent. Replies keep placeholders by default; enable `restoreLog` to restore real values before tool execution and logging. User input and tool output may be logged before the gateway acts; those originals are not sanitized.
+
+## Core features
+
+- **Outbound redaction**: deterministic rules recognize supported keys, tokens, passwords, private keys, wallet exports, labelled English mnemonic phrases and cookies appearing in text. Personal data requires a separate switch; internal terms can be added to the custom word list.
+- **Two working modes**: process the final JSON request body or supported structured text before adapter serialization. The modes are exclusive and share rules, a value table and records.
+- **Optional reply restoration**: placeholders reach the agent and log unchanged by default; with `restoreLog` on, both may receive real values. Masking failures stop the request.
+- **Records and statistics**: a statistics card and record queries on the plugin detail page, with an optional session Privacy tab. Records do not store complete originals of masked values.
+
+## Working mode
+
+Choose “Layer” (`intercept`) on the configuration page. Changes apply from the next model call without a restart.
+
+| Dimension | `dispatcher` (default) | `llm/stream` (`intercept: stream`) |
+| --- | --- | --- |
+| Input | Recognizable final POST JSON model bodies through the undici global dispatcher, including adapter-added content | Supported text fields in structured DSH `llm/stream` calls; content added or rewritten after interception is not visible |
+| Multipart / forms and other non-JSON bodies | Not processed; passed through unchanged | Pre-serialization text masking needs no extra switch. Later body formats do not affect completed substitutions; this does not mean parsing files or arbitrary fields |
+| Other transports | WebSocket, `node:http` and other transports bypassing the global dispatcher are not covered | Supported text fields are already masked before later transport if the call passes through `llm/stream`; calls bypassing it are not covered |
+| `maskKeys` | Can mask matching, unprotected keys in the final JSON body | Final-key masking is inapplicable, not text redaction being disabled. JSON text in messages is still masked by content, without distinguishing keys from values |
+| Keep sent content (`vendorView`) | Can keep an in-memory copy of the final body | Inapplicable: no final body is visible; switching clears retained copies |
+| Reply restoration (requires `restoreLog`) | SSE or whole JSON responses | Structured reply chunks; arguments restored before tools run |
+
+Supported `llm/stream` text includes messages, system prompts, tool arguments and results, relevant tool-definition and `toolHistory` text, and stop sequences. Tool definitions and host `<env>` blocks are protected by default and go out unchanged.
+
+Neither mode contains the other. Choose `dispatcher` for final JSON content or global JSON model requests bypassing `llm/stream`; choose `llm/stream` to mask text in DSH calls before transports such as multipart / forms or `node:http`. With current DSH, a rewritten `llm/stream` request runs the waterfall again, so upstream listeners and adapter/model resolution may execute twice, while the vendor receives only one request. Host compatibility is why `dispatcher` remains the default.
+
+## Capability boundaries
+
+- Files, images, archives and base64 attachments are not parsed or OCR'd. Pre-serialization text masking for non-JSON transports does not redact attachments or scan arbitrary structured fields.
+- Provider authentication headers, request URLs, logs already on disk and other outbound channels are not rewritten. Opt-outs, protected regions and unrecognized content may retain sensitive originals.
+- With `restoreLog` on, tools, session logs and their sync, sharing, backups and exports may contain restored real values. The plugin does not stop a model writing exfiltration scripts.
+- `vendorView` copies may contain exempt or unmatched originals and are as sensitive as session logs. Records prove a substitution happened, not that nothing was missed.
 
 ## Repository
 
-[dsh-privacy-gateway](https://github.com/xbzbing/dsh-privacy-gateway): the configuration options, the design decisions (ADRs) and the full documentation are in the repository README.
-
-If this project helps you, please give it a star 🌟
-
-## Features
-
-- **Masking**: API keys (OpenAI, Anthropic, GitHub, AWS, Alibaba Cloud, Tencent Cloud and other prefixes), JWTs, PEM private keys, passwords in URLs and fields, and cookies; wallet exports (WIF, BIP32, Solana/NEAR, Sui/Aptos, Stellar, Nostr, age, Zcash Sapling, EVM hex with context), labelled English BIP39 phrases and upper-case `*_KEY` / `*_PASS` credentials are recognised by format and checksum rather than by a model; optionally email addresses, phone numbers (mainland and supported international/landline formats), ID card and bank card numbers, and your own words.
-- **Reply placeholders stay unrestored by default**: a reply's placeholders reach the agent and the session log as they are; with `restoreLog` on, JSON replies are restored whole and SSE replies event by event, including a placeholder split between two events.
-- **Cache-friendly**: one value is the same placeholder every turn, so the prompt cache still hits.
-- **An action per kind**: mask, send as written and record (warn), or not send the request at all (block).
-- **Exfiltration guard**: with `restoreLog` on, when a tool call's arguments would get a real value back and name a host off this machine, warn, or leave the placeholder in.
-- **Look-alike keys**: optionally send a key as a made-up one with the same prefix, length and kinds of character, so the model cannot tell it was masked; a value under 8 characters, or with unusual characters, keeps the placeholder.
-- **Records and statistics**: only requests with something masked or restored are recorded, and a record never holds a value. The `/privacy` command shows the state and a preview; the plugin's detail page has a statistics card, and a Privacy tab can be turned on at the top of the session.
-- **History**: one records table under the statistics card, drawn the way the latest records were; the range (today / 7 days / 30 days, the same control as the figures above) and the kind filter decide what it reads, and it reads the whole range from the day files rather than only the few records in memory; a scan is sliced and resumable, a published page never changes, the pager offers 10 / 20 / 50 rows a page (20 by default) and jumps straight to a typed page, and opening a row checks that line on disk again; with recording off it falls back to the records kept in memory.
-- **What was sent**: optionally keep a copy in memory. Protected regions, allow entries and unmatched content may still contain sensitive originals; the copy is as sensitive as the session log, not a safe export of raw data.
-- **Fails closed**: when masking fails, the request is not sent; `/privacy off` turns masking off for the moment.
-- **Two working modes**: both layers use one set of rules, one placeholder protocol, one value table and one set of records; the difference is which step masks and what that step can see. `dispatcher` (the default) sits in front of the undici global dispatcher and handles the final request body after the adapter serialized it: it only reads a JSON body that parses as a model request, and what it sees is what the adapter finally produced — fields it added and key names included — so it also covers a request that bypasses `llm/stream` but still uses the global `fetch()`; transports that bypass the global dispatcher (WebSocket, an independent HTTP client) and non-JSON bodies are outside this layer. `stream` masks at the `llm/stream` structured layer, handling the text fields supported before serialization (messages, system, the tool definitions, `toolHistory`, `stop`), so fetch, WebSocket, `node:http` or multipart afterwards does not undo it; it does not see calls that bypass `llm/stream`, nor content added after serialization. The two are not nested: by call scenario `stream` is wider, by the content one request finally sends `dispatcher` is wider. What is left is what each layer has to work with: `maskKeys` and “keep what was sent” apply only in `dispatcher` (the page greys them out under `stream` and says why), and a `stream` record's host is the provider route. `dispatcher` is the default not because it covers more, but because DSH's waterfall `next()` does not accept replaced options, so `stream` can only call `llm.stream` again after masking — upstream listeners, the adapter and the model resolution run a second time, while the vendor still receives one request; one pass that also sees the final content needs a host that accepts replaced options or one interception point before the transport, and current DSH has neither. The configuration page’s “Layer” (`intercept`, also writable in `cordis.patch.yml`) picks between them without a restart; the folded summary, `/privacy status` and the statistics card name the layer in effect, and picking `dispatcher` returns to the default.
+[dsh-privacy-gateway](https://github.com/xbzbing/dsh-privacy-gateway): see the README for common settings and full boundaries, and the ADRs for advanced settings and design limits.
