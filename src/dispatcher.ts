@@ -43,7 +43,7 @@ export interface EgressOptions {
   hosts: () => readonly string[]
   /** Whether the gateway as a whole is on; a session or provider bypass never applies here. */
   active: () => boolean
-  /** The most bytes one egress body may hold, while read and after decoding. */
+  /** The most bytes one egress body may hold, while read and after decoding (cordis config; a change remounts). */
   maxBytes: () => number
   /** What a body that is not one JSON value does. */
   nonJson: () => 'block' | 'pass'

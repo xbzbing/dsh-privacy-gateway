@@ -1,3 +1,5 @@
+import { normalizeEgressHost, splitEgressHosts } from '../egress/host.ts'
+
 /**
  * The settings the configuration page edits, described once so the page and
  * its test agree on names, kinds and defaults (docs/adr/0021). The client half
@@ -7,7 +9,7 @@
  * volatile fields, and the plugin applies them without remounting.
  *
  * The rest (actions, cookieNames, cookieKeep, protectEnvBlock, protectTools,
- * excludeHosts, maxValues, keepMegabytes, keepRecords) stay in cordis.patch.yml:
+ * excludeHosts, egressMaxBytes, maxValues, keepMegabytes, keepRecords) stay in cordis.patch.yml:
  * they are for the person wiring the gateway, not for everyday use.
  */
 
@@ -35,7 +37,7 @@ interface Base<K extends string> {
 
 export type FieldSpec =
   | (Base<'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreLog' | 'maskKeys' | 'egressPersonal' | 'record' | 'recordContext' | 'vendorView' | 'showPanel'> & { kind: 'switch'; default: boolean })
-  | (Base<'toolGuard' | 'intercept' | 'egressNonJson'> & { kind: 'choice'; choices: readonly string[]; default: string })
+  | (Base<'toolGuard' | 'intercept' | 'egressNonJson'> & { kind: 'choice'; choices: readonly string[]; default: string; risky?: string })
   | (Base<'words' | 'allow' | 'egressHosts'> & { kind: 'list'; default: readonly string[]; anyCase: boolean; risky: 'add' | 'remove' })
   | (Base<'keepDays'> & { kind: 'count'; min: number; default: number })
   | (Base<'excludeProviders'> & { kind: 'providers'; default: readonly string[] })
@@ -72,7 +74,9 @@ export const FIELDS: readonly FieldSpec[] = [
   // and personal data going to the store unmasked is the risky direction of its switch (docs/adr/0042)
   { key: 'egressHosts', group: 'view', kind: 'list', default: [], anyCase: true, risk: 'send', risky: 'remove' },
   { key: 'egressPersonal', group: 'view', kind: 'switch', default: false, risk: 'send' },
-  { key: 'egressNonJson', group: 'view', kind: 'choice', choices: ['block', 'pass'], default: 'block' },
+  // `pass` is the direction that sends a body this gateway could not mask, so it
+  // is the one that asks first (docs/adr/0042)
+  { key: 'egressNonJson', group: 'view', kind: 'choice', choices: ['block', 'pass'], default: 'block', risk: 'send', risky: 'pass' },
 ]
 
 /** A change that needs confirming: its risk, and what the confirmation names (the entries added or taken out, or the counts before and after). */
@@ -123,7 +127,9 @@ export function riskOf(f: FieldSpec, before: unknown, after: unknown): RiskyChan
       return to < from ? { risk: f.risk, from, to } : undefined
     }
     case 'choice':
-      return undefined
+      // a choice is risky only in the direction it names, if it names one
+      if (f.risky === undefined) return undefined
+      return String(after) === f.risky && String(before) !== f.risky ? { risk: f.risk } : undefined
   }
 }
 
@@ -176,11 +182,18 @@ export function groupSummary(g: GroupId, value: Record<string, unknown>): Summar
     }
     case 'view': {
       const n = listValue(value.excludeProviders, spec('excludeProviders', 'providers').default).length
-      const egress = listValue(value.egressHosts, spec('egressHosts', 'list').default).length
+      const egress = egressCount(value.egressHosts)
+      // the master switch turns the whole path off: a folded group must not show
+      // live targets beside a group that says masking is off (docs/adr/0042)
+      const egressPart = !on('enabled')
+        ? { key: 'cfg.s.egressInert' as const, off: true as const }
+        : egress === 0
+          ? { key: 'cfg.s.egressOff' as const, off: true as const }
+          : { key: 'cfg.s.egress' as const, params: { n: egress } }
       return [
         on('showPanel') ? { key: 'cfg.s.panel' } : { key: 'cfg.s.panelOff', off: true },
         n === 0 ? { key: 'cfg.s.providersAll' } : { key: 'cfg.s.providersSome', params: { n } },
-        egress === 0 ? { key: 'cfg.s.egressOff', off: true as const } : { key: 'cfg.s.egress', params: { n: egress } },
+        egressPart,
       ]
     }
   }
@@ -199,6 +212,12 @@ export function choiceValue(v: unknown, choices: readonly string[], fallback: st
 /** A list's entries in the form, its default when unset. */
 export function listValue(v: unknown, fallback: readonly string[]): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [...fallback]
+}
+
+/** How many distinct targets the egress list holds, once each entry is read as a host. */
+function egressCount(v: unknown): number {
+  const entries = listValue(v, spec('egressHosts', 'list').default)
+  return new Set(entries.flatMap(splitEgressHosts).map(normalizeEgressHost).filter((h) => h !== '')).size
 }
 
 /** A count's value in the form, its default when unset or below the minimum. */

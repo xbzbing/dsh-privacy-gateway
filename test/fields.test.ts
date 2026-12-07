@@ -113,6 +113,11 @@ test('a folded group’s summary follows the settings, falling back to the defau
   assert.deepEqual(groupSummary('view', { showPanel: true, excludeProviders: ['x'] }), [{ key: 'cfg.s.panel' }, { key: 'cfg.s.providersSome', params: { n: 1 } }, { key: 'cfg.s.egressOff', off: true }])
   // egress targets are part of the folded summary: a page that looks off must not hide a live one (docs/adr/0042)
   assert.deepEqual(keys('view', { egressHosts: ['a.example:8008'] }), ['cfg.s.panelOff', 'cfg.s.providersAll', 'cfg.s.egress'])
+  // the count is of hosts, not of what was typed: a pasted URL and a default
+  // port name the same target, so the page must not claim two
+  assert.equal(groupSummary('view', { egressHosts: ['https://a.example/x', 'a.example:443', 'a.example'] }).at(-1)?.params?.n, 1)
+  // the master switch turns the whole path off, and the view group says so
+  assert.deepEqual(keys('view', { enabled: false, egressHosts: ['a.example'] }), ['cfg.s.panelOff', 'cfg.s.providersAll', 'cfg.s.egressInert'])
 })
 
 test('two-column fields pair up, so no group leaves a half row empty', () => {
@@ -133,7 +138,7 @@ const field = (k: FieldSpec['key']): FieldSpec => FIELDS.find((f) => f.key === k
 
 test('the changes that send content as it is or delete kept data are the ones confirmed', () => {
   const risky = FIELDS.filter((f) => f.risk).map((f) => `${f.key}:${f.risk}`)
-  assert.deepEqual(risky.sort(), ['allow:send', 'egressHosts:send', 'egressPersonal:send', 'enabled:send', 'excludeProviders:send', 'keepDays:delete', 'maskKeys:send', 'personal:send', 'record:delete', 'restoreLog:log', 'secrets:send', 'vendorView:delete', 'words:send'])
+  assert.deepEqual(risky.sort(), ['allow:send', 'egressHosts:send', 'egressNonJson:send', 'egressPersonal:send', 'enabled:send', 'excludeProviders:send', 'keepDays:delete', 'maskKeys:send', 'personal:send', 'record:delete', 'restoreLog:log', 'secrets:send', 'vendorView:delete', 'words:send'])
   // a switch only when turned off, from its default too
   assert.deepEqual(riskOf(field('enabled'), undefined, false), { risk: 'send' })
   assert.equal(riskOf(field('enabled'), false, true), undefined)
@@ -151,6 +156,10 @@ test('the changes that send content as it is or delete kept data are the ones co
   // an egress host taken out sends its content as it is from then on (docs/adr/0042)
   assert.deepEqual(riskOf(field('egressHosts'), ['a.example', 'b.example'], ['a.example']), { risk: 'send', removed: ['b.example'] })
   assert.equal(riskOf(field('egressHosts'), ['a.example'], ['a.example', 'b.example']), undefined)
+  // a non-JSON body sent as it is reaches the store unmasked, so that one direction asks first
+  assert.deepEqual(riskOf(field('egressNonJson'), 'block', 'pass'), { risk: 'send' })
+  assert.equal(riskOf(field('egressNonJson'), 'pass', 'block'), undefined)
+  assert.equal(riskOf(field('egressNonJson'), undefined, 'block'), undefined)
   assert.equal(riskOf(field('allow'), ['Ab'], ['ab']), undefined)
   assert.deepEqual(riskOf(field('excludeProviders'), [], ['openai']), { risk: 'send', added: ['openai'] })
   assert.equal(riskOf(field('excludeProviders'), ['openai'], []), undefined)

@@ -330,7 +330,9 @@ export function resolveConfig(config: PrivacyGatewayConfig = {}): ResolvedConfig
     egressHosts: [...new Set(strings(c.egressHosts).flatMap(splitEgressHosts).map(normalizeEgressHost).filter((h) => h !== ''))],
     egressPersonal: bool(c.egressPersonal, defaults.egressPersonal),
     egressNonJson: c.egressNonJson === 'pass' ? 'pass' : 'block',
-    egressMaxBytes: int(c.egressMaxBytes, 1024, defaults.egressMaxBytes),
+    // the schema's floor is the floor here too: a value under it is raised, not
+    // silently replaced by the default (docs/adr/0042)
+    egressMaxBytes: Math.max(1024, int(c.egressMaxBytes, 1024, defaults.egressMaxBytes)),
     cookieNames: strings(c.cookieNames),
     cookieKeep: strings(c.cookieKeep, defaults.cookieKeep),
     protectEnvBlock: bool(c.protectEnvBlock, defaults.protectEnvBlock),
