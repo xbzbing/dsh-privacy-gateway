@@ -508,6 +508,12 @@ export class MaskingDispatcher extends Dispatcher {
       options.egress === undefined
         ? undefined
         : new EgressInterceptor({ engine, options: options.egress, downstream: () => this.downstream(), hop: kHop, ...(this.#logger === undefined ? {} : { logger: this.#logger }) })
+    // An engine that cannot mask egress refuses every body bound for a store
+    // rather than sending one: say so once, where it is installed, instead of
+    // leaving each request to fail on its own (docs/adr/0042).
+    if (this.#egress !== undefined && typeof engine.maskEgress !== 'function') {
+      this.#logger?.warn('dsh-privacy-gateway: this engine cannot mask egress, so every body bound for an egress host will be refused')
+    }
   }
 
   /**

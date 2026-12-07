@@ -221,6 +221,7 @@ interface Seen {
   method: string
   url: string
   body: string
+  headers: Record<string, unknown>
 }
 
 /** A local origin that records each request and answers JSON. */
@@ -230,7 +231,7 @@ async function origin() {
     const chunks: Buffer[] = []
     req.on('data', (c: Buffer) => chunks.push(c))
     req.on('end', () => {
-      seen.push({ method: req.method ?? '', url: req.url ?? '', body: Buffer.concat(chunks).toString('utf8') })
+      seen.push({ method: req.method ?? '', url: req.url ?? '', body: Buffer.concat(chunks).toString('utf8'), headers: { ...req.headers } })
       res.setHeader('content-type', 'application/json')
       res.end('{"status":"ok","result":{}}')
     })
@@ -355,8 +356,14 @@ test('a protocol slot and a key that hold a model placeholder are renamed too', 
   assert.ok(out)
   assert.doesNotMatch(out.text, DSH_MARK)
   const wire = JSON.parse(out.text) as Record<string, unknown>
-  assert.ok(Object.keys(wire).some((k) => k.includes('EGRESS_REDACTED')))
-  assert.match(String(wire.target_uri), EGRESS_MARK)
+  const key = Object.keys(wire)[0] as string
+  // the kind survives, so two places still say they held the same value
+  assert.match(key, /^⟦EGRESS_REDACTED:API_KEY_[a-z2-7]{8}⟧$/)
+  // the head is derived, so the stored marker names nothing the table holds
+  assert.notEqual(key, '⟦EGRESS_REDACTED:API_KEY_abcdefgh⟧')
+  // and the same value reads the same everywhere in one body
+  assert.equal(String(wire.note), key)
+  assert.equal(String(wire.target_uri), `viking://resources/${key}`)
 })
 
 test('a decompression limit stops inside zlib, and a limit is not a wrong wrapper', () => {
@@ -630,4 +637,52 @@ test('an egress record neither clears nor feeds the masking failure streak', () 
   // nor is a refused egress body the same alarm
   engine.records.add({ ...base, what: 'egress', failed: true })
   assert.equal(engine.records.stats().failStreak, 1)
+})
+
+test('a compressed egress body goes on decoded, with its headers rewritten', async () => {
+  const { seen, base, close } = await origin()
+  const port = new URL(base).port
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+    checkIntervalMs: 0,
+    egress: rules([`127.0.0.1:${port}`]),
+  })
+  try {
+    const plain = JSON.stringify({ query: `token ${KEY}` })
+    await fetch(`${base}/api/v1/search/search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      body: gzipSync(Buffer.from(plain, 'utf8')),
+    })
+    const got = seen.at(-1)
+    assert.ok(got)
+    // what the store receives is the decoded text, not gzip labelled as plain
+    assert.equal(got.headers['content-encoding'], undefined)
+    assert.equal(Number(got.headers['content-length']), Buffer.byteLength(got.body, 'utf8'))
+    assert.ok(!got.body.includes(KEY))
+    assert.match(got.body, EGRESS_MARK)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})
+
+test('a model request to a host that is not an egress target goes by untouched', async () => {
+  const { seen, base, close } = await origin()
+  const before = getGlobalDispatcher()
+  const engine = new PrivacyEngine(randomBytes(32), defaults)
+  // `skip` true is what the stream half sets: the dispatcher is installed, and
+  // every model request goes past it to the structured half (docs/adr/0040, 0042)
+  const gateway = installGateway(engine, { checkIntervalMs: 0, skip: () => true, egress: rules(['other.example']) })
+  try {
+    const body = JSON.stringify({ messages: [{ role: 'user', content: `key ${KEY}` }] })
+    await fetch(`${base}/api/v1/chat`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+    assert.equal(seen.at(-1)?.body, body, 'a model request must go by byte for byte')
+    assert.equal(engine.records.recent().length, 0, 'and leave no record behind')
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
 })
