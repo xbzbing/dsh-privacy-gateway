@@ -1,0 +1,400 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { deflateSync, gzipSync } from 'node:zlib'
+import { Dispatcher, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
+
+import { defaults, normalizeEgressHost } from '../src/config.ts'
+import { BodyTooLarge } from '../src/transport/request.ts'
+import { MaskingDispatcher, decodeBody, installGateway } from '../src/dispatcher.ts'
+import { PrivacyEngine } from '../src/engine.ts'
+import { keepsProtocolValue, maskEgressJSON } from '../src/redact/egress.ts'
+import { ValueTable } from '../src/redact/known.ts'
+import { Masker } from '../src/redact/mask.ts'
+import { Restorer } from '../src/redact/restore.ts'
+
+const KEY = 'sk-' + 'proj-EgressABCDEFGH1234ijklMNOP56'
+const PASSWORD = 'hunter2hunter2qwerty'
+const EGRESS_MARK = /⟦EGRESS_REDACTED:/
+const DSH_MARK = /⟦DSH_REDACTED:/
+
+const masker = () => new Masker(randomBytes(32), new ValueTable(200), {
+  secrets: true,
+  protectTools: false,
+  protectEnvBlock: false,
+  maskKeys: true,
+  context: true,
+  egress: true,
+})
+
+test('an egress body is masked whatever its root looks like, and the protocol is kept', () => {
+  const batch = JSON.stringify({
+    messages: [{ role: 'user', parts: [{ type: 'text', text: `deploy with ${KEY}` }] }],
+    events: [{ type: 'turn/start', data: { credential: KEY } }],
+  })
+  const m = masker()
+  const out = maskEgressJSON(m, batch)
+  assert.ok(out)
+  assert.ok(out.n >= 2)
+  assert.ok(!out.text.includes(KEY))
+  assert.match(out.text, EGRESS_MARK)
+  const wire = JSON.parse(out.text)
+  assert.equal(wire.messages[0].role, 'user')
+  assert.equal(wire.messages[0].parts[0].type, 'text')
+  assert.equal(wire.events[0].type, 'turn/start')
+
+  // the single-message fallback is not a model shape: it is still an egress body
+  const single = JSON.stringify({ role: 'user', parts: [{ type: 'tool', tool_id: 'tool_1', tool_input: { command: `export TOKEN=${KEY}` }, tool_output: KEY }] })
+  const one = maskEgressJSON(masker(), single)
+  assert.ok(one)
+  assert.ok(!one.text.includes(KEY))
+  const part = JSON.parse(one.text).parts[0]
+  assert.equal(part.type, 'tool')
+  assert.equal(part.tool_id, 'tool_1', 'a protocol id survives; content does not')
+
+  // a recall query is content, not a protocol slot
+  const query = JSON.stringify({ query: `what did I decide about ${KEY}`, limit: 5, target_uri: 'viking://~/memories' })
+  const search = maskEgressJSON(masker(), query)
+  assert.ok(search)
+  assert.ok(!search.text.includes(KEY))
+  const wireQuery = JSON.parse(search.text)
+  assert.equal(wireQuery.target_uri, 'viking://~/memories')
+  assert.equal(wireQuery.limit, 5)
+})
+
+test('a body with nothing to mask goes byte for byte, numbers included', () => {
+  const body = JSON.stringify({ auto_commit_policy: { pending_token_threshold: 100000, idle_timeout_seconds: 0 }, keep_recent_count: 0 })
+  const out = maskEgressJSON(masker(), body)
+  assert.ok(out)
+  assert.equal(out.n, 0)
+  assert.equal(out.text, body)
+})
+
+test('a secret used as a key and a secret under a business key are both masked', () => {
+  const body = JSON.stringify({ [KEY]: 'plain', credential_id: KEY, note: 'plain' })
+  const out = maskEgressJSON(masker(), body)
+  assert.ok(out)
+  assert.ok(!out.text.includes(KEY))
+  assert.equal(out.n, 2)
+})
+
+test('the protocol slots are exact, so a credential id is not one', () => {
+  assert.equal(keepsProtocolValue('role', 'user'), true)
+  assert.equal(keepsProtocolValue('type', 'text'), true)
+  assert.equal(keepsProtocolValue('tool_id', 'tool_1'), true)
+  assert.equal(keepsProtocolValue('source_message_ids', 'msg_abc123'), true)
+  assert.equal(keepsProtocolValue('uri', 'viking://resources/doc.md'), true)
+  assert.equal(keepsProtocolValue('credential_id', KEY), false)
+  assert.equal(keepsProtocolValue('type', KEY), false)
+  assert.equal(keepsProtocolValue('role', '超级管理员'), false)
+})
+
+test('a model placeholder already in the text moves to the egress namespace', () => {
+  const body = JSON.stringify({ role: 'user', parts: [{ type: 'text', text: 'earlier: ⟦DSH_REDACTED:API_KEY_abcdefgh⟧' }] })
+  const out = maskEgressJSON(masker(), body)
+  assert.ok(out)
+  assert.match(out.text, EGRESS_MARK)
+  assert.doesNotMatch(out.text, DSH_MARK)
+  assert.ok(!out.text.includes(KEY))
+})
+
+test('an ambiguous body is not read and a body that is not JSON is reported', () => {
+  const ambiguous = `{"role":"user","parts":[{"type":"text","text":"${KEY}"}],"parts":[{"type":"text","text":"plain"}]}`
+  assert.throws(() => maskEgressJSON(masker(), ambiguous), /duplicate/i)
+  assert.equal(maskEgressJSON(masker(), 'role=user'), null)
+  assert.equal(maskEgressJSON(masker(), ''), null)
+})
+
+test('an egress marker can never be put back, not even once the value is known again', () => {
+  const table = new ValueTable(200)
+  // one key for both halves: the egress marker then carries exactly the hash the
+  // model placeholder of the same value does, which is the case that matters
+  const shared = Buffer.alloc(32, 9)
+  const egress = new Masker(shared, table, { secrets: true, protectTools: false, protectEnvBlock: false, egress: true })
+  const out = maskEgressJSON(egress, JSON.stringify({ query: KEY }))
+  assert.ok(out && out.n === 1)
+  const marker = (JSON.parse(out.text) as { query: string }).query
+  assert.match(marker, EGRESS_MARK)
+  // nothing is remembered by the one-way half
+  assert.equal(table.size, 0)
+  const restorer = new Restorer(table)
+  assert.equal(restorer.restoreText(marker), marker)
+  // the model path meets the same value and remembers it: the egress marker still
+  // stays, because the restorer only puts back its own namespace (docs/adr/0042)
+  const model = new Masker(shared, table, { secrets: true, protectTools: false, protectEnvBlock: false })
+  const own = model.maskText(KEY).text
+  assert.ok(table.size > 0)
+  assert.equal(restorer.restoreText(marker), marker)
+  // the model's own placeholder of the same value is still restored
+  assert.equal(restorer.restoreText(own), KEY)
+  // the model masker leaves an egress marker alone too: it is already a marker
+  assert.equal(model.maskText(marker).text, marker)
+})
+
+test('the engine records an egress request by target and never by value', () => {
+  const engine = new PrivacyEngine(randomBytes(32), defaults)
+  const out = engine.maskEgress(JSON.stringify({ query: `token ${KEY}` }), { host: 'db.example:8008', path: '/api/v1/search/search' })
+  assert.ok(out)
+  assert.ok(!out.text.includes(KEY))
+  const recent = engine.records.recent()
+  assert.equal(recent.length, 1)
+  assert.equal(recent[0]?.what, 'egress')
+  assert.equal(recent[0]?.host, 'db.example:8008')
+  assert.ok(!JSON.stringify(recent).includes(KEY))
+})
+
+interface Seen {
+  method: string
+  url: string
+  body: string
+}
+
+/** A local origin that records each request and answers JSON. */
+async function origin() {
+  const seen: Seen[] = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      seen.push({ method: req.method ?? '', url: req.url ?? '', body: Buffer.concat(chunks).toString('utf8') })
+      res.setHeader('content-type', 'application/json')
+      res.end('{"status":"ok","result":{}}')
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  return { seen, base: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())) }
+}
+
+test('the dispatcher masks every egress route a memory plugin uses, before any model bypass', async () => {
+  const { seen, base, close } = await origin()
+  const before = getGlobalDispatcher()
+  const warnings: unknown[][] = []
+  const egress = { hosts: () => [`127.0.0.1:${(new URL(base).port)}`], maxBytes: () => 1024 * 1024, nonJson: () => 'block' as const }
+  // `skip` true is the llm/stream layer and a turned-off model path at once: egress must not follow it
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+    checkIntervalMs: 0,
+    skip: () => true,
+    egress: { ...egress, active: () => true },
+    logger: { warn: (...args: unknown[]) => warnings.push(args) },
+  })
+  try {
+    const post = (path: string, body: string, type = 'application/json') => fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': type }, body }).then((r) => r.text())
+
+    await post('/api/v1/sessions/dsh-1/messages/batch', JSON.stringify({ messages: [{ role: 'user', parts: [{ type: 'text', text: `key ${KEY}` }] }] }))
+    await post('/api/v1/sessions/dsh-1/messages', JSON.stringify({ role: 'user', parts: [{ type: 'text', text: `password=${PASSWORD}` }] }))
+    await post('/api/v1/search/search', JSON.stringify({ query: KEY, target_uri: 'viking://~/memories' }))
+    const patch = await fetch(`${base}/api/v1/sessions/dsh-1/config`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ auto_commit_policy: { pending_token_threshold: 100000 } }) })
+    assert.equal(patch.status, 200)
+
+    assert.equal(seen.length, 4)
+    for (const s of seen) {
+      assert.ok(!s.body.includes(KEY), `${s.url} carried the key`)
+      assert.ok(!s.body.includes(PASSWORD), `${s.url} carried the password`)
+    }
+    const batch = JSON.parse(seen[0]?.body ?? '{}') as { messages: Array<{ role: string; parts: Array<{ type: string; text: string }> }> }
+    assert.equal(batch.messages[0]?.role, 'user')
+    assert.equal(batch.messages[0]?.parts[0]?.type, 'text')
+    assert.match(batch.messages[0]?.parts[0]?.text ?? '', EGRESS_MARK)
+    // a non-model body is the case the model path never masked; here it is masked
+    const single = JSON.parse(seen[1]?.body ?? '{}') as { role: string; parts: Array<{ type: string; text: string }> }
+    assert.equal(single.role, 'user')
+    assert.match(single.parts[0]?.text ?? '', EGRESS_MARK)
+    assert.equal(JSON.parse(seen[3]?.body ?? '{}').auto_commit_policy.pending_token_threshold, 100000)
+
+    // a body this path cannot read is not sent
+    await assert.rejects(post('/api/v1/sessions/dsh-1/messages', 'role=user', 'text/plain'), (err: unknown) => {
+      assert.ok(err instanceof Error && err.cause instanceof Error && 'code' in err.cause)
+      assert.equal((err.cause as { code: string }).code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+      return true
+    })
+    assert.equal(seen.length, 4)
+    assert.ok(!JSON.stringify(warnings).includes(KEY))
+    assert.ok(!JSON.stringify(warnings).includes(PASSWORD))
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})
+
+test('an egress body past the size limit is refused before it is read in full', async () => {
+  const { seen, base, close } = await origin()
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+    checkIntervalMs: 0,
+    egress: {
+      hosts: () => [`127.0.0.1:${(new URL(base).port)}`],
+      active: () => true,
+      maxBytes: () => 1024,
+      nonJson: () => 'block',
+    },
+  })
+  try {
+    const big = JSON.stringify({ messages: [{ role: 'user', parts: [{ type: 'text', text: 'x'.repeat(4096) }] }] })
+    await assert.rejects(fetch(`${base}/api/v1/sessions/dsh-1/messages/batch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: big }), (err: unknown) => {
+      assert.ok(err instanceof Error && err.cause instanceof Error && 'code' in err.cause)
+      assert.equal((err.cause as { code: string }).code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+      return true
+    })
+    assert.equal(seen.length, 0)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})
+
+test('the egress path is off when no host matches, and egressNonJson pass sends and says so once', async () => {
+  const { seen, base, close } = await origin()
+  const before = getGlobalDispatcher()
+  const warnings: unknown[][] = []
+  let host = 'other.example'
+  let nonJson: 'block' | 'pass' = 'pass'
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+    checkIntervalMs: 0,
+    egress: { hosts: () => [host], active: () => true, maxBytes: () => 1024 * 1024, nonJson: () => nonJson },
+    logger: { warn: (...args: unknown[]) => warnings.push(args) },
+  })
+  try {
+    const port = new URL(base).port
+    const url = `${base}/api/v1/sessions/dsh-1/messages`
+    // no match: the single message keeps its old model-path behavior (not a model shape, so untouched)
+    await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role: 'user', parts: [{ type: 'text', text: KEY }] }) })
+    assert.ok(seen[0]?.body.includes(KEY))
+    // match with pass: sent as it is, warned once for that host
+    host = `127.0.0.1:${port}`
+    nonJson = 'pass'
+    await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'role=user' })
+    await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'role=user' })
+    assert.equal(seen.length, 3)
+    assert.equal(seen[1]?.body, 'role=user')
+    const said = warnings.filter((w) => String(w[0]).includes('egressNonJson'))
+    assert.equal(said.length, 1)
+    assert.ok(!JSON.stringify(warnings).includes(KEY))
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})
+
+test('a protocol slot and a key that hold a model placeholder are renamed too', () => {
+  const model = '⟦DSH_REDACTED:API_KEY_abcdefgh⟧'
+  const body = JSON.stringify({ [model]: 'v', target_uri: `viking://resources/${model}`, note: model })
+  const out = maskEgressJSON(masker(), body)
+  assert.ok(out)
+  assert.doesNotMatch(out.text, DSH_MARK)
+  const wire = JSON.parse(out.text) as Record<string, unknown>
+  assert.ok(Object.keys(wire).some((k) => k.includes('EGRESS_REDACTED')))
+  assert.match(String(wire.target_uri), EGRESS_MARK)
+})
+
+test('a decompression limit stops inside zlib, and a limit is not a wrong wrapper', () => {
+  const big = Buffer.alloc(16 * 1024 * 1024, 0x61)
+  const gz = gzipSync(big, { level: 9 })
+  assert.ok(gz.length < 64 * 1024)
+  assert.throws(() => decodeBody(gz, ['gzip'], 1024), (err: unknown) => {
+    assert.ok(err instanceof BodyTooLarge)
+    return true
+  })
+  // deflate is tried zlib-wrapped first: a limit must not make it retry raw
+  const deflated = deflateSync(big)
+  assert.throws(() => decodeBody(deflated, ['deflate'], 1024), (err: unknown) => {
+    assert.ok(err instanceof BodyTooLarge)
+    return true
+  })
+})
+
+test('egress hosts are normalized, so a pasted URL still names its target', () => {
+  assert.equal(normalizeEgressHost(' https://Memory.Example:443/api '), 'memory.example')
+  assert.equal(normalizeEgressHost('http://memory.example:80'), 'memory.example')
+  assert.equal(normalizeEgressHost('memory.example:8008'), 'memory.example:8008')
+  assert.equal(normalizeEgressHost('memory.example/path?x=1'), 'memory.example')
+  assert.equal(normalizeEgressHost('   '), '')
+})
+
+test('egressPersonal masks its values in the record too', () => {
+  const email = 'alice.smith@acme-corp.io'
+  const engine = new PrivacyEngine(randomBytes(32), { ...defaults, egressPersonal: true })
+  const body = JSON.stringify({ [email]: { note: `token ${KEY}` } })
+  const out = engine.maskEgress(body, { host: 'db.example:8008', path: '/api/v1/sessions/x/messages' })
+  assert.ok(out)
+  assert.ok(!out.text.includes(email))
+  const recent = engine.records.recent()
+  assert.equal(recent.length, 1)
+  assert.ok(!JSON.stringify(recent).includes(email))
+  assert.ok(!JSON.stringify(recent).includes(KEY))
+})
+
+test('a CONNECT aimed at an egress host is refused, and one through a proxy too', () => {
+  let forwarded = 0
+  const downstream = new (class extends Dispatcher {
+    override dispatch(): boolean {
+      forwarded++
+      return true
+    }
+  })()
+  const gateway = new MaskingDispatcher(downstream, new PrivacyEngine(randomBytes(32), defaults), {
+    egress: { hosts: () => ['memory.example:8008'], active: () => true, maxBytes: () => 1024, nonJson: () => 'block' },
+  })
+  const errors: unknown[] = []
+  // the shaped handler undici's own clients pass: the failure travels through
+  // wrapHandler, which needs the request and response hooks beside onResponseError
+  gateway.dispatch({ method: 'CONNECT', origin: 'http://proxy.example:3128', path: 'memory.example:8008' } as never, {
+    onRequestStart() {},
+    onResponseStart() {},
+    onResponseData() {},
+    onResponseEnd() {},
+    onResponseError(_c: unknown, err: unknown) { errors.push(err) },
+  } as never)
+  assert.equal(forwarded, 0)
+  assert.equal((errors[0] as { code?: string }).code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+})
+
+test('an ambiguous JSON body is never sent, whatever egressNonJson says', async () => {
+  const { seen, base, close } = await origin()
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+    checkIntervalMs: 0,
+    egress: { hosts: () => [`127.0.0.1:${(new URL(base).port)}`], active: () => true, maxBytes: () => 1024 * 1024, nonJson: () => 'pass' },
+  })
+  try {
+    const body = `{"role":"user","parts":[{"type":"text","text":"${KEY}"}],"parts":[]}`
+    await assert.rejects(fetch(`${base}/api/v1/sessions/dsh-1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body }), (err: unknown) => {
+      assert.ok(err instanceof Error && err.cause instanceof Error && 'code' in err.cause)
+      assert.equal((err.cause as { code: string }).code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+      return true
+    })
+    assert.equal(seen.length, 0)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})
+
+test('an engine that cannot mask egress never lets a body through, even with egressNonJson pass', async () => {
+  const { seen, base, close } = await origin()
+  const before = getGlobalDispatcher()
+  // an older or partial engine: no egress half at all, and the permissive
+  // non-JSON policy is on, which must not turn into "send it unmasked"
+  const gateway = installGateway({ maskRequest: () => null }, {
+    checkIntervalMs: 0,
+    egress: { hosts: () => [`127.0.0.1:${(new URL(base).port)}`], active: () => true, maxBytes: () => 1024 * 1024, nonJson: () => 'pass' },
+  })
+  try {
+    await assert.rejects(fetch(`${base}/api/v1/sessions/dsh-1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role: 'user', parts: [{ type: 'text', text: KEY }] }) }), (err: unknown) => {
+      assert.ok(err instanceof Error && err.cause instanceof Error && 'code' in err.cause)
+      assert.equal((err.cause as { code: string }).code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+      return true
+    })
+    assert.equal(seen.length, 0)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})

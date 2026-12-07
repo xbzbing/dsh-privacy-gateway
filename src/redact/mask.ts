@@ -4,7 +4,7 @@ import { noIDs, noNumbers, PERSONAL_KINDS, type Finder, type Found } from './ids
 import { multilineSpans } from './multiline.ts'
 import { tagOf } from './key.ts'
 import type { KnownSpan, ValueTable } from './known.ts'
-import { bodies, hasPlaceholder } from './placeholder.ts'
+import { bodies, EGRESS_NAMESPACE, hasPlaceholder } from './placeholder.ts'
 import { rules } from './rules.ts'
 import { CRYPTO_BUDGET, MAX_KEYPAIR_TEXT, cryptoSpans, publicWalletHex, type CryptoBudget } from './crypto.ts'
 import { mnemonicSpans } from './mnemonic.ts'
@@ -33,6 +33,13 @@ export interface MaskOptions {
   context?: boolean
   /** A JSON key that reads as a value is masked too, the protocol's own keys aside (docs/adr/0029). */
   maskKeys?: boolean
+  /**
+   * A one-way request that leaves this machine for long-term storage
+   * (docs/adr/0042): every value goes as an EGRESS_REDACTED marker, never as a
+   * made-up key, and nothing is remembered, so no reply restorer can put a
+   * value back from what this request wrote.
+   */
+  egress?: boolean
 }
 
 /** Where in a request body a value was: the string's dotted path, and the role and block type around it. */
@@ -320,6 +327,13 @@ export class Masker {
    * placeholder. `id` is the placeholder or made-up key, as the record keeps it.
    */
   #standIn(kind: string, value: string, preview: boolean): { text: string; id: string } {
+    // An egress request is one-way: the marker names the kind and the value's
+    // hash, but no table keeps the value, and the restorer does not know the
+    // namespace (docs/adr/0042).
+    if (this.#options.egress) {
+      const id = tagOf(this.#key, kind, value, EGRESS_NAMESPACE)
+      return { text: id, id }
+    }
     if (this.#options.shape) {
       const [name, k] = splitName(value)
       const f = shapeOf(this.#key, kind, k)

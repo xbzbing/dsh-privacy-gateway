@@ -4,6 +4,20 @@ import type { Dispatcher } from 'undici'
 type Controller = Dispatcher.DispatchController
 type Handler = Dispatcher.DispatchHandler
 
+/**
+ * A body larger than the caller allowed: a one-way request to a store is not
+ * buffered past its budget, so the request fails instead of filling memory
+ * (docs/adr/0042). The message names the budget only, never the body.
+ */
+export class BodyTooLarge extends Error {
+  readonly limit: number
+  constructor(limit: number) {
+    super(`request body is past the ${limit}-byte limit`)
+    this.name = 'BodyTooLarge'
+    this.limit = limit
+  }
+}
+
 /** A stable controller from buffering through the last decoded response byte. */
 export class RequestController implements Controller {
   target: Controller | undefined
@@ -135,19 +149,31 @@ export class BufferedRequest {
     })
   }
 
-  async read(): Promise<Buffer> {
+  /**
+   * The whole body, or `BodyTooLarge` once more than `maxBytes` arrived: the
+   * producer is released and the caller decides what an oversized body does.
+   * Without a budget this reads the body as it always has.
+   */
+  async read(maxBytes = Number.MAX_SAFE_INTEGER): Promise<Buffer> {
     if (this.controller.aborted) throw this.controller.reason
     const direct = bytes(this.#body)
-    if (direct !== undefined) { this.#body = undefined; return direct }
+    if (direct !== undefined) {
+      this.#body = undefined
+      if (direct.length > maxBytes) throw new BodyTooLarge(maxBytes)
+      return direct
+    }
     if (this.#body instanceof Blob) {
       const pending = this.#body.arrayBuffer()
       this.#body = undefined
-      return Buffer.from(await this.#wait(pending))
+      const buffer = Buffer.from(await this.#wait(pending))
+      if (buffer.length > maxBytes) throw new BodyTooLarge(maxBytes)
+      return buffer
     }
     const source = this.#body as AsyncIterable<unknown> & Iterable<unknown>
     this.#iterator = source[Symbol.asyncIterator]?.() ?? source[Symbol.iterator]?.()
     if (!this.#iterator) throw new TypeError('unsupported request body')
     const chunks: Buffer[] = []
+    let total = 0
     try {
       for (;;) {
         if (this.controller.aborted) throw this.controller.reason
@@ -155,7 +181,9 @@ export class BufferedRequest {
         if (part.done) break
         const chunk = bytes(part.value)
         if (chunk === undefined) throw new TypeError(`unsupported request body chunk: ${typeof part.value}`)
+        total += chunk.length
         chunks.push(chunk)
+        if (total > maxBytes) throw new BodyTooLarge(maxBytes)
       }
       return Buffer.concat(chunks)
     } catch (err) {

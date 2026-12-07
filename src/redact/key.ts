@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-import { format } from './placeholder.ts'
+import { format, NAMESPACE } from './placeholder.ts'
 
 export const KEY_BYTES = 32
 
@@ -63,7 +63,7 @@ function base32Head(bytes: Uint8Array): string {
  * conversation's history reads the same turn after turn and masking it again
  * changes nothing. The protocol is `placeholder.ts`'s (docs/adr/0037).
  */
-export function tagOf(key: Uint8Array, kind: string, value: string): string {
+export function tagOf(key: Uint8Array, kind: string, value: string, namespace: string = NAMESPACE): string {
   const mac = createHmac('sha256', key).update(`${kind}\0${value}`, 'utf8').digest()
-  return format(kind, base32Head(mac))
+  return format(kind, base32Head(mac), namespace)
 }

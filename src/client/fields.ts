@@ -34,9 +34,9 @@ interface Base<K extends string> {
 }
 
 export type FieldSpec =
-  | (Base<'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreLog' | 'maskKeys' | 'record' | 'recordContext' | 'vendorView' | 'showPanel'> & { kind: 'switch'; default: boolean })
-  | (Base<'toolGuard' | 'intercept'> & { kind: 'choice'; choices: readonly string[]; default: string })
-  | (Base<'words' | 'allow'> & { kind: 'list'; default: readonly string[]; anyCase: boolean; risky: 'add' | 'remove' })
+  | (Base<'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreLog' | 'maskKeys' | 'egressPersonal' | 'record' | 'recordContext' | 'vendorView' | 'showPanel'> & { kind: 'switch'; default: boolean })
+  | (Base<'toolGuard' | 'intercept' | 'egressNonJson'> & { kind: 'choice'; choices: readonly string[]; default: string })
+  | (Base<'words' | 'allow' | 'egressHosts'> & { kind: 'list'; default: readonly string[]; anyCase: boolean; risky: 'add' | 'remove' })
   | (Base<'keepDays'> & { kind: 'count'; min: number; default: number })
   | (Base<'excludeProviders'> & { kind: 'providers'; default: readonly string[] })
 
@@ -68,6 +68,11 @@ export const FIELDS: readonly FieldSpec[] = [
   { key: 'vendorView', group: 'record', kind: 'switch', default: false, risk: 'delete' },
   { key: 'showPanel', group: 'view', kind: 'switch', default: false },
   { key: 'excludeProviders', group: 'view', kind: 'providers', default: [], risk: 'send' },
+  // One-way masking for a store: removing a host sends its content as it is from then on,
+  // and personal data going to the store unmasked is the risky direction of its switch (docs/adr/0042)
+  { key: 'egressHosts', group: 'view', kind: 'list', default: [], anyCase: true, risk: 'send', risky: 'remove' },
+  { key: 'egressPersonal', group: 'view', kind: 'switch', default: false, risk: 'send' },
+  { key: 'egressNonJson', group: 'view', kind: 'choice', choices: ['block', 'pass'], default: 'block' },
 ]
 
 /** A change that needs confirming: its risk, and what the confirmation names (the entries added or taken out, or the counts before and after). */
@@ -171,7 +176,12 @@ export function groupSummary(g: GroupId, value: Record<string, unknown>): Summar
     }
     case 'view': {
       const n = listValue(value.excludeProviders, spec('excludeProviders', 'providers').default).length
-      return [on('showPanel') ? { key: 'cfg.s.panel' } : { key: 'cfg.s.panelOff', off: true }, n === 0 ? { key: 'cfg.s.providersAll' } : { key: 'cfg.s.providersSome', params: { n } }]
+      const egress = listValue(value.egressHosts, spec('egressHosts', 'list').default).length
+      return [
+        on('showPanel') ? { key: 'cfg.s.panel' } : { key: 'cfg.s.panelOff', off: true },
+        n === 0 ? { key: 'cfg.s.providersAll' } : { key: 'cfg.s.providersSome', params: { n } },
+        egress === 0 ? { key: 'cfg.s.egressOff', off: true as const } : { key: 'cfg.s.egress', params: { n: egress } },
+      ]
     }
   }
 }

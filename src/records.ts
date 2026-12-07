@@ -61,8 +61,8 @@ export interface UnknownNote {
   tool?: true
 }
 
-/** chat, embeddings, count or search, by the request's path. */
-export type What = 'chat' | 'embeddings' | 'count' | 'search'
+/** chat, embeddings, count or search, by the request's path; egress for a one-way body to a store (docs/adr/0042). */
+export type What = 'chat' | 'embeddings' | 'count' | 'search' | 'egress'
 
 /**
  * Whether a reply was actually read for placeholders and destinations, and
@@ -398,7 +398,7 @@ export function decodeRecord(line: string): LoadedRecord | undefined {
     const out: LoadedRecord = {
       time: r.time, n: r.n, values,
       tookMs: (r.tookMs as number | undefined) ?? 0,
-      what: r.what === 'embeddings' || r.what === 'count' || r.what === 'search' ? r.what : 'chat',
+      what: r.what === 'embeddings' || r.what === 'count' || r.what === 'search' || r.what === 'egress' ? r.what : 'chat',
       host: typeof r.host === 'string' ? r.host : '',
       restored: (r.restored as number | undefined) ?? 0,
       unmapped: (r.unmapped as number | undefined) ?? 0,

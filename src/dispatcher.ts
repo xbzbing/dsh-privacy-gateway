@@ -5,7 +5,7 @@ import { Agent, Dispatcher, Dispatcher1Wrapper, FormData as UndiciFormData, getG
 
 import { RequestBlocked, type Exchange, type RedactionEngine, type RequestInfo } from './engine.ts'
 import { bypassedProvider, currentSession, inModelCall } from './providers.ts'
-import { BufferedRequest, RequestController } from './transport/request.ts'
+import { BodyTooLarge, BufferedRequest, RequestController } from './transport/request.ts'
 import { ReplyDecoder } from './transport/decoder.ts'
 
 type Options = Dispatcher.DispatchOptions
@@ -24,8 +24,28 @@ export class PrivacyGatewayError extends Error {
   }
 }
 
+/** The code an egress request this gateway would not send fails with (docs/adr/0042). */
+export const EGRESS_CODE = 'DSH_PRIVACY_GATEWAY_EGRESS'
+
 export interface GatewayLogger {
   warn(...args: unknown[]): void
+}
+
+/**
+ * The one-way path to a store this machine does not own (docs/adr/0042): the
+ * hosts it covers, whether it is on, how large a body it reads and what a body
+ * that is not JSON may do. Read on every request, because the configuration
+ * page edits them without remounting the gateway.
+ */
+export interface EgressOptions {
+  /** Lower-case `host` or `host:port` entries whose bodies are masked one-way. */
+  hosts: () => readonly string[]
+  /** Whether the gateway as a whole is on; a session or provider bypass never applies here. */
+  active: () => boolean
+  /** The most bytes one egress body may hold, while read and after decoding. */
+  maxBytes: () => number
+  /** What a body that is not one JSON value does. */
+  nonJson: () => 'block' | 'pass'
 }
 
 /** `logger` with whatever its `warn` throws dropped. */
@@ -46,6 +66,8 @@ export interface MaskingDispatcherOptions {
   excludeHosts?: readonly string[]
   /** True for a request that goes on as it is, whatever it holds: one a provider in excludeProviders sends (docs/adr/0018). */
   skip?: () => boolean
+  /** The one-way egress path, when configured (docs/adr/0042). */
+  egress?: EgressOptions
   logger?: GatewayLogger
 }
 
@@ -207,37 +229,58 @@ class UnknownCoding extends Error {
   }
 }
 
-type ZstdZlib = typeof zlib & { zstdDecompressSync?: (b: Buffer) => Buffer }
+type ZstdZlib = typeof zlib & { zstdDecompressSync?: (b: Buffer, options?: { maxOutputLength?: number }) => Buffer }
 
 /** Takes one coding off `body`; throws when the coding is unknown or the body is not in it. */
-function decodeOnce(body: Buffer, coding: string): Buffer {
+function decodeOnce(body: Buffer, coding: string, maxBytes = Number.MAX_SAFE_INTEGER): Buffer {
+  /** A decompressor told to stop at `maxBytes` reports the same overflow this way; make it ours. */
+  const overflow = (err: unknown): boolean => err instanceof BodyTooLarge || (typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE')
+  const capped = (out: Buffer): Buffer => {
+    if (out.length > maxBytes) throw new BodyTooLarge(maxBytes)
+    return out
+  }
+  // `maxOutputLength` stops inside zlib instead of after the whole output is
+  // allocated: a small compressed body must not be able to balloon first
+  // (docs/adr/0042).
+  const options = Number.isFinite(maxBytes) ? { maxOutputLength: maxBytes } : undefined
+  const run = (fn: () => Buffer): Buffer => {
+    try {
+      return capped(fn())
+    } catch (err) {
+      if (overflow(err)) throw new BodyTooLarge(maxBytes)
+      throw err
+    }
+  }
   switch (coding) {
     case 'gzip':
     case 'x-gzip':
-      return zlib.gunzipSync(body)
+      return run(() => zlib.gunzipSync(body, options))
     case 'deflate':
       // "deflate" is meant to be zlib-wrapped; some clients send it raw
       try {
-        return zlib.inflateSync(body)
-      } catch {
-        return zlib.inflateRawSync(body)
+        return run(() => zlib.inflateSync(body, options))
+      } catch (err) {
+        // a body past its limit is not a body in the wrong wrapper: retrying it
+        // raw would decompress it twice
+        if (err instanceof BodyTooLarge) throw err
+        return run(() => zlib.inflateRawSync(body, options))
       }
     case 'br':
-      return zlib.brotliDecompressSync(body)
+      return run(() => zlib.brotliDecompressSync(body, options))
     case 'zstd': {
       const z = zlib as ZstdZlib
       if (typeof z.zstdDecompressSync !== 'function') throw new UnknownCoding(coding)
-      return z.zstdDecompressSync(body)
+      return run(() => z.zstdDecompressSync(body, options))
     }
     default:
       throw new UnknownCoding(coding)
   }
 }
 
-/** `body` with every coding in `codings` taken off, the last applied first. */
-export function decodeBody(body: Buffer, codings: readonly string[]): Buffer {
+/** `body` with every coding in `codings` taken off, the last applied first, and no step past `maxBytes`. */
+export function decodeBody(body: Buffer, codings: readonly string[], maxBytes = Number.MAX_SAFE_INTEGER): Buffer {
   let out = body
-  for (let i = codings.length - 1; i >= 0; i--) out = decodeOnce(out, codings[i] as string)
+  for (let i = codings.length - 1; i >= 0; i--) out = decodeOnce(out, codings[i] as string, maxBytes)
   return out
 }
 
@@ -558,6 +601,17 @@ function targetHost(opts: Options): { host: string; hostname: string } | undefin
   }
 }
 
+/** The host a CONNECT tunnel asks for, which lives in `path` rather than in the origin (the proxy). */
+function connectTarget(opts: Options): { host: string; hostname: string } | undefined {
+  if (String(opts.method).toUpperCase() !== 'CONNECT') return undefined
+  const raw = String(opts.path ?? '').trim().toLowerCase()
+  const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(raw) ?? /^([^:/]+)(?::(\d+))?$/.exec(raw)
+  if (m === null) return undefined
+  const hostname = m[1] as string
+  const port = m[2]
+  return { host: port === undefined ? hostname : `${hostname}:${port}`, hostname }
+}
+
 /** Headers a session id may come in (oc2dsh sends x-opencode-session). */
 const SESSION_HEADERS = ['x-opencode-session', 'x-session-id', 'session_id']
 
@@ -648,6 +702,7 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #engine: RedactionEngine
   readonly #excludeHosts: readonly string[]
   readonly #skip: (() => boolean) | undefined
+  readonly #egress: EgressOptions | undefined
   readonly #logger: GatewayLogger | undefined
   #layers: Layer[]
   readonly #fallback: Dispatcher
@@ -659,6 +714,8 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #warnedTunnels = new Set<string>()
   /** Providers whose unmasked requests were reported: once each, however many requests (docs/adr/0034). */
   readonly #warnedProviders = new Set<string>()
+  /** Egress hosts a body that is not JSON was let through to: each said once (docs/adr/0042). */
+  readonly #warnedEgress = new Set<string>()
   /** Set once the gateway is disposed: every request that still reaches it (through a layer that holds it) passes through. */
   bypass = false
   readonly [kGateway] = true
@@ -672,6 +729,7 @@ export class MaskingDispatcher extends Dispatcher {
     this.#engine = engine
     this.#excludeHosts = options.excludeHosts ?? []
     this.#skip = options.skip
+    this.#egress = options.egress
     // a logger that throws must not keep a failed request from failing
     this.#logger = options.logger && quiet(options.logger)
   }
@@ -786,6 +844,23 @@ export class MaskingDispatcher extends Dispatcher {
       return next.dispatch({ ...opts, [kHop]: next } as Options, handler)
     }
     if (!this.bypass) this.heal?.()
+    // A one-way request to a store is decided before any model bypass: a
+    // session or provider switch must never hand a memory service content the
+    // user asked this gateway to mask (docs/adr/0042).
+    const egress = this.bypass ? undefined : this.#egressOf(opts)
+    if (egress !== undefined) {
+      if (isTunnel(opts)) {
+        // the bytes after an upgrade never reach the gateway, and a store is
+        // not a transport this gateway may leave a body to unmasked
+        this.#logger?.warn(`dsh-privacy-gateway: a ${tunnelName(opts)} connection to egress host ${egress.host} was refused: its messages cannot be masked`)
+        failRequest(wrapHandler(handler), new PrivacyGatewayError('a WebSocket or other upgraded connection to an egress host cannot be masked, it was not opened', undefined, EGRESS_CODE))
+        return true
+      }
+      if (this.#egressCarries(opts)) {
+        void this.#interceptEgress(opts, wrapHandler(handler), egress.host)
+        return true
+      }
+    }
     // An explicit bypass comes first, then the call: a tunnel is refused only where masking would
     // apply and a model call opened it. This order is the rule, not an optimisation — /privacy off
     // or a session with masking off must let a model call's tunnel by too (docs/adr/0032).
@@ -842,6 +917,125 @@ export class MaskingDispatcher extends Dispatcher {
       return
     }
     return Promise.resolve()
+  }
+
+  /** The egress host `opts` leaves for, when the one-way path covers it and is on (docs/adr/0042). */
+  #egressOf(opts: Options): { host: string } | undefined {
+    const egress = this.#egress
+    if (egress === undefined || !egress.active()) return undefined
+    const hosts = egress.hosts()
+    if (hosts.length === 0) return undefined
+    // A CONNECT names its target in `path`; the origin is the proxy, and
+    // matching that would let a tunnel past the store (docs/adr/0042).
+    const target = connectTarget(opts) ?? targetHost(opts)
+    if (target === undefined) return undefined
+    return hosts.includes(target.host) || hosts.includes(target.hostname) ? { host: target.host } : undefined
+  }
+
+  /** Whether `opts` carries a body an egress host would receive; a method without one carries nothing out. */
+  #egressCarries(opts: Options): boolean {
+    if (opts.body == null) return false
+    const method = String(opts.method ?? 'GET').toUpperCase()
+    return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
+  }
+
+  /**
+   * A body that could not be read as JSON or UTF-8 reached an egress host:
+   * `block` keeps it here, `pass` sends it as it is and says so once for that
+   * host (docs/adr/0042). Masking nothing and sending it unmasked silently is
+   * the one outcome this path does not have.
+   */
+  #egressUnreadable(opts: Options, buffered: BufferedRequest, host: string, why: string, plain: Buffer, decoded: boolean): void {
+    const egress = this.#egress
+    const handler = buffered.handler
+    if (egress !== undefined && egress.nonJson() === 'pass') {
+      if (!this.#warnedEgress.has(host)) {
+        if (this.#warnedEgress.size >= 32) this.#warnedEgress.clear()
+        this.#warnedEgress.add(host)
+        this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is ${why} and went out unmasked (egressNonJson: pass)`)
+      }
+      const next = this.downstream()
+      const set: Record<string, string | null> = { 'content-length': String(plain.length) }
+      if (decoded) set['content-encoding'] = null
+      // bridged: the original handler already saw this request start on the
+      // buffering controller, and a second start would confuse its client
+      next.dispatch({ ...opts, body: plain, headers: editHeaders(opts.headers, set), [kHop]: next } as Options, buffered.bridge(handler))
+      return
+    }
+    this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is ${why}, request not sent`)
+    failRequest(handler, new PrivacyGatewayError(`an egress body that is ${why} is not sent`, undefined, EGRESS_CODE))
+  }
+
+  /**
+   * Reads, masks and sends one egress request (docs/adr/0042). The body is
+   * buffered only up to the configured size, and the reply is passed on as it
+   * comes: nothing here is ever restored, because what went out is a marker the
+   * restorer does not know. Whatever fails before dispatch fails the request
+   * instead, and no error or log line quotes the body.
+   */
+  async #interceptEgress(opts: Options, handler: Handler, host: string): Promise<void> {
+    const limit = Math.max(1, Math.floor(this.#egress?.maxBytes() ?? 8 * 1024 * 1024))
+    const buffered = new BufferedRequest(handler, opts.body)
+    handler = buffered.handler
+    const codings = codingsOf(headerValue(opts.headers, 'content-encoding'))
+    let raw: Buffer
+    let plain: Buffer | undefined
+    let text: string | undefined
+    try {
+      raw = await buffered.read(limit)
+      if (buffered.controller.aborted) return
+      plain = codings.length > 0 ? decodeBody(raw, codings, limit) : raw
+      try {
+        text = utf8.decode(plain)
+      } catch {
+        text = undefined
+      }
+    } catch (err) {
+      const tooBig = err instanceof BodyTooLarge
+      if (tooBig) {
+        this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is past the ${limit}-byte limit, request not sent`)
+        failRequest(handler, new PrivacyGatewayError(`an egress body is past the ${limit}-byte limit, request not sent`, undefined, EGRESS_CODE))
+        return
+      }
+      // the caller's own body stream failed: its error goes back to it, and nothing is sent
+      failRequest(handler, err instanceof Error ? err : new Error(String(err)))
+      return
+    }
+    if (text === undefined) {
+      this.#egressUnreadable(opts, buffered, host, 'not UTF-8', plain, codings.length > 0)
+      return
+    }
+    const mask = this.#engine.maskEgress
+    if (mask === undefined) {
+      // no engine half knows how to mask this: an unmasked body is the one
+      // outcome the path does not have, whatever egressNonJson says
+      this.#logger?.warn(`dsh-privacy-gateway: egress masking is unavailable to ${host}, request not sent`)
+      failRequest(buffered.handler, new PrivacyGatewayError('egress masking is unavailable, request not sent', undefined, EGRESS_CODE))
+      return
+    }
+    let result
+    try {
+      result = mask.call(this.#engine, text, requestInfo(opts))
+    } catch (err) {
+      this.#logger?.warn(`dsh-privacy-gateway: egress masking failed (${errorName(err)}), request not sent`)
+      failRequest(handler, new PrivacyGatewayError('egress masking failed, request not sent', undefined, EGRESS_CODE))
+      return
+    }
+    if (result === null) {
+      this.#egressUnreadable(opts, buffered, host, 'not JSON', plain, codings.length > 0)
+      return
+    }
+    const changed = result.text !== text
+    // a body this gateway decoded goes on as the text it holds, as on the model path
+    const body = changed || codings.length > 0 ? Buffer.from(result.text, 'utf8') : (raw as Buffer)
+    const set: Record<string, string | null> = { 'content-length': String(body.length) }
+    if (codings.length > 0) set['content-encoding'] = null
+    const next = this.downstream()
+    try {
+      next.dispatch({ ...opts, body, headers: editHeaders(opts.headers, set), [kHop]: next } as Options, buffered.bridge(handler))
+    } catch (err) {
+      failRequest(handler, err instanceof Error ? err : new Error(String(err)))
+    }
   }
 
   /** Whether `opts` goes on as it is whatever it holds: skip says so (enabled off, an excluded provider, a session with masking off), or its host is in excludeHosts. */

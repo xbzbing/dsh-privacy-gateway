@@ -20,6 +20,15 @@ import { isWordChar } from './checks.ts'
 /** The namespace between the brackets: what tells a reader the text is a value the gateway took out. */
 export const NAMESPACE = 'DSH_REDACTED'
 
+/**
+ * The namespace of a value taken out of a request that leaves this machine for
+ * long-term storage (docs/adr/0042). It is deliberately a different namespace:
+ * the reply restorer only puts back what it remade itself under NAMESPACE, so a
+ * marker that reaches a memory store can never be turned back into the value
+ * later, not even after this gateway masked the same text again for a model.
+ */
+export const EGRESS_NAMESPACE = 'EGRESS_REDACTED'
+
 /** The brackets around a placeholder. */
 export const OPEN = '\u27E6'
 export const CLOSE = '\u27E7'
@@ -27,11 +36,15 @@ export const CLOSE = '\u27E7'
 /** The longest kind a placeholder names: the masker's own, and a user's rule. */
 export const MAX_KIND = 24
 
-/** The longest placeholder the masker writes: ⟦, the namespace, :, a kind, _, the 8 of the hash, ⟧. */
+/**
+ * The longest placeholder the model masker writes: ⟦, the namespace, :, a
+ * kind, _, the 8 of the hash, ⟧. The egress namespace is longer, but its
+ * markers never stream, so the tail a reply holds is bounded by this one.
+ */
 export const MAX_PLACEHOLDER = OPEN.length + NAMESPACE.length + 1 + MAX_KIND + 1 + 8 + CLOSE.length
 
 /** A body's pattern, as the masker writes it and as a model may write it back in another case. */
-const BODY_SOURCE = `${NAMESPACE}[ \\t]*:[ \\t]*([A-Za-z][A-Za-z0-9_]{0,${MAX_KIND - 1}})[ \\t]*_[ \\t]*([A-Za-z2-7]{8})`
+const BODY_SOURCE = `(${NAMESPACE}|${EGRESS_NAMESPACE})[ \\t]*:[ \\t]*([A-Za-z][A-Za-z0-9_]{0,${MAX_KIND - 1}})[ \\t]*_[ \\t]*([A-Za-z2-7]{8})`
 
 /** A body of one text: no `g`, so reading one leaves no place for the next read to start. */
 const BODY_ONE = new RegExp(BODY_SOURCE, 'i')
@@ -39,14 +52,19 @@ const BODY_ONE = new RegExp(BODY_SOURCE, 'i')
 /** A body in a scan: `g`, and its `lastIndex` is reset before each scan by `bodies`. */
 const BODY = new RegExp(BODY_SOURCE, 'gi')
 
-/** Where a placeholder may start: its opening bracket, or the namespace with no bracket. */
-const START = new RegExp(`${OPEN}|${NAMESPACE}`, 'gi')
+/** Where a placeholder may start: its opening bracket, or a namespace with no bracket. */
+const START = new RegExp(`${OPEN}|${NAMESPACE}|${EGRESS_NAMESPACE}`, 'gi')
+
+/** Either namespace, in any case, for the cheap "could this text hold one?" test. */
+const ANY_NAMESPACE = new RegExp(`${NAMESPACE}|${EGRESS_NAMESPACE}`, 'i')
 
 /** A placeholder found in a text. */
 export interface Found {
   /** Where it starts and ends, the brackets and the spaces inside them included. */
   start: number
   end: number
+  /** Which namespace wrote it: the model's own, or the one an egress request used. */
+  namespace: string
   kind: string
   hash: string
 }
@@ -56,14 +74,14 @@ export interface Found {
  * hash is the first 8 base32 characters of HMAC-SHA256(key, kind NUL value),
  * so the same value is the same placeholder every time (docs/adr/0002).
  */
-export function format(kind: string, hash: string): string {
-  return `${OPEN}${NAMESPACE}:${kind.toUpperCase()}_${hash.toLowerCase()}${CLOSE}`
+export function format(kind: string, hash: string, namespace: string = NAMESPACE): string {
+  return `${OPEN}${namespace}:${kind.toUpperCase()}_${hash.toLowerCase()}${CLOSE}`
 }
 
 /** The kind `p`, a placeholder, names; `''` where it names none. */
 export function kindOf(p: string): string {
   const m = BODY_ONE.exec(p)
-  return m ? (m[1] as string).toUpperCase() : ''
+  return m ? (m[2] as string).toUpperCase() : ''
 }
 
 /**
@@ -100,14 +118,17 @@ export function bodies(s: string): Found[] {
     const closed = before < s.length && s[before] === CLOSE
     if (closed) end = before + 1
     else if (end < s.length && isWordChar(s[end] as string)) continue
-    out.push({ start, end, kind: m[1] as string, hash: m[2] as string })
+    out.push({ start, end, namespace: (m[1] as string).toUpperCase(), kind: m[2] as string, hash: m[3] as string })
   }
   return out
 }
 
-/** Whether `s` holds what reads as a placeholder: the brackets, or the namespace in any case. */
+/** Whether `s` holds what reads as a placeholder: the brackets, or a namespace in any case. */
 export function hasPlaceholder(s: string): boolean {
-  return s.includes(OPEN) || s.toUpperCase().includes(NAMESPACE)
+  if (s.includes(OPEN)) return true
+  // a plain test rather than an upper-cased copy: this runs on every string of
+  // every request, and long tool output would be copied whole for it
+  return ANY_NAMESPACE.test(s)
 }
 
 /**
