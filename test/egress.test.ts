@@ -589,3 +589,32 @@ test('a coding this gateway cannot read fails with the egress code and is record
     await close()
   }
 })
+
+test('a body sent with a method without one is still masked', () => {
+  // fetch refuses GET with a body; a client that dispatches directly need not
+  let forwarded: string | undefined
+  const downstream = new (class extends Dispatcher {
+    override dispatch(opts: { body?: unknown }): boolean {
+      forwarded = typeof opts.body === 'string' ? opts.body : Buffer.isBuffer(opts.body) ? opts.body.toString('utf8') : String(opts.body)
+      return true
+    }
+  })()
+  const gateway = new MaskingDispatcher(downstream, new PrivacyEngine(randomBytes(32), defaults), {
+    egress: { hosts: () => ['memory.example'], active: () => true, maxBytes: () => 1024, nonJson: () => 'block' },
+  })
+  return new Promise<void>((resolve, reject) => {
+    gateway.dispatch({ method: 'GET', origin: 'http://memory.example', path: '/search', body: JSON.stringify({ query: KEY }), headers: {} } as never, {
+      onRequestStart() {}, onResponseStart() {}, onResponseData() {}, onResponseEnd() { resolve() }, onResponseError() {},
+    } as never)
+    setTimeout(() => {
+      try {
+        assert.ok(forwarded !== undefined, 'the request was not sent')
+        assert.ok(!forwarded.includes(KEY), 'a GET body carried the key through')
+        assert.match(forwarded, EGRESS_MARK)
+        resolve()
+      } catch (err) {
+        reject(err as Error)
+      }
+    }, 30)
+  })
+})

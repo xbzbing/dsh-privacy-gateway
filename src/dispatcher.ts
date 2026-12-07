@@ -940,11 +940,14 @@ export class MaskingDispatcher extends Dispatcher {
     return hosts.includes(target.host) || hosts.includes(target.hostname) ? { host: target.host } : undefined
   }
 
-  /** Whether `opts` carries a body an egress host would receive; a method without one carries nothing out. */
+  /**
+   * Whether `opts` carries a body an egress host would receive. The method is
+   * not consulted: a client that sends a body with `GET` still sends its
+   * content to the store, and a body that is not there carries nothing out
+   * either way (docs/adr/0042).
+   */
   #egressCarries(opts: Options): boolean {
-    if (opts.body == null) return false
-    const method = String(opts.method ?? 'GET').toUpperCase()
-    return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
+    return opts.body != null
   }
 
   /**
