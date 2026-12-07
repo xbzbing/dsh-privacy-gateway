@@ -131,6 +131,11 @@ test('an egress marker can never be put back, not even once the value is known a
   assert.equal(restorer.restoreText(own), KEY)
   // the model masker leaves an egress marker alone too: it is already a marker
   assert.equal(model.maskText(marker).text, marker)
+  // the two namespaces never share a head: editing a stored marker to the model
+  // namespace names nothing the table holds (docs/adr/0042)
+  const renamed = marker.replace('EGRESS_REDACTED', 'DSH_REDACTED')
+  assert.notEqual(renamed, own)
+  assert.equal(restorer.restoreText(renamed), renamed)
 })
 
 test('the engine records an egress request by target and never by value', () => {

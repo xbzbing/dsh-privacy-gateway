@@ -329,11 +329,12 @@ export class Restorer {
       const a = view ? (view.at[f.start] as number) : f.start
       const z = view ? (view.at[f.end] as number) : f.end
       if (a < last) continue
-      // An egress marker has the same kind and hash as the model placeholder of
-      // the same value, but it was written for a one-way request: putting the
-      // value back would undo exactly what it promised (docs/adr/0042).
+      // An egress marker was written for a one-way request: putting a value back
+      // would undo exactly what it promised. Its head is derived from the model
+      // one, so a marker whose namespace was edited to this one still names a
+      // head the table does not hold (docs/adr/0042).
       if (f.namespace !== NAMESPACE) continue
-      const p = format(f.kind, f.hash)
+      const p = format(f.kind, f.hash, NAMESPACE)
       const v = this.#table.get(p)
       if (v === undefined) {
         // only a placeholder written exactly as the masker writes one counts:

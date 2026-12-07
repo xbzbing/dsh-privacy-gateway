@@ -2,9 +2,9 @@ import { cookieSpans, type CookieOptions } from './cookie.ts'
 import { decodedView, hint, inRaw, inStrings, lowerASCII, ruleSpans, SentMemo, wordSpans, type DecodedView } from './find.ts'
 import { noIDs, noNumbers, PERSONAL_KINDS, type Finder, type Found } from './ids.ts'
 import { multilineSpans } from './multiline.ts'
-import { tagOf } from './key.ts'
+import { egressTagFrom, egressTagOf, tagOf } from './key.ts'
 import type { KnownSpan, ValueTable } from './known.ts'
-import { bodies, EGRESS_NAMESPACE, hasPlaceholder } from './placeholder.ts'
+import { bodies, hasPlaceholder, NAMESPACE } from './placeholder.ts'
 import { rules } from './rules.ts'
 import { CRYPTO_BUDGET, MAX_KEYPAIR_TEXT, cryptoSpans, publicWalletHex, type CryptoBudget } from './crypto.ts'
 import { mnemonicSpans } from './mnemonic.ts'
@@ -331,7 +331,7 @@ export class Masker {
     // hash, but no table keeps the value, and the restorer does not know the
     // namespace (docs/adr/0042).
     if (this.#options.egress) {
-      const id = tagOf(this.#key, kind, value, EGRESS_NAMESPACE)
+      const id = egressTagOf(this.#key, kind, value)
       return { text: id, id }
     }
     if (this.#options.shape) {
@@ -341,6 +341,26 @@ export class Masker {
     }
     const p = preview ? tagOf(this.#key, kind, value) : this.placeholder(kind, value)
     return { text: p, id: p }
+  }
+
+  /**
+   * `text` with every model placeholder in it rewritten as the egress marker of
+   * the same value (docs/adr/0042). The head is derived again, so the stored
+   * marker names nothing this gateway can put a value back from, even for a
+   * value it masked for a model a moment earlier.
+   */
+  adoptEgress(text: string): string {
+    const found = bodies(text)
+    if (found.length === 0) return text
+    let out = text
+    // from the end: a replacement changes this span only, so the spans before it
+    // keep their offsets whatever the two namespaces' lengths are
+    for (let i = found.length - 1; i >= 0; i--) {
+      const f = found[i] as { start: number; end: number; namespace: string; kind: string; hash: string }
+      if (f.namespace !== NAMESPACE) continue
+      out = `${out.slice(0, f.start)}${egressTagFrom(this.#key, f.kind, f.hash)}${out.slice(f.end)}`
+    }
+    return out
   }
 
   #covers = (kind: string): boolean => {

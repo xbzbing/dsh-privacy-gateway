@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 
 import { versionValue } from '../src/redact/checks.ts'
 import { ValueTable } from '../src/redact/known.ts'
-import { format } from '../src/redact/placeholder.ts'
+import { format, NAMESPACE } from '../src/redact/placeholder.ts'
 import { Masker } from '../src/redact/mask.ts'
 import { Restorer } from '../src/redact/restore.ts'
 
@@ -71,7 +71,7 @@ test('a full table fills and matches in linear time, even when every value share
   const table = new ValueTable(4999)
   const values = Array.from({ length: 4999 }, (_, i) => `sk-proj-${i.toString(36).padStart(5, '0')}${'aB3xY9'.repeat(4)}`)
   const fill = ms(() => {
-    for (let i = 0; i < values.length; i++) table.put(format('API_KEY', hash8(i)), 'API_KEY', values[i] as string)
+    for (let i = 0; i < values.length; i++) table.put(format('API_KEY', hash8(i), NAMESPACE), 'API_KEY', values[i] as string)
   })
   assert.equal(table.size, 4999)
   assert.ok(fill < 200, `fill took ${fill} ms`)

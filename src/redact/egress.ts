@@ -1,6 +1,5 @@
 import { walkJSON } from './json.ts'
 import { Masker, placeOf, type Hit, type MaskResult } from './mask.ts'
-import { bodies, EGRESS_NAMESPACE, NAMESPACE } from './placeholder.ts'
 
 /**
  * A request body on its way to a store this machine does not own (docs/adr/0042).
@@ -56,26 +55,6 @@ export function keepsProtocolValue(key: string, value: string): boolean {
 }
 
 /**
- * `text` with every marker the model path wrote moved into the egress
- * namespace: the kind and hash stay, so two places still say they held the
- * same value, but the reply restorer no longer matches it (docs/adr/0042).
- */
-export function adoptEgressNamespace(text: string): string {
-  const found = bodies(text).filter((f) => f.namespace === NAMESPACE)
-  if (found.length === 0) return text
-  let out = text
-  // from the end: an earlier replacement then leaves this one's offsets alone.
-  for (let i = found.length - 1; i >= 0; i--) {
-    const f = found[i] as { start: number; end: number }
-    const span = out.slice(f.start, f.end)
-    const at = span.toUpperCase().indexOf(NAMESPACE)
-    if (at < 0) continue
-    out = `${out.slice(0, f.start + at)}${EGRESS_NAMESPACE}${out.slice(f.start + at + NAMESPACE.length)}`
-  }
-  return out
-}
-
-/**
  * Masks one whole egress body: every string value and every key, byte for byte
  * elsewhere, and `null` when `body` is not one JSON value (the caller decides
  * what a body it cannot read may do).
@@ -103,7 +82,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
         // A model placeholder inside a protocol slot or a key is renamed before
         // anything else: leaving it would let the reply restorer put its value
         // back later (docs/adr/0042).
-        const adopted = adoptEgressNamespace(value)
+        const adopted = masker.adoptEgress(value)
         if (keepsProtocolValue(key, adopted)) return adopted
         // the record names the place by its masked keys: a value written as a
         // key must not come back through the path a record keeps (docs/adr/0008)
@@ -114,7 +93,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
         return r.text
       },
       (path, shown, name, segments) => {
-        const adopted = adoptEgressNamespace(name)
+        const adopted = masker.adoptEgress(name)
         const r = masker.maskKey(adopted, route)
         // a key nothing masks still has to go as the adopted text: a model
         // placeholder left in it would stay restorable (docs/adr/0042)

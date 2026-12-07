@@ -72,9 +72,11 @@ export interface Found {
 /**
  * The placeholder of `kind` with `hash`, whatever case it is given in. The
  * hash is the first 8 base32 characters of HMAC-SHA256(key, kind NUL value),
- * so the same value is the same placeholder every time (docs/adr/0002).
+ * so the same value is the same placeholder every time (docs/adr/0002). The
+ * namespace is not optional: the two of them are the whole difference between
+ * a placeholder a reply may put back and one it may not (docs/adr/0042).
  */
-export function format(kind: string, hash: string, namespace: string = NAMESPACE): string {
+export function format(kind: string, hash: string, namespace: string): string {
   return `${OPEN}${namespace}:${kind.toUpperCase()}_${hash.toLowerCase()}${CLOSE}`
 }
 

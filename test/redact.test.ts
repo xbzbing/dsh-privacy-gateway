@@ -7,7 +7,7 @@ import { join } from 'node:path'
 
 import { loadKey, tagOf } from '../src/redact/key.ts'
 import { ValueTable } from '../src/redact/known.ts'
-import { bodies, format } from '../src/redact/placeholder.ts'
+import { bodies, format, NAMESPACE } from '../src/redact/placeholder.ts'
 import { Masker, type MaskOptions } from '../src/redact/mask.ts'
 import { newTally, Restorer } from '../src/redact/restore.ts'
 import { notASlug } from '../src/redact/rules.ts'
@@ -213,7 +213,7 @@ test('the stream restorer restores data lines split across chunks and passes the
 test('the value table drops its oldest half when full', () => {
   const table = new ValueTable(100)
   // real placeholders: as it rebuilds, the table reads each key's kind again (ADR-0037)
-  const key = (i: number): string => format('K', hash8(i))
+  const key = (i: number): string => format('K', hash8(i), NAMESPACE)
   for (let i = 0; i < 100; i++) table.put(key(i), 'K', `v${i}`)
   table.put(key(100), 'K', 'new')
   assert.equal(table.size, 51)
