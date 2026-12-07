@@ -141,6 +141,11 @@ export class ValueTable {
     return this.#shapes.size
   }
 
+  /** The kind the made-up key `shape` stands for, where it is one. */
+  shapeKind(shape: string): string | undefined {
+    return this.#shapes.get(shape)
+  }
+
   /** Where s has a made-up key, left to right, none overlapping. */
   shapeSpans(s: string): ShapeSpan[] {
     if (this.#shapes.size === 0 || s.length < MIN_KNOWN) return []

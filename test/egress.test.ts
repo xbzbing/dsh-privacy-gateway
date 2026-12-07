@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomBytes } from 'node:crypto'
+import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { deflateSync, gzipSync } from 'node:zlib'
@@ -19,6 +19,13 @@ const KEY = 'sk-' + 'proj-EgressABCDEFGH1234ijklMNOP56'
 const PASSWORD = 'hunter2hunter2qwerty'
 const EGRESS_MARK = /⟦EGRESS_REDACTED:/
 const DSH_MARK = /⟦DSH_REDACTED:/
+
+/** A real ed25519 keypair as the 64 numbers a wallet export holds. */
+const SEED = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1))
+const KEYPAIR = ((): number[] => {
+  const priv = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), SEED]), type: 'pkcs8', format: 'der' })
+  return [...SEED, ...createPublicKey(priv).export({ format: 'der', type: 'spki' }).subarray(-32)]
+})()
 
 const masker = () => new Masker(randomBytes(32), new ValueTable(200), {
   secrets: true,
@@ -89,6 +96,52 @@ test('the protocol slots are exact, so a credential id is not one', () => {
   assert.equal(keepsProtocolValue('credential_id', KEY), false)
   assert.equal(keepsProtocolValue('type', KEY), false)
   assert.equal(keepsProtocolValue('role', '超级管理员'), false)
+})
+
+test('a value a finder knows outranks a protocol slot, whatever slot it landed in', () => {
+  // a JWT reads as an identifier, so the id slot alone would keep it
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
+  const out = maskEgressJSON(masker(), JSON.stringify({ id: jwt, target_uri: `https://store.example/v1?access_token=${KEY}` }))
+  assert.ok(out)
+  assert.ok(out.n >= 2)
+  assert.ok(!out.text.includes(jwt))
+  assert.ok(!out.text.includes(KEY))
+  // the protocol's own values still go as they are
+  const kept = maskEgressJSON(masker(), JSON.stringify({ role: 'user', type: 'text', id: 'session_1', target_uri: 'viking://~/memories' }))
+  assert.ok(kept)
+  assert.equal(kept.n, 0)
+  assert.equal(JSON.parse(kept.text).target_uri, 'viking://~/memories')
+})
+
+test('a value the table already knows is masked even under a protocol key', () => {
+  const table = new ValueTable(200)
+  const key = randomBytes(32)
+  const options = { secrets: true, protectTools: false, protectEnvBlock: false }
+  const model = new Masker(key, table, options)
+  assert.ok(model.maskText(`password=${PASSWORD}`).n > 0)
+  const out = maskEgressJSON(new Masker(key, table, { ...options, egress: true }), JSON.stringify({ role: PASSWORD, message_kind: PASSWORD }))
+  assert.ok(out)
+  assert.ok(out.n >= 2)
+  assert.ok(!out.text.includes(PASSWORD))
+})
+
+test('a verified keypair written as numbers is refused, as on the model path', () => {
+  const body = JSON.stringify({ role: 'user', parts: [{ type: 'tool', tool_output: { keypair: KEYPAIR } }] })
+  assert.throws(() => maskEgressJSON(masker(), body), /private key arrays/)
+})
+
+test('a made-up key in an egress body is masked, not copied to the store', () => {
+  const key = randomBytes(32)
+  const table = new ValueTable(200)
+  const options = { secrets: true, protectTools: false, protectEnvBlock: false }
+  const pseudo = new Masker(key, table, { ...options, shape: true }).maskText(KEY).text
+  assert.ok(pseudo !== KEY && table.shapes > 0)
+  const out = maskEgressJSON(new Masker(key, table, { ...options, egress: true }), JSON.stringify({ query: `earlier ${pseudo}` }))
+  assert.ok(out)
+  assert.ok(!out.text.includes(pseudo), 'the store got the made-up key')
+  assert.match(out.text, EGRESS_MARK)
+  // and what it did get is not something this process puts a value back from
+  assert.ok(!new Restorer(table).restoreText(out.text).includes(KEY))
 })
 
 test('a model placeholder already in the text moves to the egress namespace', () => {

@@ -159,6 +159,15 @@ function canonicalKeypairValue(value: unknown, room: CryptoBudget): string | und
 }
 
 /**
+ * Whether one bare JSON array is a verified keypair, which has no string form a
+ * store could use: the model path refuses such a body, and so does egress
+ * (docs/adr/0041, 0042). The budget is per call, as each body gets its own.
+ */
+export function isVerifiedKeypair(raw: string, info: ArrayInfo): boolean {
+  return canonicalKeypair(raw, info, { left: CRYPTO_BUDGET }) !== undefined
+}
+
+/**
  * A chat (`messages`), Responses (`input`), Gemini and Vertex (`contents`) or
  * a completion (`prompt`, and `input` as one string) request: the shapes this
  * gateway rewrites.
@@ -516,8 +525,19 @@ export class Masker {
       const seen = bodies(view.text)
       if (seen.length > 0) fixed.push(...inRaw(raw, view, seen.map((b) => ({ ...b, by: 'known' as const }))))
     } else if (hasPlaceholder(raw)) fixed.push(...bodies(raw))
-    // nor inside a made-up key already there: one that came back unrestored is not a key of its own
-    if (this.#table.shapes > 0) fixed.push(...this.#table.shapeSpans(raw))
+    // Nor inside a made-up key already there: one that came back unrestored is
+    // not a key of its own. An egress body may not carry one either — the value
+    // table would put the real value back from it, and the model path's shape
+    // exemption is not one a store inherits — so there a made-up key is masked
+    // like the value it stands for (docs/adr/0042).
+    if (this.#table.shapes > 0) {
+      if (this.#options.egress) {
+        for (const sp of this.#table.shapeSpans(raw)) {
+          const kind = this.#table.shapeKind(sp.shape)
+          if (kind !== undefined) found.push({ start: sp.start, end: sp.end, kind, by: 'known' })
+        }
+      } else fixed.push(...this.#table.shapeSpans(raw))
+    }
     if (fixed.length > 0) found = found.filter((f) => !fixed.some((r) => overlaps(f, r)))
     // Keep exact raw forms bounded like PEM values; pathological formatting must not fill the value or audit tables.
     if (found.some((f) => byStart.get(f.start)?.end === f.end &&

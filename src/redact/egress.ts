@@ -1,5 +1,5 @@
 import { walkJSON } from './json.ts'
-import { Masker, placeOf, type Hit, type MaskResult } from './mask.ts'
+import { isVerifiedKeypair, Masker, placeOf, PrivateArrayTypeError, type Hit, type MaskResult } from './mask.ts'
 
 /**
  * A request body on its way to a store this machine does not own (docs/adr/0042).
@@ -79,17 +79,21 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
     out = walkJSON(
       body,
       (path, shown, key, value, segments) => {
-        // A model placeholder inside a protocol slot or a key is renamed before
-        // anything else: leaving it would let the reply restorer put its value
-        // back later (docs/adr/0042).
+        // A model placeholder inside a protocol slot or a key is renamed first:
+        // leaving it would let the reply restorer put its value back later
+        // (docs/adr/0042).
         const adopted = masker.adoptEgress(value)
-        if (keepsProtocolValue(key, adopted)) return adopted
         // the record names the place by its masked keys: a value written as a
         // key must not come back through the path a record keeps (docs/adr/0008)
         const at = { ...placeOf(doc, path, segments), path: shown }
         const r = masker.maskText(adopted, false, [], at)
         n += r.n
         hits.push(...r.hits)
+        // A protocol slot keeps its value only where the gateway has nothing to
+        // say about it. A finder hit or a known value outranks the shape rule,
+        // which is what keeps a credential out of a slot the store calls an id,
+        // a status or a URI (docs/adr/0042).
+        if (r.n === 0 && keepsProtocolValue(key, adopted)) return adopted
         return r.text
       },
       (path, shown, name, segments) => {
@@ -103,7 +107,16 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
         for (const h of r.hits) hits.push({ ...h, at })
         return { text: r.text, shown: r.shown }
       },
-      { rejectDuplicateKeys: true },
+      {
+        rejectDuplicateKeys: true,
+        // A verified keypair written as bare numbers cannot be replaced without
+        // changing the array into a string, and a store has no use for one: the
+        // request is not sent, as on the model path (docs/adr/0041, 0042).
+        arrayFn: (_path, _shown, _key, raw, _segments, info) => {
+          if (!isVerifiedKeypair(raw, info)) return
+          throw new PrivateArrayTypeError()
+        },
+      },
     )
   } catch (err) {
     // `walkJSON` parses what `JSON.parse` accepted above: a walk that still
