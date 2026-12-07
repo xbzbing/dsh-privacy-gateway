@@ -32,21 +32,25 @@ export interface GatewayLogger {
   warn(...args: unknown[]): void
 }
 
+/** The egress path as one request reads it: one snapshot, so a body cannot be checked against two different settings. */
+export interface EgressSnapshot {
+  /** Whether the path is on at all: the master switch and `/privacy off`, never a session or provider bypass. */
+  active: boolean
+  /** Lower-case `host` or `host:port` entries whose bodies are masked one-way. */
+  hosts: readonly string[]
+  /** The most bytes one egress body may hold, while read and after decoding. */
+  maxBytes: number
+  /** What a body that is not one JSON value does. */
+  nonJson: 'block' | 'pass'
+}
+
 /**
- * The one-way path to a store this machine does not own (docs/adr/0042): the
- * hosts it covers, whether it is on, how large a body it reads and what a body
- * that is not JSON may do. Read on every request, because the configuration
- * page edits them without remounting the gateway.
+ * The one-way path to a store this machine does not own (docs/adr/0042). The
+ * configuration page edits its fields without remounting the gateway, so it is
+ * read once per request: one snapshot, not one read per field.
  */
 export interface EgressOptions {
-  /** Lower-case `host` or `host:port` entries whose bodies are masked one-way. */
-  hosts: () => readonly string[]
-  /** Whether the gateway as a whole is on; a session or provider bypass never applies here. */
-  active: () => boolean
-  /** The most bytes one egress body may hold, while read and after decoding (cordis config; a change remounts). */
-  maxBytes: () => number
-  /** What a body that is not one JSON value does. */
-  nonJson: () => 'block' | 'pass'
+  snapshot: () => EgressSnapshot
 }
 
 /** `logger` with whatever its `warn` throws dropped. */
@@ -865,7 +869,7 @@ export class MaskingDispatcher extends Dispatcher {
         return true
       }
       if (this.#egressCarries(opts)) {
-        void this.#interceptEgress(opts, wrapHandler(handler), egress.host)
+        void this.#interceptEgress(opts, wrapHandler(handler), egress.host, egress.rules)
         return true
       }
     }
@@ -928,16 +932,16 @@ export class MaskingDispatcher extends Dispatcher {
   }
 
   /** The egress host `opts` leaves for, when the one-way path covers it and is on (docs/adr/0042). */
-  #egressOf(opts: Options): { host: string } | undefined {
-    const egress = this.#egress
-    if (egress === undefined || !egress.active()) return undefined
-    const hosts = egress.hosts()
+  #egressOf(opts: Options): { host: string; rules: EgressSnapshot } | undefined {
+    const rules = this.#egress?.snapshot()
+    if (rules === undefined || !rules.active) return undefined
+    const hosts = rules.hosts
     if (hosts.length === 0) return undefined
     // A CONNECT names its target in `path`; the origin is the proxy, and
     // matching that would let a tunnel past the store (docs/adr/0042).
     const target = connectTarget(opts) ?? targetHost(opts)
     if (target === undefined) return undefined
-    return hosts.includes(target.host) || hosts.includes(target.hostname) ? { host: target.host } : undefined
+    return hosts.includes(target.host) || hosts.includes(target.hostname) ? { host: target.host, rules } : undefined
   }
 
   /**
@@ -985,8 +989,8 @@ export class MaskingDispatcher extends Dispatcher {
    * host (docs/adr/0042). Masking nothing and sending it unmasked silently is
    * the one outcome this path does not have.
    */
-  #egressUnreadable(opts: Options, buffered: BufferedRequest, host: string, why: string, raw: Buffer): void {
-    if (this.#egress?.nonJson() !== 'pass') {
+  #egressUnreadable(opts: Options, buffered: BufferedRequest, host: string, why: string, raw: Buffer, rules: EgressSnapshot): void {
+    if (rules.nonJson !== 'pass') {
       this.#egressReject(buffered.handler, host, why)
       return
     }
@@ -1007,8 +1011,8 @@ export class MaskingDispatcher extends Dispatcher {
    * restorer does not know. Whatever fails before dispatch fails the request
    * instead, and no error or log line quotes the body.
    */
-  async #interceptEgress(opts: Options, handler: Handler, host: string): Promise<void> {
-    const limit = Math.max(1, Math.floor(this.#egress?.maxBytes() ?? 8 * 1024 * 1024))
+  async #interceptEgress(opts: Options, handler: Handler, host: string, rules: EgressSnapshot): Promise<void> {
+    const limit = Math.max(1, Math.floor(rules.maxBytes))
     const buffered = new BufferedRequest(handler, opts.body)
     handler = buffered.handler
     const codings = codingsOf(headerValue(opts.headers, 'content-encoding'))
@@ -1035,7 +1039,7 @@ export class MaskingDispatcher extends Dispatcher {
     try {
       text = utf8.decode(plain)
     } catch {
-      this.#egressUnreadable(opts, buffered, host, 'not UTF-8', raw)
+      this.#egressUnreadable(opts, buffered, host, 'not UTF-8', raw, rules)
       return
     }
     const mask = this.#engine.maskEgress
@@ -1055,7 +1059,7 @@ export class MaskingDispatcher extends Dispatcher {
       return
     }
     if (result === null) {
-      this.#egressUnreadable(opts, buffered, host, 'not JSON', raw)
+      this.#egressUnreadable(opts, buffered, host, 'not JSON', raw, rules)
       return
     }
     const changed = result.text !== text

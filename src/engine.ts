@@ -54,11 +54,7 @@ export interface RedactionEngine {
 }
 
 /** A masked egress body: the text as it goes, how many places changed, and what changed them. */
-export interface EgressResult {
-  text: string
-  n: number
-  hits: readonly Hit[]
-}
+export type EgressResult = Pick<MaskResult, 'text' | 'n' | 'hits' | 'trueforms'>
 
 /** Where one structured string sits, and which protected region semantics apply to it. */
 export interface StructuredMaskMeta {

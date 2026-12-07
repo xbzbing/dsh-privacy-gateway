@@ -264,11 +264,13 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     gateway = installGateway(engine, {
       excludeHosts: cfg.excludeHosts,
       skip,
+      // one read of the configuration per request: the fields are live, and
+      // reading them one at a time would let a body be judged by two settings
       egress: {
-        hosts: () => current().egressHosts,
-        active: () => engine.active && current().enabled,
-        maxBytes: () => current().egressMaxBytes,
-        nonJson: () => current().egressNonJson,
+        snapshot: () => {
+          const c = current()
+          return { active: engine.active && c.enabled, hosts: c.egressHosts, maxBytes: c.egressMaxBytes, nonJson: c.egressNonJson }
+        },
       },
       logger: ctx.logger,
     })

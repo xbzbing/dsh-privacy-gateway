@@ -78,6 +78,9 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
     return null
   }
   const hits: Hit[] = []
+  // what was replaced, so a record's hints can be projected again without the
+  // value: the audit projection gets the same forms the model path gives it
+  const trueforms: Array<[string, string]> = []
   let n = 0
   let out: string | null
   try {
@@ -91,7 +94,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
         // the record names the place by its masked keys: a value written as a
         // key must not come back through the path a record keeps (docs/adr/0008)
         const at = { ...placeOf(doc, path, segments), path: shown }
-        const r = masker.maskText(adopted, false, [], at)
+        const r = masker.maskText(adopted, false, [], at, trueforms)
         n += r.n
         hits.push(...r.hits)
         // A protocol slot keeps its value only where the gateway has nothing to
@@ -103,7 +106,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
       },
       (path, shown, name, segments) => {
         const adopted = masker.adoptEgress(name)
-        const r = masker.maskKey(adopted, route)
+        const r = masker.maskKey(adopted, route, trueforms)
         // a key nothing masks still has to go as the adopted text: a model
         // placeholder left in it would stay restorable (docs/adr/0042)
         if (r.n === 0 && r.hits.length === 0) return adopted === name ? undefined : { text: adopted }
@@ -132,6 +135,6 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
   // JSON.parse accepted it, so a walk that finds no value is this walk's own
   // limit: the body is not one this gateway may certify as masked (docs/adr/0005)
   if (out === null) throw new Error('an egress body is one JSON value but could not be walked')
-  const result: MaskResult = { text: bom + out, n, hits }
+  const result: MaskResult = { text: bom + out, n, hits, ...(trueforms.length > 0 ? { trueforms } : {}) }
   return result
 }
