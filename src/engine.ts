@@ -46,6 +46,11 @@ export interface RedactionEngine {
    * fails, and the request is then not sent.
    */
   maskEgress?(body: string, info: RequestInfo): EgressResult | null
+  /**
+   * Records that a request bound for a store was kept here, without having been
+   * masked: the record names the host and nothing of the body (docs/adr/0042).
+   */
+  noteEgressRejected?(host: string): void
 }
 
 /** A masked egress body: the text as it goes, how many places changed, and what changed them. */
@@ -653,6 +658,27 @@ export class PrivacyEngine implements RedactionEngine {
       unmapped: 0,
     })
     return { text: r.text, n: r.n, hits }
+  }
+
+  /**
+   * A request bound for a store that this gateway kept here before masking it,
+   * or before it could read it at all (docs/adr/0042). The record names the
+   * host and the fact, never the body: a reader has to be able to tell a body
+   * that was refused from one that never existed.
+   */
+  noteEgressRejected(host: string): void {
+    const project = auditProjection(this.#egressAuditMasker, [...this.#auditForms, ...this.#table.trueforms()])
+    this.records.add({
+      time: new Date().toISOString(),
+      what: 'egress',
+      host: project(host) ?? '',
+      tookMs: 0,
+      n: 0,
+      values: [],
+      restored: 0,
+      unmapped: 0,
+      failed: true,
+    })
   }
 }
 

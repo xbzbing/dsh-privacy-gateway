@@ -70,6 +70,16 @@ function bytes(value: unknown): Buffer | undefined {
   return undefined
 }
 
+/** How many bytes `value` will take as a body, where that is known without reading it. */
+function knownSize(value: unknown): number | undefined {
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8')
+  if (value instanceof ArrayBuffer) return value.byteLength
+  if (ArrayBuffer.isView(value)) return value.byteLength
+  // a Blob's size is exact and free, including a File backed by the disk
+  if (value instanceof Blob) return value.size
+  return undefined
+}
+
 /** Owns cancellation while the entire body is collected, before any wire dispatch. */
 export class BufferedRequest {
   readonly controller = new RequestController()
@@ -156,6 +166,14 @@ export class BufferedRequest {
    */
   async read(maxBytes = Number.MAX_SAFE_INTEGER): Promise<Buffer> {
     if (this.controller.aborted) throw this.controller.reason
+    // A body whose size is known is refused before it is copied: a `File` on
+    // disk must not be read into memory only to find out it is too large
+    // (docs/adr/0042).
+    const known = knownSize(this.#body)
+    if (known !== undefined && known > maxBytes) {
+      this.#body = undefined
+      throw new BodyTooLarge(maxBytes)
+    }
     const direct = bytes(this.#body)
     if (direct !== undefined) {
       this.#body = undefined

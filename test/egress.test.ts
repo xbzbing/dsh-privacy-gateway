@@ -8,7 +8,7 @@ import { Dispatcher, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults, normalizeEgressHost, resolveConfig } from '../src/config.ts'
 import { canonicalHost } from '../src/egress/host.ts'
-import { BodyTooLarge } from '../src/transport/request.ts'
+import { BodyTooLarge, BufferedRequest } from '../src/transport/request.ts'
 import { MaskingDispatcher, decodeBody, installGateway } from '../src/dispatcher.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { keepsProtocolValue, maskEgressJSON } from '../src/redact/egress.ts'
@@ -78,6 +78,14 @@ test('a body with nothing to mask goes byte for byte, numbers included', () => {
   assert.ok(out)
   assert.equal(out.n, 0)
   assert.equal(out.text, body)
+})
+
+test('a byte order mark does not make a JSON body unreadable', () => {
+  const body = '\uFEFF' + JSON.stringify({ query: `token ${KEY}` })
+  const out = maskEgressJSON(masker(), body)
+  assert.ok(out)
+  assert.ok(out.text.startsWith('\uFEFF'))
+  assert.ok(!out.text.includes(KEY))
 })
 
 test('a secret used as a key and a secret under a business key are both masked', () => {
@@ -494,6 +502,87 @@ test('an engine that cannot mask egress never lets a body through, even with egr
       return true
     })
     assert.equal(seen.length, 0)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})
+
+test('a body whose size is known is refused without being read', async () => {
+  const blob = new Blob(['x'.repeat(4096)])
+  let read = false
+  Object.defineProperty(blob, 'arrayBuffer', { value: async () => { read = true; return new ArrayBuffer(0) } })
+  const buffered = new BufferedRequest({ onResponseError() {} } as never, blob)
+  await assert.rejects(buffered.read(1024), (err: unknown) => err instanceof BodyTooLarge)
+  assert.equal(read, false, 'a body past the limit must not be read first')
+})
+
+test('a downstream that throws fails the request instead of leaving it open', async () => {
+  const downstream = new (class extends Dispatcher {
+    override dispatch(): boolean {
+      throw new Error('downstream exploded')
+    }
+  })()
+  const gateway = new MaskingDispatcher(downstream, new PrivacyEngine(randomBytes(32), defaults), {
+    egress: { hosts: () => ['memory.example'], active: () => true, maxBytes: () => 1024, nonJson: () => 'pass' },
+  })
+  const errors: unknown[] = []
+  let rejections = 0
+  const onRejection = (): void => { rejections++ }
+  process.on('unhandledRejection', onRejection)
+  try {
+    gateway.dispatch({ method: 'POST', origin: 'http://memory.example', path: '/x', body: 'role=user', headers: {} } as never, {
+      onRequestStart() {}, onResponseStart() {}, onResponseData() {}, onResponseEnd() {},
+      onResponseError(_c: unknown, err: unknown) { errors.push(err) },
+    } as never)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  } finally {
+    process.off('unhandledRejection', onRejection)
+  }
+  assert.equal(errors.length, 1)
+  assert.equal(rejections, 0, 'a failure must reach the caller, not the process')
+})
+
+test('an empty body carries nothing and goes as it is', async () => {
+  const { seen, base, close } = await origin()
+  const port = new URL(base).port
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+    checkIntervalMs: 0,
+    egress: { hosts: () => [`127.0.0.1:${port}`], active: () => true, maxBytes: () => 1024, nonJson: () => 'block' },
+  })
+  try {
+    const res = await fetch(`${base}/api/v1/sessions/x/commit`, { method: 'POST', body: '' })
+    assert.equal(res.status, 200)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0]?.body, '')
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})
+
+test('a coding this gateway cannot read fails with the egress code and is recorded', async () => {
+  const { seen, base, close } = await origin()
+  const port = new URL(base).port
+  const before = getGlobalDispatcher()
+  const engine = new PrivacyEngine(randomBytes(32), defaults)
+  const gateway = installGateway(engine, {
+    checkIntervalMs: 0,
+    egress: { hosts: () => [`127.0.0.1:${port}`], active: () => true, maxBytes: () => 1024, nonJson: () => 'block' },
+  })
+  try {
+    await assert.rejects(fetch(`${base}/api/v1/search/search`, { method: 'POST', headers: { 'content-encoding': 'compress' }, body: 'x' }), (err: unknown) => {
+      assert.equal((err as { cause?: { code?: string } }).cause?.code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+      return true
+    })
+    assert.equal(seen.length, 0)
+    const recent = engine.records.recent()
+    assert.equal(recent.length, 1)
+    assert.equal(recent[0]?.what, 'egress')
+    assert.equal(recent[0]?.failed, true)
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)

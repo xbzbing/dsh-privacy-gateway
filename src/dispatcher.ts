@@ -230,6 +230,13 @@ class UnknownCoding extends Error {
   }
 }
 
+/** Whether `err` came from taking a coding off a body, rather than from the caller's own stream. */
+function isCodingFailure(err: unknown): boolean {
+  if (err instanceof UnknownCoding) return true
+  const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined
+  return typeof code === 'string' && code.startsWith('Z_')
+}
+
 type ZstdZlib = typeof zlib & { zstdDecompressSync?: (b: Buffer, options?: { maxOutputLength?: number }) => Buffer }
 
 /** Takes one coding off `body`; throws when the coding is unknown or the body is not in it. */
@@ -941,30 +948,53 @@ export class MaskingDispatcher extends Dispatcher {
   }
 
   /**
-   * A body that could not be read as JSON or UTF-8 reached an egress host:
-   * `block` keeps it here, `pass` sends it as it is and says so once for that
+   * Fails one request bound for a store: nothing of it is sent, the caller gets
+   * the code this path fails by, and the record says a body was kept here. The
+   * message names the reason only, never the body (docs/adr/0008, 0042).
+   */
+  #egressReject(handler: Handler, host: string, why: string): void {
+    this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is ${why}, request not sent`)
+    this.#engine.noteEgressRejected?.(host)
+    failRequest(handler, new PrivacyGatewayError(`an egress body that is ${why} is not sent`, undefined, EGRESS_CODE))
+  }
+
+  /**
+   * Sends one egress body on: `body` with its length, and its coding dropped
+   * when what is being sent is the decoded text (docs/adr/0042). A dispatcher
+   * that throws here fails the request rather than leaving its caller waiting.
+   */
+  #sendEgress(opts: Options, buffered: BufferedRequest, handler: Handler, body: Buffer, dropEncoding: boolean): void {
+    const set: Record<string, string | null> = { 'content-length': String(body.length) }
+    if (dropEncoding) set['content-encoding'] = null
+    const next = this.downstream()
+    try {
+      // bridged: the original handler already saw this request start on the
+      // buffering controller, and a second start would confuse its client
+      next.dispatch({ ...opts, body, headers: editHeaders(opts.headers, set), [kHop]: next } as Options, buffered.bridge(handler))
+    } catch (err) {
+      failRequest(handler, err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  /**
+   * A body an egress host would receive that is not text this gateway can mask:
+   * `block` keeps it here, `pass` sends it as it came and says so once for that
    * host (docs/adr/0042). Masking nothing and sending it unmasked silently is
    * the one outcome this path does not have.
    */
-  #egressUnreadable(opts: Options, buffered: BufferedRequest, host: string, why: string, plain: Buffer, decoded: boolean): void {
-    const egress = this.#egress
-    const handler = buffered.handler
-    if (egress !== undefined && egress.nonJson() === 'pass') {
-      if (!this.#warnedEgress.has(host)) {
-        if (this.#warnedEgress.size >= 32) this.#warnedEgress.clear()
-        this.#warnedEgress.add(host)
-        this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is ${why} and went out unmasked (egressNonJson: pass)`)
-      }
-      const next = this.downstream()
-      const set: Record<string, string | null> = { 'content-length': String(plain.length) }
-      if (decoded) set['content-encoding'] = null
-      // bridged: the original handler already saw this request start on the
-      // buffering controller, and a second start would confuse its client
-      next.dispatch({ ...opts, body: plain, headers: editHeaders(opts.headers, set), [kHop]: next } as Options, buffered.bridge(handler))
+  #egressUnreadable(opts: Options, buffered: BufferedRequest, host: string, why: string, raw: Buffer): void {
+    if (this.#egress?.nonJson() !== 'pass') {
+      this.#egressReject(buffered.handler, host, why)
       return
     }
-    this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is ${why}, request not sent`)
-    failRequest(handler, new PrivacyGatewayError(`an egress body that is ${why} is not sent`, undefined, EGRESS_CODE))
+    if (!this.#warnedEgress.has(host)) {
+      if (this.#warnedEgress.size >= 32) this.#warnedEgress.clear()
+      this.#warnedEgress.add(host)
+      this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is ${why} and went out unmasked (egressNonJson: pass)`)
+    }
+    // the bytes as they arrived, coding and all: what a store receives is
+    // exactly what the caller wrote
+    this.#sendEgress(opts, buffered, buffered.handler, raw, false)
   }
 
   /**
@@ -980,30 +1010,29 @@ export class MaskingDispatcher extends Dispatcher {
     handler = buffered.handler
     const codings = codingsOf(headerValue(opts.headers, 'content-encoding'))
     let raw: Buffer
-    let plain: Buffer | undefined
-    let text: string | undefined
+    let plain: Buffer
     try {
       raw = await buffered.read(limit)
       if (buffered.controller.aborted) return
       plain = codings.length > 0 ? decodeBody(raw, codings, limit) : raw
-      try {
-        text = utf8.decode(plain)
-      } catch {
-        text = undefined
-      }
     } catch (err) {
-      const tooBig = err instanceof BodyTooLarge
-      if (tooBig) {
-        this.#logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is past the ${limit}-byte limit, request not sent`)
-        failRequest(handler, new PrivacyGatewayError(`an egress body is past the ${limit}-byte limit, request not sent`, undefined, EGRESS_CODE))
-        return
-      }
+      if (err instanceof BodyTooLarge) this.#egressReject(handler, host, `past the ${limit}-byte limit`)
+      else if (isCodingFailure(err)) this.#egressReject(handler, host, 'in a content-coding this gateway cannot read')
+      else if (err instanceof TypeError) this.#egressReject(handler, host, 'in a body this gateway cannot read')
       // the caller's own body stream failed: its error goes back to it, and nothing is sent
-      failRequest(handler, err instanceof Error ? err : new Error(String(err)))
+      else failRequest(handler, err instanceof Error ? err : new Error(String(err)))
       return
     }
-    if (text === undefined) {
-      this.#egressUnreadable(opts, buffered, host, 'not UTF-8', plain, codings.length > 0)
+    // nothing to mask and nothing that could leak
+    if (plain.length === 0) {
+      this.#sendEgress(opts, buffered, handler, raw, false)
+      return
+    }
+    let text: string
+    try {
+      text = utf8.decode(plain)
+    } catch {
+      this.#egressUnreadable(opts, buffered, host, 'not UTF-8', raw)
       return
     }
     const mask = this.#engine.maskEgress
@@ -1023,20 +1052,13 @@ export class MaskingDispatcher extends Dispatcher {
       return
     }
     if (result === null) {
-      this.#egressUnreadable(opts, buffered, host, 'not JSON', plain, codings.length > 0)
+      this.#egressUnreadable(opts, buffered, host, 'not JSON', raw)
       return
     }
     const changed = result.text !== text
     // a body this gateway decoded goes on as the text it holds, as on the model path
     const body = changed || codings.length > 0 ? Buffer.from(result.text, 'utf8') : (raw as Buffer)
-    const set: Record<string, string | null> = { 'content-length': String(body.length) }
-    if (codings.length > 0) set['content-encoding'] = null
-    const next = this.downstream()
-    try {
-      next.dispatch({ ...opts, body, headers: editHeaders(opts.headers, set), [kHop]: next } as Options, buffered.bridge(handler))
-    } catch (err) {
-      failRequest(handler, err instanceof Error ? err : new Error(String(err)))
-    }
+    this.#sendEgress(opts, buffered, handler, body, codings.length > 0)
   }
 
   /** Whether `opts` goes on as it is whatever it holds: skip says so (enabled off, an excluded provider, a session with masking off), or its host is in excludeHosts. */

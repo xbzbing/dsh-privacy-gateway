@@ -66,9 +66,14 @@ export function keepsProtocolValue(key: string, value: string): boolean {
  * replaced or is not sent (docs/adr/0005, 0042).
  */
 export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskResult | null {
+  // A byte order mark is legal UTF-8 and no part of the JSON value: read the
+  // value without it and put it back on the way out, so a body a store would
+  // have accepted is not mistaken for one that is not JSON (docs/adr/0042).
+  const bom = body.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const text = bom === '' ? body : body.slice(1)
   let doc: unknown
   try {
-    doc = JSON.parse(body)
+    doc = JSON.parse(text)
   } catch {
     return null
   }
@@ -77,7 +82,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
   let out: string | null
   try {
     out = walkJSON(
-      body,
+      text,
       (path, shown, key, value, segments) => {
         // A model placeholder inside a protocol slot or a key is renamed first:
         // leaving it would let the reply restorer put its value back later
@@ -124,7 +129,9 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
     if (err instanceof SyntaxError) return null
     throw err
   }
-  if (out === null) return null
-  const result: MaskResult = { text: out, n, hits }
+  // JSON.parse accepted it, so a walk that finds no value is this walk's own
+  // limit: the body is not one this gateway may certify as masked (docs/adr/0005)
+  if (out === null) throw new Error('an egress body is one JSON value but could not be walked')
+  const result: MaskResult = { text: bom + out, n, hits }
   return result
 }
