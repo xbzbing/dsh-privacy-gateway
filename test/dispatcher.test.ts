@@ -286,6 +286,34 @@ test('requests that are not model requests pass byte for byte', async () => {
   }
 })
 
+test('one message sent on its own is masked like the request that holds it (docs/adr/0001)', async () => {
+  const o = await origin((s, res) => {
+    const echoed = (JSON.parse(s.body) as { content: string }).content
+    const body = JSON.stringify({ ok: true, echo: `stored: ${echoed}` })
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+    res.end(body)
+  })
+  const single = JSON.stringify({ role: 'user', content: `my key is ${OPENAI}` })
+  try {
+    await withGateway(async () => {
+      const res = await fetch(`${o.url}/api/v1/sessions/s1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: single,
+      })
+      const reply = (await res.json()) as { echo: string }
+      assert.equal(reply.echo, `stored: my key is ${OPENAI}`, 'the reply is restored like a model reply')
+    }, restoring())
+    const s = o.seen[0]
+    assert.ok(s)
+    assert.ok(!s.body.includes(OPENAI))
+    assert.match(s.body, PLACEHOLDER)
+    assert.equal(Number(s.headers['content-length']), Buffer.byteLength(s.body))
+  } finally {
+    await o.close()
+  }
+})
+
 test('excludeHosts are never rewritten', async () => {
   const o = await origin((_s, res) => res.end('{}'))
   try {

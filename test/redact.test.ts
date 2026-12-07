@@ -108,6 +108,28 @@ test('maskJSON leaves what is not a model request alone', () => {
   assert.equal(masker.maskJSON(JSON.stringify({ messages: 'x' })), null)
 })
 
+test('one message on its own is a model request (docs/adr/0001)', () => {
+  const { masker } = setup()
+  const single = masker.maskJSON(JSON.stringify({ role: 'user', content: `my key is ${OPENAI}` }))
+  assert.ok(single)
+  assert.equal(single.n, 1)
+  assert.ok(!single.text.includes(OPENAI))
+  assert.match(single.text, /⟦DSH_REDACTED:API_KEY_[a-z2-7]{8}⟧/)
+  // the same entry as it sits in `messages`: a block array for a content body
+  const blocks = masker.maskJSON(JSON.stringify({ role: 'Assistant', content: [{ type: 'text', text: `gh ${GITHUB}` }] }))
+  assert.ok(blocks)
+  assert.ok(!blocks.text.includes(GITHUB))
+  // the role vocabulary is what tells a message from a body that only names one
+  assert.equal(masker.maskJSON(JSON.stringify({ role: 'admin', content: `key ${OPENAI}` })), null)
+  assert.equal(masker.maskJSON(JSON.stringify({ role: 'user', text: `key ${OPENAI}` })), null)
+  assert.equal(masker.maskJSON(JSON.stringify({ role: 'user', content: 42 })), null)
+})
+
+test('a message body whose duplicate members hide its shape is not walked', () => {
+  const { masker } = setup()
+  assert.throws(() => masker.maskJSON('{"role":"user","content":"a","content":"b"}'), /duplicate object keys/)
+})
+
 test('maskJSON keeps every byte it does not mask', () => {
   const { masker } = setup()
   const body = `{ "model" : "${OPENAI}",\n  "messages":[{"role":"user","content":"key ${OPENAI} \\u00e9"}], "stream":true }`

@@ -170,18 +170,38 @@ export function isVerifiedKeypair(raw: string, info: ArrayInfo): boolean {
 
 /**
  * A chat (`messages`), Responses (`input`), Gemini and Vertex (`contents`) or
- * a completion (`prompt`, and `input` as one string) request: the shapes this
- * gateway rewrites.
+ * a completion (`prompt`, and `input` as one string) request, or one message of
+ * one: the shapes this gateway rewrites.
  */
 export function isModelRequest(doc: unknown): doc is Record<string, unknown> {
+  if (!isObject(doc)) return false
   return (
-    isObject(doc) &&
-    (Array.isArray(doc.messages) ||
-      Array.isArray(doc.input) ||
-      typeof doc.input === 'string' ||
-      Array.isArray(doc.contents) ||
-      typeof doc.prompt === 'string')
+    Array.isArray(doc.messages) ||
+    Array.isArray(doc.input) ||
+    typeof doc.input === 'string' ||
+    Array.isArray(doc.contents) ||
+    typeof doc.prompt === 'string' ||
+    isMessageEnvelope(doc)
   )
+}
+
+/** The roles a message carries: the vocabulary that tells one apart from a body that merely has a `role` field. */
+const MESSAGE_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool'])
+
+/**
+ * One message on its own instead of a request holding them: `role` and
+ * `content`, which is exactly what the walker already rewrites at
+ * `messages.<i>`. The session upload of a memory service sends each message
+ * this way when its batch endpoint is unavailable
+ * (`@openviking/dsh-memory-plugin`, `shared/batch-send.mjs:61`), so the same
+ * content left under a shape nothing recognised (docs/adr/0001). The role has
+ * to be a conversation role and the content a body of it, so a request that
+ * merely names one is not rewritten.
+ */
+function isMessageEnvelope(doc: Record<string, unknown>): boolean {
+  const role = doc.role
+  if (typeof role !== 'string' || !MESSAGE_ROLES.has(role.toLowerCase())) return false
+  return typeof doc.content === 'string' || Array.isArray(doc.content)
 }
 
 function definitions(doc: Record<string, unknown>): Array<readonly string[]> {
@@ -672,8 +692,12 @@ export class Masker {
       return null
     }
     // Last-wins JSON.parse metadata cannot safely describe duplicate literal
-    // members, even when a later member hides the earlier model-request shape.
-    if (isObject(doc) && MODEL_ROOT_KEYS.some((key) => Object.hasOwn(doc, key))) {
+    // members, even when a later member hides the earlier model-request shape
+    // or, in a message body, the role or the content that made it one.
+    const memberShape =
+      isObject(doc) &&
+      (MODEL_ROOT_KEYS.some((key) => Object.hasOwn(doc, key)) || (Object.hasOwn(doc, 'role') && Object.hasOwn(doc, 'content')))
+    if (memberShape) {
       if (walkJSON(body, (_path, _shown, _key, value) => value, undefined, { rejectDuplicateKeys: true }) === null) {
         throw new Error('request body is JSON but could not be walked')
       }
