@@ -253,6 +253,26 @@ export function lineOfSummary(s: QuerySummary): RecordLine {
   }
 }
 
+/** What a request was, in the page's words; a value it does not know goes as it came. */
+function whatWords(t: T, what: string | undefined): string {
+  switch (what) {
+    case 'chat':
+      return t('recent.what.chat')
+    case 'embeddings':
+      return t('recent.what.embeddings')
+    case 'count':
+      return t('recent.what.count')
+    case 'search':
+      return t('recent.what.search')
+    case 'egress':
+      return t('recent.what.egress')
+    case undefined:
+      return ''
+    default:
+      return what
+  }
+}
+
 /** The row's name, read column by column with its head, as the visual heads above it say them. */
 function rowName(line: RecordLine, t: T): string {
   const at = stepOf(line)
@@ -260,7 +280,7 @@ function rowName(line: RecordLine, t: T): string {
   return [
     [t('recent.col.time'), timeLabel(line.time)],
     [t('recent.col.step'), at ? t('recent.stepAt', at) : ''],
-    [t('recent.col.where'), [line.model ?? line.what, line.host].filter(Boolean).join(' · ')],
+    [t('recent.col.where'), [line.model ?? whatWords(t, line.what), line.host].filter(Boolean).join(' · ')],
     [t('recent.col.from'), line.from],
     [t('recent.col.places'), placesWords],
     [t('recent.col.restored'), line.unmapped > 0 ? `${line.restored.toLocaleString()} (+${line.unmapped})` : line.restored.toLocaleString()],
@@ -286,7 +306,7 @@ function rowCells(line: RecordLine, t: T): ReactNode[] {
     h(
       'span',
       { key: 'where', className: 'pgw-rec__where', title: [line.model, line.host].filter(Boolean).join(' · ') },
-      h('span', { className: 'pgw-rec__model' }, line.model ?? line.what ?? ''),
+      h('span', { className: 'pgw-rec__model' }, line.model ?? whatWords(t, line.what)),
       h('span', { className: 'pgw-rec__host' }, line.host),
     ),
     h('span', { key: 'from', className: 'pgw-rec__from', title: line.from }, line.from),

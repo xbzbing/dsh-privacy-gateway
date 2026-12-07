@@ -618,3 +618,16 @@ test('a body sent with a method without one is still masked', () => {
     }, 30)
   })
 })
+
+test('an egress record neither clears nor feeds the masking failure streak', () => {
+  const engine = new PrivacyEngine(randomBytes(32), defaults)
+  const base = { time: new Date().toISOString(), host: 'store.example', tookMs: 0, n: 0, values: [], restored: 0, unmapped: 0 }
+  engine.records.add({ ...base, what: 'chat', failed: true })
+  assert.equal(engine.records.stats().failStreak, 1)
+  // a memory write must not hide that model masking keeps failing
+  engine.records.add({ ...base, what: 'egress' })
+  assert.equal(engine.records.stats().failStreak, 1)
+  // nor is a refused egress body the same alarm
+  engine.records.add({ ...base, what: 'egress', failed: true })
+  assert.equal(engine.records.stats().failStreak, 1)
+})

@@ -616,7 +616,10 @@ export class RecordStore {
     addRecord(this.#day(day), rec)
     this.#ring.push(rec)
     if (this.#ring.length > this.#o.keepRecords) this.#ring.splice(0, this.#ring.length - this.#o.keepRecords)
-    this.#failStreak = rec.failed ? this.#failStreak + 1 : 0
+    // A body bound for a store is not a model call: its failures are not the
+    // streak that says model masking keeps failing, and a successful memory
+    // write must not clear that warning either (docs/adr/0042).
+    if (rec.what !== 'egress') this.#failStreak = rec.failed ? this.#failStreak + 1 : 0
     if (this.#o.dir) {
       this.#queue.push({ day, line: JSON.stringify(rec) })
       this.#schedule()
