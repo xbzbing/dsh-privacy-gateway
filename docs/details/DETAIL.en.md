@@ -7,6 +7,7 @@ Text redaction for DSH model calls: matched, non-exempt secrets, credentials, pe
 - **Outbound redaction**: deterministic rules recognize supported keys, tokens, passwords, private keys, wallet exports, labelled English mnemonic phrases and cookies appearing in text. Personal data requires a separate switch; internal terms can be added to the custom word list.
 - **Two working modes**: process the final JSON request body or supported structured text before adapter serialization. The modes are exclusive and share rules, a value table and records.
 - **Optional reply restoration**: placeholders reach the agent and log unchanged by default; with `restoreLog` on, both may receive real values. Masking failures stop the request.
+- **One-way egress masking**: per-host masking for a storage or memory service, replacing content with non-restorable egress markers before it leaves this machine; MCP child processes are not covered.
 - **Records and statistics**: a statistics card and record queries on the plugin detail page, with an optional session Privacy tab. Records do not store complete originals of masked values.
 
 ## Working mode
@@ -26,12 +27,21 @@ Supported `llm/stream` text includes messages, system prompts, tool arguments an
 
 Neither mode contains the other. Choose `dispatcher` for final JSON content or global JSON model requests bypassing `llm/stream`; choose `llm/stream` to mask text in DSH calls before transports such as multipart / forms or `node:http`. With current DSH, a rewritten `llm/stream` request runs the waterfall again, so upstream listeners and adapter/model resolution may execute twice, while the vendor receives only one request. Host compatibility is why `dispatcher` remains the default.
 
+## Egress masking
+
+List a `host` or `host:port` in `egressHosts`. Requests with a readable body to that host are masked before they leave this machine: matched values become `⟦EGRESS_REDACTED:…⟧`, nothing is written to the value table, replies are not restored, and an existing model placeholder in the same content moves to the egress namespace. `role`, `type`, exact-name ids, URIs and status enums are kept by shape; every other string, keys included, goes through the same rules. The model path's `allow`, `shape`, `<env>` and tool-definition protection do not apply.
+
+A body that is not JSON or UTF-8, exceeds `egressMaxBytes`, or fails to mask is not sent; `egressNonJson: 'pass'` sends it as it is with one log line. `enabled` and `/privacy off` turn the path off; per-session switches, `excludeProviders` and `excludeHosts` do not exempt it. It works under either layer.
+
+Not covered: the MCP child process and `node:http` / WebSocket, attachments and multipart contents, originals in the local pending queue, hook state and notes, uploaded history, and other harnesses' processes. See [ADR-0042](https://github.com/xbzbing/dsh-privacy-gateway/blob/main/docs/adr/0042-egress-to-stores.md).
+
 ## Capability boundaries
 
 - Files, images, archives and base64 attachments are not parsed or OCR'd. Pre-serialization text masking for non-JSON transports does not redact attachments or scan arbitrary structured fields.
 - Provider authentication headers, request URLs, logs already on disk and other outbound channels are not rewritten. Opt-outs, protected regions and unrecognized content may retain sensitive originals.
 - With `restoreLog` on, tools, session logs and their sync, sharing, backups and exports may contain restored real values. The plugin does not stop a model writing exfiltration scripts.
 - `vendorView` copies may contain exempt or unmatched originals and are as sensitive as session logs. Records prove a substitution happened, not that nothing was missed.
+- On an egress host, a secret that sits exactly in a protocol slot and reads as a lower-case identifier or URI is kept; the same value elsewhere is still replaced. When an egress host also serves model calls, egress wins and those model requests are not restored either.
 
 ## Repository
 

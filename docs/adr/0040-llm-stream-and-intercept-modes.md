@@ -77,3 +77,12 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - **按模式限定传输能力**：非 JSON 原样放行、HTTP 编码处理与升级拒绝都是 dispatcher 路径的描述。`node:http` 或独立 HTTP 客户端只要在 DSH `llm/stream` 拦截之后运行，支持的文本已脱敏；不经过这条调用路径的请求仍不覆盖。
 - **排除与记录的 host**：stream 尚未取得 adapter 的实际端点，记录沿用 provider 路由，`excludeHosts` 仅用于 dispatcher；stream 的明确放行使用 `enabled`、会话开关与 `excludeProviders`。
 - **用户说明分层**：README 与详情页保留核心功能、模式对比、常用配置和安全边界，细小功能与实现取舍留在相关 ADR 和 AGENTS。历史发布说明保留当时状态。
+
+## 更新（2026-12-07）：dispatcher 常驻，模式互斥只针对模型流量
+
+出口脱敏（ADR-0042）要求两种模式下都有一条处理存储类请求的路径，而 `llm/stream` 看不到插件自己的 HTTP 写入。因此两半不再「装上这半就卸掉那半」：
+
+- **dispatcher 常驻**：`intercept` 只决定模型流量走哪一层。切到 `stream` 时不再 dispose gateway，而是让 `skip()` 为真——所有模型请求原样通过，由 `llm/stream` 半处理；dispatcher 里只剩出口路径。切回 `dispatcher` 时不会重复安装第二个 gateway。
+- **装配语义变了，模型路径没变**：`dispatcher` 模式的行为与之前逐字节一致；`stream` 模式多一个只做出口的 pass-through 层，模型请求不经过脱敏、还原或记录。
+- **隧道**：`stream` 下模型调用开的升级连接仍由 `llm/stream` 半负责，dispatcher 不拒绝；打到 `egressHosts` 的升级连接一律拒绝，因为升级后的字节不过网关，无法脱敏。
+- **代价**：`stream` 模式下请求多经过一层 dispatcher（一次 host 比较与直接放行），换来出口覆盖不随拦截层消失。ADR-0040 上文「模式互斥」「切到 stream 时调用 disposer」的描述以本更新为准，其余结论不变。
