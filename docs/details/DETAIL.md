@@ -5,9 +5,9 @@
 ## 核心功能
 
 - **出站脱敏**：确定性规则识别支持格式的密钥、token、密码、私钥、钱包导出、带提示词的英语助记词与文本中的 cookie；个人信息需单独开启，内部术语可加入自定义词表。
-- **两种工作模式**：处理最终 JSON 请求体，或在 adapter 序列化前处理支持的结构化文本；两者互斥，共用规则、值表和记录。
+- **两种工作模式**：处理最终 JSON 请求体，或在 adapter 序列化前处理支持的结构化文本；模型流量只走其中一层，共用规则、值表和记录；dispatcher 在两种模式下都保持安装。
 - **可选回复还原**：默认占位符原样进入 agent 和日志，打开 `restoreLog` 后两者都可能拿到真值；脱敏失败时请求不发出。
-- **出口脱敏（单向）**：按 host 为存储或记忆服务开一条一次性路径，内容离开本机前换成不还原的出口标记；不覆盖 MCP 子进程。
+- **出口脱敏（单向）**：按 host 为存储或记忆服务开一条单向路径，内容离开本机前换成不还原的出口标记；不覆盖 MCP 子进程。
 - **记录与统计**：插件详情页提供统计卡和记录查询，可开启会话「隐私保护」标签页；记录不保存已脱敏值的完整原文。
 
 ## 工作模式
@@ -31,9 +31,9 @@
 
 `egressHosts` 填 `host` 或 `host:port`。命中的 host 上，带可读 body 的请求在离开本机前脱敏：命中值换成 `⟦EGRESS_REDACTED:…⟧`，不写值表，回复不还原，内容里已有的模型占位符也改为出口标记。`role`、`type`、精确键名的 id、URI 与状态枚举按形状保留，其余字符串（含键名）按同一套规则处理；不继承模型的 `allow`、`shape`、`<env>` 与工具定义保护。
 
-不是 JSON、不是 UTF-8、超过 `egressMaxBytes` 或脱敏出错时不发送；`egressNonJson: 'pass'` 可改为原样发送并提示。`enabled` 与 `/privacy off` 会关闭它；会话开关、`excludeProviders`、`excludeHosts` 不豁免出口。两种拦截层下都生效。
+读不出来的 body（不是 JSON、不是有效 UTF-8）、超过 `egressMaxBytes`、编码解不开或脱敏出错时不发送；`egressNonJson: 'pass'` 可把读不出来的这一类改为原样发送并提示。`enabled` 与 `/privacy off` 会关闭它；会话开关、`excludeProviders`、`excludeHosts` 不豁免出口。两种拦截层下都生效。
 
-不覆盖：MCP 子进程与 `node:http`／WebSocket、附件与 multipart 内容、本地 pending／hook-state／笔记里的原文、已上传历史、其他 harness 进程。详见 [ADR-0042](https://github.com/xbzbing/dsh-privacy-gateway/blob/main/docs/adr/0042-egress-to-stores.md)。
+不覆盖：MCP 子进程与 `node:http`／WebSocket、URL 与查询串、附件与 multipart 内容（默认整条请求被拒）、本地 pending／hook-state／笔记里的原文、已上传历史、其他 harness 进程。详见 [ADR-0042](https://github.com/xbzbing/dsh-privacy-gateway/blob/main/docs/adr/0042-egress-to-stores.md)。
 
 ## 能力边界
 

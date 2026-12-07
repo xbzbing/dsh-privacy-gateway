@@ -55,13 +55,13 @@ With current DSH, rewriting a request in `llm/stream` mode runs the waterfall ag
 
 Some plugins hand the session's text to a storage or memory service on another machine, which then runs a model over it, so “the server received it” means the content has left this machine. `egressHosts` opens a **one-way** path for those targets:
 
-- **Matched by host, not by shape**: list a `host` or `host:port` (a whole URL works too; only its host is kept); every request with a readable body to that host is handled — capture (batch and single fallback), offline replay, recall queries and `PATCH /config` included — whichever layer `intercept` selects.
+- **Matched by host, not by shape**: list a `host` or `host:port` (a whole URL works too; only its host is kept, and no port means every port of that host); every request with a readable body to that host is handled — capture (batch and single fallback), offline replay, recall queries and `PATCH /config` included — whichever layer `intercept` selects, whatever the method.
 - **Outbound only**: matched values become `⟦EGRESS_REDACTED:…⟧` and are never written to the value table; an existing `⟦DSH_REDACTED:…⟧` in the same content moves to the egress namespace. Replies are not restored, and a stored marker cannot be turned back into its value in a later model turn.
 - **Keep the protocol, drop the content**: `role`, `type`, exact-name ids, URIs and status enums are kept by shape so the store can still assemble sessions and search; every other string, JSON keys included, goes through the same rules. The model path's `allow`, `shape`, `<env>` and tool-definition protection do not carry over.
 - **Fail closed**: a body that is not JSON or UTF-8, JSON that cannot be read unambiguously (duplicate keys), exceeds `egressMaxBytes` (8 MiB by default, enforced while reading and inside decompression), or fails to mask is not sent. `egressNonJson: 'pass'` only turns “not JSON” into sending it as it is with one log line.
 - **Under the master switch only**: `enabled` and `/privacy off` turn it off; per-session switches, `excludeProviders` and `excludeHosts` do not exempt egress — memory is shared across sessions.
 
-**Not covered**: the separate MCP child process (`mcp__openviking__*` tool calls use its own `fetch`), `node:http` / WebSocket, multipart and attachment contents, the originals in the local `~/.openviking/pending`, `hook-state` and note files, history already uploaded, and other harnesses' processes. See [ADR-0042](docs/adr/0042-egress-to-stores.md).
+**Not covered**: the separate MCP child process (`mcp__openviking__*` tool calls use its own `fetch`), `node:http` / WebSocket, URLs and query strings (bodies only), multipart and attachment contents (the whole request is refused by default; `egressNonJson: 'pass'` lets it through unmasked), the originals in the local `~/.openviking/pending`, `hook-state` and note files, history already uploaded, and other harnesses' processes. See [ADR-0042](docs/adr/0042-egress-to-stores.md).
 
 ## What is masked
 

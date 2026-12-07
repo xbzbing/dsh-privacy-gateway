@@ -38,8 +38,11 @@ export const MAX_KIND = 24
 
 /**
  * The longest placeholder the model masker writes: ⟦, the namespace, :, a
- * kind, _, the 8 of the hash, ⟧. The egress namespace is longer, but its
- * markers never stream, so the tail a reply holds is bounded by this one.
+ * kind, _, the 8 of the hash, ⟧. A stored marker is longer, and a reply may
+ * carry one (a recall hands the model text that holds it, and the model may
+ * say it back), but only this tail is ever held back to keep a placeholder
+ * from being split across two events: the longer one comes out whole or not
+ * at all, and it is never put back either way (docs/adr/0042).
  */
 export const MAX_PLACEHOLDER = OPEN.length + NAMESPACE.length + 1 + MAX_KIND + 1 + 8 + CLOSE.length
 

@@ -23,8 +23,14 @@ src/
   command.ts      /privacy 命令
   protect.ts      必须原样发出的区域（<env> 块、工具定义）
   paths.ts        状态目录：当前实例自己的目录，DSH_PRIVACY_GATEWAY_HOME 可改（ADR-0027）
+  errors.ts       请求失败用的 PrivacyGatewayError 与 EGRESS_CODE
+  logger.ts       GatewayLogger 与只输出错误名的 errorName（日志不引原文，ADR-0005）
+  egress/         存储类出口（ADR-0042）：host（两侧共用的 canonicalHost/normalizeEgressHost，客户端也用）、
+                  intercept（EgressInterceptor：读体、解压、调用 maskEgress、原样放行与失败关闭）
+  transport/      undici 层：request（缓冲读取、BodyTooLarge）、decoder（回复解码）、
+                  coding（content-coding 与解压上限）、wire（headers、failRequest）、target（目标 host、CONNECT、requestInfo）
   redact/         查找、脱敏、还原：placeholder（占位符协议）/rules/checks/personal/cookie/find/mask/restore/known/shape/guard/json/key，
-                  egress（存储类出口的单向脱敏：协议槽位、单向标记、模型占位符改名），
+                  egress（出口 body 的单向脱敏：协议槽位、派生标记、模型占位符改写），
                   确定性检测：crypto（钱包导出）/mnemonic/bip39-english（词表）/phones/credentials
   client/         Web 端：配置页（ConfigSection、configControls、fields）、统计卡（StatsCard、StatsParts、RecordsSection）、
                   会话「隐私保护」标签页（sidebar）、发出内容对照（VendorView）、locales/（zh.ts、en.ts）
@@ -62,7 +68,7 @@ pnpm build    # tsdown 构建 lib/index.js，esbuild 构建 lib/client.js
   - 脱敏出错时请求不发出（ADR-0005）。
   - `protectEnvBlock`、`protectTools` 覆盖的区域必须逐字节原样发出（ADR-0004）。
   - 放行（`enabled` 关、排除的 provider、关闭了脱敏的会话）只能由明确的条件触发。空串、`undefined` 不能被当成放行：曾经因为 `provider: ''` 被当成排除，所有带会话 id 的请求都没脱敏。改 `skip` 或 `providers.ts` 时，补一条「带会话 id、未排除的请求必须脱敏」的回归测试。
-  - 出口脱敏（ADR-0042）只写 `EGRESS_REDACTED` 标记、不写值表：任何让出口命中进入还原器、复用模型 `allow`／`shape`／`<env>`／工具定义豁免、或在失败时原样发出的改动，都要补一条「出口标记不可还原、失败不发」的断言。出口不受会话开关、`excludeProviders`、`excludeHosts` 豁免。
+  - 出口脱敏（ADR-0042）只写 `EGRESS_REDACTED` 标记、不写值表，**标记的 hash 由模型 hash 派生**（改回 `DSH_REDACTED` 也查不到值表）：任何让出口命中进入还原器、复用模型 `allow`／`shape`／`<env>`／工具定义豁免、或在失败时原样发出的改动，都要补一条「出口标记不可还原、失败不发」的断言。出口不受会话开关、`excludeProviders`、`excludeHosts` 豁免；出口记录不参与模型的「连续失败」告警。协议槽位的形状豁免必须排在 finder 之后，先跑 finder 再决定保留（否则已识别的值会从 `role`／`id`／URI 漏出去）。
   - 落盘文件权限 0600，原子写（临时文件 + rename）。
   - 会让内容原样发出或删除数据的操作，界面上要二次确认（RiskConfirmation）。
 - **宿主共享的包用可选 peer，开发依赖钉 rc 线**：`devDependencies` 里的 `@deepseek-ai/*` 取 DSH 同一个 rc 发布带的版本（现在是 `0.2.2-rc.5` 那组：cordis `4.1.0`、schemastery `3.19.0`、typert-protocol `0.2.2-rc.5`），不钉 alpha 开发线。`engines.node`（`>=24.9.0`，取依赖的 DSH 0.2.2 自己声明的下限）与 `engines.dsh`（`>=0.2.2-rc.1 <0.3.0-0`）是宿主的版本闸门，改支持范围时一起改：宿主只按 `engines.dsh` 判兼容，而它用 `includePrerelease` 判范围，上界写 `<0.3.0` 会把 0.3 的预发布也放进来。`@deepseek-ai/schemastery` 与 `@deepseek-ai/dsh-typert-protocol` 由宿主提供，写在 `peerDependencies` + `peerDependenciesMeta.optional`（只在 `devDependencies` 里留一份给构建与测试），并在启动期用 `createRequire` 包在 `try` 里加载、**只在成功时缓存**；`apply()` 里按 250ms × 20 次重试后才放弃——装卸其它插件会让 profile 的 `node_modules` 短暂不可解析，这种一次性失败不能变成「这个进程没有卡片」。写成 `dependencies` 时 pnpm 会在 profile 里为插件另装一份（`^3.18.4` 配宿主的 `3.20.0-alpha.2` 实测装成 3.19.0），装卸插件时那份副本被删掉再物化，运行中的宿主恰好 import 到就会把这次失败记到进程结束；而顶层静态 import 一个可选的包，缺了就是整个插件不再加载。

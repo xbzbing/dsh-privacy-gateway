@@ -17,6 +17,16 @@ import { RecordStore } from '../src/records.ts'
 const SECRET = 'sk-' + 'proj-REPROrepro0123456789abcdef'
 const chat = JSON.stringify({ messages: [{ role: 'user', content: SECRET }] })
 
+/**
+ * Waits until `done()` holds, or `ms` passes. The reply decoder settles off
+ * the dispatch call, so a fixed sleep is a flake on a loaded runner while a
+ * condition is what the assertion is actually about.
+ */
+async function until(done: () => boolean, ms = 2000): Promise<void> {
+  const end = Date.now() + ms
+  while (!done() && Date.now() < end) await delay(2)
+}
+
 async function localOrigin() {
   const seen: Buffer[] = []
   const server = createServer((req, res) => {
@@ -296,10 +306,10 @@ for (const type of ['application/json', 'application/x-ndjson', 'text/event-stre
           onRequestStart(c) { control = c }, onResponseData(c) { chunks++; if (chunks === 1) { if (action === 'pause') c.pause(); else c.abort(new Error('stop')) } },
           onResponseEnd() { ended++ }, onResponseError() { errors++ },
         })
-        await delay(20)
-        assert.equal(ended, 0)
+        await until(() => chunks >= 1)
         assert.equal(chunks, 1)
-        if (action === 'pause') { control?.resume(); await delay(20); assert.equal(ended, 1); assert.equal(errors, 0) }
+        assert.equal(ended, 0)
+        if (action === 'pause') { control?.resume(); await until(() => ended >= 1); assert.equal(ended, 1); assert.equal(errors, 0) }
         else { assert.equal(errors, 1); control?.resume(); await delay(5); assert.equal(ended, 0); assert.equal(chunks, 1) }
       }
       assert.equal(finishes, 2)

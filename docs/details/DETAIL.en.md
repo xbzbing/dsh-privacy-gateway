@@ -5,7 +5,7 @@ Text redaction for DSH model calls: matched, non-exempt secrets, credentials, pe
 ## Core features
 
 - **Outbound redaction**: deterministic rules recognize supported keys, tokens, passwords, private keys, wallet exports, labelled English mnemonic phrases and cookies appearing in text. Personal data requires a separate switch; internal terms can be added to the custom word list.
-- **Two working modes**: process the final JSON request body or supported structured text before adapter serialization. The modes are exclusive and share rules, a value table and records.
+- **Two working modes**: process the final JSON request body or supported structured text before adapter serialization. Model traffic goes through one mode only; the two share rules, a value table and records. The dispatcher stays installed in both modes.
 - **Optional reply restoration**: placeholders reach the agent and log unchanged by default; with `restoreLog` on, both may receive real values. Masking failures stop the request.
 - **One-way egress masking**: per-host masking for a storage or memory service, replacing content with non-restorable egress markers before it leaves this machine; MCP child processes are not covered.
 - **Records and statistics**: a statistics card and record queries on the plugin detail page, with an optional session Privacy tab. Records do not store complete originals of masked values.
@@ -31,9 +31,9 @@ Neither mode contains the other. Choose `dispatcher` for final JSON content or g
 
 List a `host` or `host:port` in `egressHosts`. Requests with a readable body to that host are masked before they leave this machine: matched values become `⟦EGRESS_REDACTED:…⟧`, nothing is written to the value table, replies are not restored, and an existing model placeholder in the same content moves to the egress namespace. `role`, `type`, exact-name ids, URIs and status enums are kept by shape; every other string, keys included, goes through the same rules. The model path's `allow`, `shape`, `<env>` and tool-definition protection do not apply.
 
-A body that is not JSON or UTF-8, exceeds `egressMaxBytes`, or fails to mask is not sent; `egressNonJson: 'pass'` sends it as it is with one log line. `enabled` and `/privacy off` turn the path off; per-session switches, `excludeProviders` and `excludeHosts` do not exempt it. It works under either layer.
+A body that cannot be read as text, exceeds `egressMaxBytes`, has an unreadable coding, or fails to mask is not sent; `egressNonJson: 'pass'` sends the unreadable ones as they are with one log line. `enabled` and `/privacy off` turn the path off; per-session switches, `excludeProviders` and `excludeHosts` do not exempt it. It works under either layer.
 
-Not covered: the MCP child process and `node:http` / WebSocket, attachments and multipart contents, originals in the local pending queue, hook state and notes, uploaded history, and other harnesses' processes. See [ADR-0042](https://github.com/xbzbing/dsh-privacy-gateway/blob/main/docs/adr/0042-egress-to-stores.md).
+Not covered: the MCP child process and `node:http` / WebSocket, URLs and query strings, attachments and multipart contents (the whole request is refused by default), originals in the local pending queue, hook state and notes, uploaded history, and other harnesses' processes. See [ADR-0042](https://github.com/xbzbing/dsh-privacy-gateway/blob/main/docs/adr/0042-egress-to-stores.md).
 
 ## Capability boundaries
 

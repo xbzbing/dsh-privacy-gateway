@@ -85,4 +85,5 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - **dispatcher 常驻**：`intercept` 只决定模型流量走哪一层。切到 `stream` 时不再 dispose gateway，而是让 `skip()` 为真——所有模型请求原样通过，由 `llm/stream` 半处理；dispatcher 里只剩出口路径。切回 `dispatcher` 时不会重复安装第二个 gateway。
 - **装配语义变了，模型路径没变**：`dispatcher` 模式的行为与之前逐字节一致；`stream` 模式多一个只做出口的 pass-through 层，模型请求不经过脱敏、还原或记录。
 - **隧道**：`stream` 下模型调用开的升级连接仍由 `llm/stream` 半负责，dispatcher 不拒绝；打到 `egressHosts` 的升级连接一律拒绝，因为升级后的字节不过网关，无法脱敏。
-- **代价**：`stream` 模式下请求多经过一层 dispatcher（一次 host 比较与直接放行），换来出口覆盖不随拦截层消失。ADR-0040 上文「模式互斥」「切到 stream 时调用 disposer」的描述以本更新为准，其余结论不变。
+- **代价**：`stream` 模式下请求多经过一层 dispatcher（每请求一次配置快照、一次 host 比较与直接放行），换来出口覆盖不随拦截层消失。ADR-0040 上文「模式互斥」「切到 stream 时调用 disposer」的描述以本更新为准，其余结论不变。
+- **失败域变了**：`stream` 模式原来完全不碰全局 dispatcher，现在 `apply()` 必须装配成功；装配失败会让插件整体不加载，而不是「只是没有出口脱敏」。`installGateway` 抛错的概率很低（它只设置全局 dispatcher 并做一次自检），接受这一点，换成「出口静默失效」不值得。

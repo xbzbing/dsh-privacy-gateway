@@ -32,7 +32,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 ## 工作模式
 
-在配置页的「拦截层」（`intercept`）选择模式，从下一次模型调用起生效，不用重启。两种模式**互斥**，共用同一套规则、占位符、内存值表与记录；差别在于脱敏时机和能看到的内容，并非一层包含另一层。
+在配置页的「拦截层」（`intercept`）选择模式，从下一次模型调用起生效，不用重启。**模型流量只走其中一层**，两者共用同一套规则、占位符、内存值表与记录；差别在于脱敏时机和能看到的内容，并非一层包含另一层。dispatcher 在两种模式下都保持安装：`llm/stream` 时它让所有模型请求原样通过，只留下出口脱敏（ADR-0042）。
 
 | 维度 | `dispatcher`（默认） | `llm/stream`（`intercept: stream`） |
 | --- | --- | --- |
@@ -55,13 +55,13 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 有些插件会把会话原文交给这台机器之外的存储或记忆服务，服务端往往还会再调模型分析，因此「服务端收到」等于内容已经离开本机。`egressHosts` 为这类目标开一条**单向**路径：
 
-- **按 host 命中，不猜形状**：填 `host` 或 `host:port`（粘贴整条 URL 也可以，只取 host）；命中的 host 上任何带可读 body 的请求都处理——采集（批量与单条回退）、离线重放、召回查询、`PATCH /config` 都在内，与 `intercept` 选哪层无关。
+- **按 host 命中，不猜形状**：填 `host` 或 `host:port`（粘贴整条 URL 也可以，只取 host；不带端口表示该 host 的所有端口）；命中的 host 上任何带可读 body 的请求都处理——采集（批量与单条回退）、离线重放、召回查询、`PATCH /config` 都在内，与 `intercept` 选哪层无关，方法也不参与判断。
 - **只出不进**：命中的值换成 `⟦EGRESS_REDACTED:…⟧`，不写入值表；内容里已有的 `⟦DSH_REDACTED:…⟧` 改为出口标记。回复不还原，记忆里的标记也不会在之后某个模型轮次被换回真值。
 - **保留协议、去掉内容**：`role`、`type`、精确键名的 id、URI 与状态枚举按形状保留，记忆库仍能组装会话与检索；其余字符串（含 JSON 键）按同一套规则脱敏。模型路径的 `allow`、`shape`、`<env>`／工具定义保护不继承。
-- **失败就不发**：不是 JSON、不是 UTF-8、重复键这类读不准的 JSON、超过 `egressMaxBytes`（默认 8 MiB，读取与解压都受限）、脱敏出错，一律不发送；`egressNonJson: 'pass'` 只把「不是 JSON」改成原样发送并在日志里提示。
+- **失败就不发**：读不出来的 body（不是 JSON、不是有效 UTF-8）、重复键这类读不准的 JSON、超过 `egressMaxBytes`（默认 8 MiB，读取与解压都受限）、编码解不开、脱敏出错，一律不发送并留一条失败记录；`egressNonJson: 'pass'` 把「读不出来的 body」这一类改成原样发送，并在日志里为每个主机提示一次。
 - **只在总开关下生效**：`enabled` 与 `/privacy off` 会关掉它；会话开关、`excludeProviders`、`excludeHosts` 不豁免出口——记忆是跨会话的。
 
-**不覆盖**：独立 MCP 子进程（`mcp__openviking__*` 工具调用走子进程自己的 `fetch`）、`node:http`／WebSocket、multipart 与附件内容、本地 `~/.openviking/pending`、`hook-state` 与笔记里的原文、已经上传的历史，以及其他 harness 的进程。实现与取舍见 [ADR-0042](docs/adr/0042-egress-to-stores.md)。
+**不覆盖**：独立 MCP 子进程（`mcp__openviking__*` 工具调用走子进程自己的 `fetch`）、`node:http`／WebSocket、URL 与查询串（只看 body）、multipart 与附件内容（默认整条请求被拒，`egressNonJson: 'pass'` 才放行且不脱敏）、本地 `~/.openviking/pending`、`hook-state` 与笔记里的原文、已经上传的历史，以及其他 harness 的进程。实现与取舍见 [ADR-0042](docs/adr/0042-egress-to-stores.md)。
 
 ## 脱敏范围
 
