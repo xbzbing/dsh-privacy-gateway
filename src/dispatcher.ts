@@ -9,7 +9,7 @@ import { errorName, type GatewayLogger } from './logger.ts'
 import { bypassedProvider, inModelCall } from './providers.ts'
 import { codingsOf, decodeBody, UnknownCoding } from './transport/coding.ts'
 import { ReplyDecoder } from './transport/decoder.ts'
-import { BodyTooLarge, BufferedRequest, RequestController } from './transport/request.ts'
+import { BufferedRequest, RequestController } from './transport/request.ts'
 import { isTunnel, requestInfo, targetHost } from './transport/target.ts'
 import { editHeaders, failRequest, headerValue } from './transport/wire.ts'
 
@@ -486,8 +486,6 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #warnedTunnels = new Set<string>()
   /** Providers whose unmasked requests were reported: once each, however many requests (docs/adr/0034). */
   readonly #warnedProviders = new Set<string>()
-  /** Egress hosts a body that is not JSON was let through to: each said once (docs/adr/0042). */
-  readonly #warnedEgress = new Set<string>()
   /** Set once the gateway is disposed: every request that still reaches it (through a layer that holds it) passes through. */
   bypass = false
   readonly [kGateway] = true
