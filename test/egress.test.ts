@@ -6,7 +6,8 @@ import type { AddressInfo } from 'node:net'
 import { deflateSync, gzipSync } from 'node:zlib'
 import { Dispatcher, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
-import { defaults, normalizeEgressHost } from '../src/config.ts'
+import { defaults, normalizeEgressHost, resolveConfig } from '../src/config.ts'
+import { canonicalHost } from '../src/egress/host.ts'
 import { BodyTooLarge } from '../src/transport/request.ts'
 import { MaskingDispatcher, decodeBody, installGateway } from '../src/dispatcher.ts'
 import { PrivacyEngine } from '../src/engine.ts'
@@ -372,6 +373,22 @@ test('egress hosts are normalized, so a pasted URL still names its target', () =
   assert.equal(normalizeEgressHost('memory.example:8008'), 'memory.example:8008')
   assert.equal(normalizeEgressHost('memory.example/path?x=1'), 'memory.example')
   assert.equal(normalizeEgressHost('   '), '')
+  assert.equal(normalizeEgressHost('memory.example.'), 'memory.example')
+  assert.equal(normalizeEgressHost('user:pw@memory.example'), 'memory.example')
+  assert.equal(normalizeEgressHost('[::1]:8008'), '[::1]:8008')
+  assert.equal(normalizeEgressHost('[::1]:443'), '[::1]')
+  assert.equal(normalizeEgressHost('memory.example:08080'), 'memory.example:8080')
+})
+
+test('a host a request names reads the same as the entry that lists it', () => {
+  // the request side comes from `URL`, which keeps a trailing dot, punycodes an
+  // international name, compresses a long IPv6 and normalises a port
+  const fromURL = (u: string): string => canonicalHost(new URL(u).host)?.host ?? ''
+  assert.equal(fromURL('http://memory.example./x'), normalizeEgressHost('memory.example'))
+  assert.equal(fromURL('http://münchen.example/x'), normalizeEgressHost('münchen.example'))
+  assert.equal(fromURL('http://münchen.example/x'), 'xn--mnchen-3ya.example')
+  assert.equal(fromURL('http://[0:0:0:0:0:0:0:1]:8080/x'), normalizeEgressHost('[::1]:8080'))
+  assert.equal(fromURL('http://memory.example:08080/x'), normalizeEgressHost('memory.example:8080'))
 })
 
 test('egressPersonal masks its values in the record too', () => {
@@ -410,6 +427,33 @@ test('a CONNECT aimed at an egress host is refused, and one through a proxy too'
   } as never)
   assert.equal(forwarded, 0)
   assert.equal((errors[0] as { code?: string }).code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+})
+
+test('a CONNECT to an IPv6 egress host is refused too', () => {
+  let forwarded = 0
+  const downstream = new (class extends Dispatcher {
+    override dispatch(): boolean {
+      forwarded++
+      return true
+    }
+  })()
+  const gateway = new MaskingDispatcher(downstream, new PrivacyEngine(randomBytes(32), defaults), {
+    egress: { hosts: () => ['[::1]:8008'], active: () => true, maxBytes: () => 1024, nonJson: () => 'block' },
+  })
+  const errors: unknown[] = []
+  gateway.dispatch({ method: 'CONNECT', origin: 'http://proxy.example:3128', path: '[::1]:8008' } as never, {
+    onRequestStart() {}, onResponseStart() {}, onResponseData() {}, onResponseEnd() {},
+    onResponseError(_c: unknown, err: unknown) { errors.push(err) },
+  } as never)
+  assert.equal(forwarded, 0)
+  assert.equal((errors[0] as { code?: string }).code, 'DSH_PRIVACY_GATEWAY_EGRESS')
+})
+
+test('several hosts pasted at once become several entries', () => {
+  const hosts = (raw: string[]): string[] => resolveConfig({ egressHosts: raw }).egressHosts.slice().sort()
+  assert.deepEqual(hosts(['a.example, b.example']), ['a.example', 'b.example'])
+  assert.deepEqual(hosts(['a.example\nb.example']), ['a.example', 'b.example'])
+  assert.deepEqual(hosts(['a.example, a.example:443']), ['a.example'])
 })
 
 test('an ambiguous JSON body is never sent, whatever egressNonJson says', async () => {

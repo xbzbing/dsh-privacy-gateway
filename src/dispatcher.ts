@@ -4,6 +4,7 @@ import { types as utilTypes } from 'node:util'
 import { Agent, Dispatcher, Dispatcher1Wrapper, FormData as UndiciFormData, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { RequestBlocked, type Exchange, type RedactionEngine, type RequestInfo } from './engine.ts'
+import { canonicalHost, type EgressTarget } from './egress/host.ts'
 import { bypassedProvider, currentSession, inModelCall } from './providers.ts'
 import { BodyTooLarge, BufferedRequest, RequestController } from './transport/request.ts'
 import { ReplyDecoder } from './transport/decoder.ts'
@@ -592,24 +593,24 @@ class RestoringHandler implements Handler {
 
 // ---- dispatcher ----------------------------------------------------------------
 
-function targetHost(opts: Options): { host: string; hostname: string } | undefined {
+function targetHost(opts: Options): EgressTarget | undefined {
   try {
     const url = new URL(opts.path, opts.origin)
-    return { host: url.host.toLowerCase(), hostname: url.hostname.toLowerCase() }
+    // the same reading of a host the configuration goes through, so a trailing
+    // dot, an international name or a long IPv6 spelling cannot make a target
+    // that is listed look unlisted (docs/adr/0042)
+    return canonicalHost(url.host)
   } catch {
     return undefined
   }
 }
 
 /** The host a CONNECT tunnel asks for, which lives in `path` rather than in the origin (the proxy). */
-function connectTarget(opts: Options): { host: string; hostname: string } | undefined {
+function connectTarget(opts: Options): EgressTarget | undefined {
   if (String(opts.method).toUpperCase() !== 'CONNECT') return undefined
-  const raw = String(opts.path ?? '').trim().toLowerCase()
-  const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(raw) ?? /^([^:/]+)(?::(\d+))?$/.exec(raw)
-  if (m === null) return undefined
-  const hostname = m[1] as string
-  const port = m[2]
-  return { host: port === undefined ? hostname : `${hostname}:${port}`, hostname }
+  // read the same way as any other target: the brackets an IPv6 literal needs
+  // stay on it, so it still matches the entry that names it
+  return canonicalHost(String(opts.path ?? ''))
 }
 
 /** Headers a session id may come in (oc2dsh sends x-opencode-session). */

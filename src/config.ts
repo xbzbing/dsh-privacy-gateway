@@ -4,6 +4,10 @@ import { createRequire } from 'node:module'
 // without one loses the form instead of failing this module's import
 import type Schema from '@deepseek-ai/schemastery'
 
+import { normalizeEgressHost, splitEgressHosts } from './egress/host.ts'
+
+export { normalizeEgressHost } from './egress/host.ts'
+
 /**
  * Plugin configuration (cordis config object, injected via cordis.patch.yml).
  *
@@ -284,30 +288,6 @@ function int(v: unknown, min: number, fallback: number): number {
   return typeof v === 'number' && Number.isFinite(v) && v >= min ? Math.floor(v) : fallback
 }
 
-/**
- * One `egressHosts` entry as the dispatcher compares it (docs/adr/0042). A
- * pasted URL loses its scheme, credentials and path, because the host a URL
- * resolves to never carries them; a default port goes too, for the same reason
- * — `https://memory.example` and `memory.example:443` name one target only
- * once the port a URL would drop is dropped here as well. An entry nothing is
- * left of is dropped rather than kept as an empty match.
- */
-export function normalizeEgressHost(raw: string): string {
-  let text = raw.trim().toLowerCase()
-  if (text === '') return ''
-  if (text.includes('://')) {
-    try {
-      text = new URL(text).host
-    } catch {
-      return ''
-    }
-  } else {
-    text = text.replace(/^\/+/, '').replace(/[/?#].*$/, '')
-  }
-  text = text.replace(/\.$/, '')
-  return text.replace(/:(?:80|443)$/, '')
-}
-
 function strings(v: unknown, fallback: string[] = []): string[] {
   if (!Array.isArray(v)) return fallback
   return v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
@@ -345,7 +325,9 @@ export function resolveConfig(config: PrivacyGatewayConfig = {}): ResolvedConfig
     shape: bool(c.shape, defaults.shape),
     restoreLog: bool(c.restoreLog, defaults.restoreLog),
     maskKeys: bool(c.maskKeys, defaults.maskKeys),
-    egressHosts: [...new Set(strings(c.egressHosts).map(normalizeEgressHost).filter((h) => h !== ''))],
+    // a paste of several lines or a comma-separated list is several targets
+    // (docs/adr/0042)
+    egressHosts: [...new Set(strings(c.egressHosts).flatMap(splitEgressHosts).map(normalizeEgressHost).filter((h) => h !== ''))],
     egressPersonal: bool(c.egressPersonal, defaults.egressPersonal),
     egressNonJson: c.egressNonJson === 'pass' ? 'pass' : 'block',
     egressMaxBytes: int(c.egressMaxBytes, 1024, defaults.egressMaxBytes),
