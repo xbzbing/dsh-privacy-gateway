@@ -2,9 +2,10 @@ import { cookieSpans, type CookieOptions } from './cookie.ts'
 import { decodedView, hint, inRaw, inStrings, lowerASCII, ruleSpans, SentMemo, wordSpans, type DecodedView } from './find.ts'
 import { noIDs, noNumbers, PERSONAL_KINDS, type Finder, type Found } from './ids.ts'
 import { multilineSpans } from './multiline.ts'
-import { tagOf } from './key.ts'
+import { egressTagFrom, egressTagOf, tagOf } from './key.ts'
 import type { KnownSpan, ValueTable } from './known.ts'
-import { bodies, hasPlaceholder } from './placeholder.ts'
+import { bodies, hasPlaceholder, NAMESPACE } from './placeholder.ts'
+import { KNOWN_KIND_SET } from './kinds.ts'
 import { rules } from './rules.ts'
 import { CRYPTO_BUDGET, MAX_KEYPAIR_TEXT, cryptoSpans, publicWalletHex, type CryptoBudget } from './crypto.ts'
 import { mnemonicSpans } from './mnemonic.ts'
@@ -33,6 +34,13 @@ export interface MaskOptions {
   context?: boolean
   /** A JSON key that reads as a value is masked too, the protocol's own keys aside (docs/adr/0029). */
   maskKeys?: boolean
+  /**
+   * A one-way request that leaves this machine for long-term storage
+   * (docs/adr/0042): every value goes as an EGRESS_REDACTED marker, never as a
+   * made-up key, and nothing is remembered, so no reply restorer can put a
+   * value back from what this request wrote.
+   */
+  egress?: boolean
 }
 
 /** Where in a request body a value was: the string's dotted path, and the role and block type around it. */
@@ -152,19 +160,48 @@ function canonicalKeypairValue(value: unknown, room: CryptoBudget): string | und
 }
 
 /**
+ * Whether one bare JSON array is a verified keypair, which has no string form a
+ * store could use: the model path refuses such a body, and so does egress
+ * (docs/adr/0041, 0042). The budget is per call, as each body gets its own.
+ */
+export function isVerifiedKeypair(raw: string, info: ArrayInfo): boolean {
+  return canonicalKeypair(raw, info, { left: CRYPTO_BUDGET }) !== undefined
+}
+
+/**
  * A chat (`messages`), Responses (`input`), Gemini and Vertex (`contents`) or
- * a completion (`prompt`, and `input` as one string) request: the shapes this
- * gateway rewrites.
+ * a completion (`prompt`, and `input` as one string) request, or one message of
+ * one: the shapes this gateway rewrites.
  */
 export function isModelRequest(doc: unknown): doc is Record<string, unknown> {
+  if (!isObject(doc)) return false
   return (
-    isObject(doc) &&
-    (Array.isArray(doc.messages) ||
-      Array.isArray(doc.input) ||
-      typeof doc.input === 'string' ||
-      Array.isArray(doc.contents) ||
-      typeof doc.prompt === 'string')
+    Array.isArray(doc.messages) ||
+    Array.isArray(doc.input) ||
+    typeof doc.input === 'string' ||
+    Array.isArray(doc.contents) ||
+    typeof doc.prompt === 'string' ||
+    isMessageEnvelope(doc)
   )
+}
+
+/** The roles a message carries: the vocabulary that tells one apart from a body that merely has a `role` field. */
+const MESSAGE_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool'])
+
+/**
+ * One message on its own instead of a request holding them: `role` and
+ * `content`, which is exactly what the walker already rewrites at
+ * `messages.<i>`. The session upload of a memory service sends each message
+ * this way when its batch endpoint is unavailable
+ * (`@openviking/dsh-memory-plugin`, `shared/batch-send.mjs:61`), so the same
+ * content left under a shape nothing recognised (docs/adr/0001). The role has
+ * to be a conversation role and the content a body of it, so a request that
+ * merely names one is not rewritten.
+ */
+function isMessageEnvelope(doc: Record<string, unknown>): boolean {
+  const role = doc.role
+  if (typeof role !== 'string' || !MESSAGE_ROLES.has(role.toLowerCase())) return false
+  return typeof doc.content === 'string' || Array.isArray(doc.content)
 }
 
 function definitions(doc: Record<string, unknown>): Array<readonly string[]> {
@@ -320,6 +357,13 @@ export class Masker {
    * placeholder. `id` is the placeholder or made-up key, as the record keeps it.
    */
   #standIn(kind: string, value: string, preview: boolean): { text: string; id: string } {
+    // An egress request is one-way: the marker names the kind and the value's
+    // hash, but no table keeps the value, and the restorer does not know the
+    // namespace (docs/adr/0042).
+    if (this.#options.egress) {
+      const id = egressTagOf(this.#key, kind, value)
+      return { text: id, id }
+    }
     if (this.#options.shape) {
       const [name, k] = splitName(value)
       const f = shapeOf(this.#key, kind, k)
@@ -327,6 +371,31 @@ export class Masker {
     }
     const p = preview ? tagOf(this.#key, kind, value) : this.placeholder(kind, value)
     return { text: p, id: p }
+  }
+
+  /**
+   * `text` with every model placeholder in it rewritten as the egress marker of
+   * the same value (docs/adr/0042). The head is derived again, so the stored
+   * marker names nothing this gateway can put a value back from, even for a
+   * value it masked for a model a moment earlier.
+   */
+  adoptEgress(text: string): string {
+    const found = bodies(text)
+    if (found.length === 0) return text
+    let out = text
+    // from the end: a replacement changes this span only, so the spans before it
+    // keep their offsets whatever the two namespaces' lengths are
+    for (let i = found.length - 1; i >= 0; i--) {
+      const f = found[i] as { start: number; end: number; namespace: string; kind: string; hash: string }
+      if (f.namespace !== NAMESPACE) continue
+      // The kind is content the text brought along. The gateway only ever
+      // writes its own kinds, so anything else is text pretending to be one,
+      // and a key can be short enough to sit in a kind: it is not carried over
+      // (docs/adr/0042).
+      const kind = KNOWN_KIND_SET.has(f.kind.toUpperCase()) ? f.kind : 'CUSTOM'
+      out = `${out.slice(0, f.start)}${egressTagFrom(this.#key, kind, f.hash)}${out.slice(f.end)}`
+    }
+    return out
   }
 
   #covers = (kind: string): boolean => {
@@ -478,12 +547,28 @@ export class Masker {
     // The brackets may go as JSON escapes (`\u27e6`), so the decoded view is
     // read first and its places mapped back onto the text as it came.
     const fixed: Range[] = [...keep]
+    // A one-way body may hold a marker some other text wrote. One that names a
+    // kind the gateway never writes cannot be trusted to be masking anything:
+    // it is left unprotected, so a value sitting in its "kind" is found and
+    // replaced like any other (docs/adr/0042).
+    const ours = (kind: string): boolean => !this.#options.egress || KNOWN_KIND_SET.has(kind.toUpperCase())
     if (view !== undefined) {
       const seen = bodies(view.text)
-      if (seen.length > 0) fixed.push(...inRaw(raw, view, seen.map((b) => ({ ...b, by: 'known' as const }))))
-    } else if (hasPlaceholder(raw)) fixed.push(...bodies(raw))
-    // nor inside a made-up key already there: one that came back unrestored is not a key of its own
-    if (this.#table.shapes > 0) fixed.push(...this.#table.shapeSpans(raw))
+      if (seen.length > 0) fixed.push(...inRaw(raw, view, seen.filter((b) => ours(b.kind)).map((b) => ({ ...b, by: 'known' as const }))))
+    } else if (hasPlaceholder(raw)) fixed.push(...bodies(raw).filter((b) => ours(b.kind)))
+    // Nor inside a made-up key already there: one that came back unrestored is
+    // not a key of its own. An egress body may not carry one either — the value
+    // table would put the real value back from it, and the model path's shape
+    // exemption is not one a store inherits — so there a made-up key is masked
+    // like the value it stands for (docs/adr/0042).
+    if (this.#table.shapes > 0) {
+      if (this.#options.egress) {
+        for (const sp of this.#table.shapeSpans(raw)) {
+          const kind = this.#table.shapeKind(sp.shape)
+          if (kind !== undefined) found.push({ start: sp.start, end: sp.end, kind, by: 'known' })
+        }
+      } else fixed.push(...this.#table.shapeSpans(raw))
+    }
     if (fixed.length > 0) found = found.filter((f) => !fixed.some((r) => overlaps(f, r)))
     // Keep exact raw forms bounded like PEM values; pathological formatting must not fill the value or audit tables.
     if (found.some((f) => byStart.get(f.start)?.end === f.end &&
@@ -607,8 +692,12 @@ export class Masker {
       return null
     }
     // Last-wins JSON.parse metadata cannot safely describe duplicate literal
-    // members, even when a later member hides the earlier model-request shape.
-    if (isObject(doc) && MODEL_ROOT_KEYS.some((key) => Object.hasOwn(doc, key))) {
+    // members, even when a later member hides the earlier model-request shape
+    // or, in a message body, the role or the content that made it one.
+    const memberShape =
+      isObject(doc) &&
+      (MODEL_ROOT_KEYS.some((key) => Object.hasOwn(doc, key)) || (Object.hasOwn(doc, 'role') && Object.hasOwn(doc, 'content')))
+    if (memberShape) {
       if (walkJSON(body, (_path, _shown, _key, value) => value, undefined, { rejectDuplicateKeys: true }) === null) {
         throw new Error('request body is JSON but could not be walked')
       }

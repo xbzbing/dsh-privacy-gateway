@@ -27,11 +27,12 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 - **出站脱敏**：使用确定性规则识别密钥、凭据及可选的个人信息，支持自定义敏感词。默认脱敏密钥与凭据，个人信息需单独开启；脱敏失败时请求不发出。
 - **两种工作模式**：`dispatcher`（默认）处理最终 JSON 模型请求；`llm/stream` 处理序列化前已支持的文本字段，不受后续传输方式或 body 格式影响。
 - **可选回复还原**：默认让占位符原样到达 agent 和会话日志；打开 `restoreLog` 后在工具执行和日志落盘前还原可映射的值，两者都可能拿到真值。
+- **出口脱敏（单向）**：按 host 为存储或记忆服务（例如 OpenViking）再开一条路径，内容离开本机前换成不还原的出口标记；不覆盖 MCP 子进程与独立进程。
 - **记录与统计**：查看替换位置、类型和异常记录；记录不保存已脱敏值的完整原文。插件详情页提供统计卡，也可开启会话「隐私保护」标签页。
 
 ## 工作模式
 
-在配置页的「拦截层」（`intercept`）选择模式，从下一次模型调用起生效，不用重启。两种模式**互斥**，共用同一套规则、占位符、内存值表与记录；差别在于脱敏时机和能看到的内容，并非一层包含另一层。
+在配置页的「拦截层」（`intercept`）选择模式，从下一次模型调用起生效，不用重启。**模型流量只走其中一层**，两者共用同一套规则、占位符、内存值表与记录；差别在于脱敏时机和能看到的内容，并非一层包含另一层。dispatcher 在两种模式下都保持安装：`llm/stream` 时它让所有模型请求原样通过，只留下出口脱敏（ADR-0042）。
 
 | 维度 | `dispatcher`（默认） | `llm/stream`（`intercept: stream`） |
 | --- | --- | --- |
@@ -49,6 +50,18 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 **如何选择**：需要处理最终 JSON 内容，或覆盖绕过 `llm/stream` 的全局 JSON 模型请求，选 `dispatcher`；需要让 DSH 模型调用中的文本在 multipart／表单、`node:http` 等后续传输前完成脱敏，选 `llm/stream`。
 
 当前 DSH 的 `llm/stream` 模式改写请求后会重走一次水瀑，上游监听器与 adapter/model 解析可能执行两次，但**厂商仍只收到一个请求**。默认保持 `dispatcher` 是出于宿主兼容，而不是它覆盖更全面。实现约束与已知限制见 [ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md)。
+
+## 出口脱敏
+
+有些插件会把会话原文交给这台机器之外的存储或记忆服务，服务端往往还会再调模型分析，因此「服务端收到」等于内容已经离开本机。`egressHosts` 为这类目标开一条**单向**路径：
+
+- **按 host 命中，不猜形状**：填 `host` 或 `host:port`（粘贴整条 URL 也可以，只取 host；不带端口表示该 host 的所有端口）；命中的 host 上任何带可读 body 的请求都处理——采集（批量与单条回退）、离线重放、召回查询、`PATCH /config` 都在内，与 `intercept` 选哪层无关，方法也不参与判断。
+- **只出不进**：命中的值换成 `⟦EGRESS_REDACTED:…⟧`，不写入值表；内容里已有的 `⟦DSH_REDACTED:…⟧` 改为出口标记。回复不还原，记忆里的标记也不会在之后某个模型轮次被换回真值。
+- **保留协议、去掉内容**：`role`、`type`、精确键名的 id、URI 与状态枚举按形状保留，记忆库仍能组装会话与检索；其余字符串（含 JSON 键）按同一套规则脱敏。模型路径的 `allow`、`shape`、`<env>`／工具定义保护不继承。
+- **失败就不发**：读不出来的 body（不是 JSON、不是有效 UTF-8）、重复键这类读不准的 JSON、超过 `egressMaxBytes`（默认 8 MiB，读取与解压都受限）、编码解不开、脱敏出错，一律不发送并留一条失败记录；`egressNonJson: 'pass'` 把「读不出来的 body」这一类改成原样发送，并在日志里为每个主机提示一次。
+- **只在总开关下生效**：`enabled` 与 `/privacy off` 会关掉它；会话开关、`excludeProviders`、`excludeHosts` 不豁免出口——记忆是跨会话的。
+
+**不覆盖**：独立 MCP 子进程（`mcp__openviking__*` 工具调用走子进程自己的 `fetch`）、`node:http`／WebSocket、URL 与查询串（只看 body）、multipart 与附件内容（默认整条请求被拒，`egressNonJson: 'pass'` 才放行且不脱敏）、本地 `~/.openviking/pending`、`hook-state` 与笔记里的原文、已经上传的历史，以及其他 harness 的进程。实现与取舍见 [ADR-0042](docs/adr/0042-egress-to-stores.md)。
 
 ## 脱敏范围
 
@@ -80,6 +93,10 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 | `record` | `true` | 保存脱敏记录；关闭后只保留内存统计与最近记录 |
 | `vendorView` | `false` | 仅 `dispatcher`：保留发出内容供对照，只留内存、不落盘 |
 | `showPanel` | `false` | 在会话顶部显示「隐私保护」标签页，可查看本会话记录与切换本会话脱敏 |
+| `egressHosts` | `[]` | 单向脱敏的目标 host（`host` 或 `host:port`，不区分大小写）；空即关闭 |
+| `egressPersonal` | `false` | 出口也脱敏个人信息；默认只脱敏密钥、凭据与 cookie |
+| `egressNonJson` | `block` | 目标 host 的非 JSON 请求：不发送，或原样发送 |
+| `egressMaxBytes` | `8388608` | 出口 body 上限，读取与解压后都检查 |
 
 `/privacy status` 查看状态，`/privacy test <文本>` 预览当前规则的替换效果。预览不是安全导出：未命中或被 `allow` 放行的原文仍可能出现在回答里。
 
@@ -87,7 +104,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 ## 能力边界
 
-它保护的是**发往模型的那一份文本**，不是所有出站流量，也不是磁盘上的静态数据。
+它保护的是**发往模型的文本**，以及配置为出口的 host 上的 JSON 请求体；不是所有出站流量，也不是磁盘上的静态数据。
 
 | 场景 | 边界 |
 | --- | --- |
@@ -98,6 +115,8 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 | 未识别内容 | 漏检和误伤都可能存在；短口令、明显占位写法、算法名及符合文件名判据的值有意不按通用凭据规则脱敏 |
 | 发出内容对照 | `vendorView` 副本仍可能含豁免或未命中的敏感原文，与会话日志同等敏感，不能当作无秘密的安全数据 |
 | 工具执行与合规 | 不阻止模型编写外发脚本；可选 `toolGuard` 只覆盖部分还原值外带场景，不能替代出口控制。记录证明发生过替换，不证明没有遗漏，也不构成合规认证 |
+| 存储／记忆服务的其他通道 | `egressHosts` 只覆盖宿主进程内经全局 dispatcher 的 HTTP 请求；MCP 子进程、`node:http`、WebSocket、附件、本地待发队列里的原文与已上传历史不在内 |
+| 出口 host 同时用于模型调用 | 以出口为先：该 host 的模型请求也不再还原；`egressHosts` 只应填存储或记忆服务 |
 
 真值与占位符的映射只留在当前进程内存，重启清空；仅靠值表记忆、当前规则无法识别的值，重启后仍可能原样发出。日志边界见 [ADR-0003](docs/adr/0003-restore-before-session-log.md)，保护区域见 [ADR-0004](docs/adr/0004-protected-regions.md)。
 

@@ -4,6 +4,20 @@ import type { Dispatcher } from 'undici'
 type Controller = Dispatcher.DispatchController
 type Handler = Dispatcher.DispatchHandler
 
+/**
+ * A body larger than the caller allowed: a one-way request to a store is not
+ * buffered past its budget, so the request fails instead of filling memory
+ * (docs/adr/0042). The message names the budget only, never the body.
+ */
+export class BodyTooLarge extends Error {
+  readonly limit: number
+  constructor(limit: number) {
+    super(`request body is past the ${limit}-byte limit`)
+    this.name = 'BodyTooLarge'
+    this.limit = limit
+  }
+}
+
 /** A stable controller from buffering through the last decoded response byte. */
 export class RequestController implements Controller {
   target: Controller | undefined
@@ -53,6 +67,16 @@ function bytes(value: unknown): Buffer | undefined {
   if (typeof value === 'string') return Buffer.from(value, 'utf8')
   if (value instanceof ArrayBuffer) return Buffer.from(value)
   if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  return undefined
+}
+
+/** How many bytes `value` will take as a body, where that is known without reading it. */
+function knownSize(value: unknown): number | undefined {
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8')
+  if (value instanceof ArrayBuffer) return value.byteLength
+  if (ArrayBuffer.isView(value)) return value.byteLength
+  // a Blob's size is exact and free, including a File backed by the disk
+  if (value instanceof Blob) return value.size
   return undefined
 }
 
@@ -135,19 +159,39 @@ export class BufferedRequest {
     })
   }
 
-  async read(): Promise<Buffer> {
+  /**
+   * The whole body, or `BodyTooLarge` once more than `maxBytes` arrived: the
+   * producer is released and the caller decides what an oversized body does.
+   * Without a budget this reads the body as it always has.
+   */
+  async read(maxBytes = Number.MAX_SAFE_INTEGER): Promise<Buffer> {
     if (this.controller.aborted) throw this.controller.reason
+    // A body whose size is known is refused before it is copied: a `File` on
+    // disk must not be read into memory only to find out it is too large
+    // (docs/adr/0042).
+    const known = knownSize(this.#body)
+    if (known !== undefined && known > maxBytes) {
+      this.#body = undefined
+      throw new BodyTooLarge(maxBytes)
+    }
     const direct = bytes(this.#body)
-    if (direct !== undefined) { this.#body = undefined; return direct }
+    if (direct !== undefined) {
+      this.#body = undefined
+      if (direct.length > maxBytes) throw new BodyTooLarge(maxBytes)
+      return direct
+    }
     if (this.#body instanceof Blob) {
       const pending = this.#body.arrayBuffer()
       this.#body = undefined
-      return Buffer.from(await this.#wait(pending))
+      const buffer = Buffer.from(await this.#wait(pending))
+      if (buffer.length > maxBytes) throw new BodyTooLarge(maxBytes)
+      return buffer
     }
     const source = this.#body as AsyncIterable<unknown> & Iterable<unknown>
     this.#iterator = source[Symbol.asyncIterator]?.() ?? source[Symbol.iterator]?.()
     if (!this.#iterator) throw new TypeError('unsupported request body')
     const chunks: Buffer[] = []
+    let total = 0
     try {
       for (;;) {
         if (this.controller.aborted) throw this.controller.reason
@@ -155,7 +199,9 @@ export class BufferedRequest {
         if (part.done) break
         const chunk = bytes(part.value)
         if (chunk === undefined) throw new TypeError(`unsupported request body chunk: ${typeof part.value}`)
+        total += chunk.length
         chunks.push(chunk)
+        if (total > maxBytes) throw new BodyTooLarge(maxBytes)
       }
       return Buffer.concat(chunks)
     } catch (err) {

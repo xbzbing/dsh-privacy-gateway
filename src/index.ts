@@ -244,25 +244,16 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   }
   let llm: StreamLlm | undefined
   let gateway: ReturnType<typeof installGateway> | undefined
-  let installedMode: Intercept | undefined
-  /** Installs the selected half and disposes the other, in both directions. */
+  /** The layer last announced in the log, so a mode edit says it once. */
+  let announced: Intercept | undefined
+  /**
+   * Installs the dispatcher once and keeps it installed. Under `llm/stream`
+   * `skip()` lets every model request by, so only the egress path is left in
+   * it: a memory service must be masked in either layer (docs/adr/0042).
+   */
   let streamWarned = false
-  const ensureMode = (mode: Intercept): void => {
-    if (installedMode === mode) return
-    gateway?.dispose()
-    gateway = undefined
-    // A failed install leaves no false installed state and is retried on the next explicit boundary.
-    installedMode = undefined
-    if (mode === 'stream') {
-      installedMode = mode
-      // The half cannot see the final body and has to call llm.stream again (docs/adr/0040): say so once, in the log the maintainer reads.
-      if (!streamWarned) {
-        streamWarned = true
-        ctx.logger.warn('dsh-privacy-gateway: intercept=stream: supported structured text in DSH llm/stream calls is masked before adapter serialization, independently of later transport or body format; content added after interception is outside this layer, and a masked request walks the waterfall again (the provider still gets one request); the final-body features maskKeys and vendorView do not apply, but text masking remains active; set intercept back to dispatcher to mask the final JSON body')
-      }
-      ctx.logger.info('dsh-privacy-gateway: masking on llm/stream')
-      return
-    }
+  const ensureGateway = (): ReturnType<typeof installGateway> => {
+    if (gateway) return gateway
     const skip = makeSkip({
       enabled: () => {
         const c = current()
@@ -270,10 +261,35 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
       },
       sessionOff: (session) => sessions.isOff(session),
     })
-    const installed = installGateway(engine, { excludeHosts: cfg.excludeHosts, skip, logger: ctx.logger })
-    gateway = installed
-    installedMode = mode
-    ctx.logger.info('dsh-privacy-gateway: installed in front of the global dispatcher')
+    gateway = installGateway(engine, {
+      excludeHosts: cfg.excludeHosts,
+      skip,
+      // one read of the configuration per request: the fields are live, and
+      // reading them one at a time would let a body be judged by two settings
+      egress: {
+        snapshot: () => {
+          const c = current()
+          return { active: engine.active && c.enabled, hosts: c.egressHosts, maxBytes: c.egressMaxBytes, nonJson: c.egressNonJson }
+        },
+      },
+      logger: ctx.logger,
+    })
+    return gateway
+  }
+  const ensureMode = (mode: Intercept): void => {
+    ensureGateway()
+    if (announced === mode) return
+    announced = mode
+    if (mode === 'stream') {
+      // The half cannot see the final body and has to call llm.stream again (docs/adr/0040): say so once, in the log the maintainer reads.
+      if (!streamWarned) {
+        streamWarned = true
+        ctx.logger.warn('dsh-privacy-gateway: intercept=stream: supported structured text in DSH llm/stream calls is masked before adapter serialization, independently of later transport or body format; content added after interception is outside this layer, and a masked request walks the waterfall again (the provider still gets one request); the final-body features maskKeys and vendorView do not apply, but text masking remains active; set intercept back to dispatcher to mask the final JSON body')
+      }
+      ctx.logger.info('dsh-privacy-gateway: masking on llm/stream; the dispatcher stays installed for egress hosts only')
+      return
+    }
+    ctx.logger.info('dsh-privacy-gateway: masking on the global dispatcher')
   }
   const face: PrivacyFace = {
     get active() {
@@ -508,7 +524,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     return () => {
       gateway?.dispose()
       gateway = undefined
-      installedMode = undefined
+      announced = undefined
       // A remount admits no new queries and waits for in-flight filesystem
       // operations to release their files, as well as the final record writes.
       return Promise.all([queries.dispose(), records.close()]).then(() => {})

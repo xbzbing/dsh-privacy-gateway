@@ -2,6 +2,7 @@ import type { ResolvedConfig } from './config.ts'
 import { valuesOf, whatOf, RecordStore, type DetectionActivity, type LoadedRecord, type MaskRecord } from './records.ts'
 import { ValueTable } from './redact/known.ts'
 import { Masker, PrivateArrayTypeError, type Hit, type MaskResult, type Place } from './redact/mask.ts'
+import { maskEgressJSON } from './redact/egress.ts'
 import { jsonEscape, walkJSON } from './redact/json.ts'
 import { decodedView } from './redact/find.ts'
 import { bodies } from './redact/placeholder.ts'
@@ -38,7 +39,22 @@ export interface Exchange {
 export interface RedactionEngine {
   /** The request as it goes, or null when it goes as it is (not a model request, or masking is off). Throws when masking fails. */
   maskRequest(body: string, info: RequestInfo): Exchange | null
+  /**
+   * An egress body as it goes, or null when it is not one JSON value (the
+   * dispatcher applies its non-JSON policy). Always one-way: no reply is ever
+   * restored from what this request wrote (docs/adr/0042). Throws when masking
+   * fails, and the request is then not sent.
+   */
+  maskEgress?(body: string, info: RequestInfo): EgressResult | null
+  /**
+   * Records that a request bound for a store was kept here, without having been
+   * masked: the record names the host and nothing of the body (docs/adr/0042).
+   */
+  noteEgressRejected?(host: string): void
 }
+
+/** A masked egress body: the text as it goes, how many places changed, and what changed them. */
+export type EgressResult = Pick<MaskResult, 'text' | 'n' | 'hits' | 'trueforms'>
 
 /** Where one structured string sits, and which protected region semantics apply to it. */
 export interface StructuredMaskMeta {
@@ -133,6 +149,14 @@ export class PrivacyEngine implements RedactionEngine {
   #masker: Masker
   /** Audit has no wire exemptions: allow, actions, protected regions and disabled categories cannot expose known values. */
   #auditMasker: Masker
+  /** The one-way masker of egress requests: its own markers, nothing remembered (docs/adr/0042). */
+  #egressMasker: Masker
+  /**
+   * The projection an egress record goes through. It also masks what
+   * `egressPersonal` took out, so a place or hint a record keeps cannot show a
+   * value the request itself replaced (docs/adr/0008, 0042).
+   */
+  #egressAuditMasker: Masker
   #restorer: Restorer
   /** Keep the bodies for the vendor view (config vendorView, dispatcher mode only); `reconfigure` changes it. */
   #keepViews: boolean
@@ -157,6 +181,8 @@ export class PrivacyEngine implements RedactionEngine {
     this.#table = new ValueTable(config.maxValues)
     this.#masker = this.#maskerFor(config)
     this.#auditMasker = this.#maskerFor(config, true)
+    this.#egressMasker = this.#egressMaskerFor(config)
+    this.#egressAuditMasker = this.#egressAuditMaskerFor(config)
     this.#restorer = new Restorer(this.#table, config.toolGuard)
     this.#keepViews = config.vendorView && config.intercept === 'dispatcher'
     this.#restoreLog = config.restoreLog
@@ -187,6 +213,35 @@ export class PrivacyEngine implements RedactionEngine {
   }
 
   /**
+   * The masker an egress body goes through: the same finders and the same HMAC
+   * key as the model path, so a value recognised there is recognised here, but
+   * its markers are EGRESS_REDACTED, nothing is remembered and no made-up key
+   * is written. `allow`, warn/block actions, `shape`, `<env>` protection and
+   * tool-definition preservation belong to model compatibility and do not apply
+   * to a store (docs/adr/0042).
+   */
+  #egressMaskerFor(config: ResolvedConfig): Masker {
+    return new Masker(this.#key, this.#table, {
+      secrets: config.secrets,
+      personal: config.egressPersonal,
+      protectEnvBlock: false,
+      protectTools: false,
+      words: config.words,
+      allow: [],
+      cookies: { names: config.cookieNames, keep: [] },
+      actions: {},
+      shape: false,
+      maskKeys: true,
+      context: config.recordContext,
+      egress: true,
+    })
+  }
+
+  #egressAuditMaskerFor(config: ResolvedConfig): Masker {
+    return this.#maskerFor({ ...config, personal: config.personal || config.egressPersonal }, true)
+  }
+
+  /**
    * The rules from `config` from the next request on (docs/adr/0021): the
    * finders and the reply guard are rebuilt, the value table stays, so a reply
    * to a request already sent is still restored. The log restore switch
@@ -197,6 +252,8 @@ export class PrivacyEngine implements RedactionEngine {
   reconfigure(config: ResolvedConfig): void {
     this.#masker = this.#maskerFor(config)
     this.#auditMasker = this.#maskerFor(config, true)
+    this.#egressMasker = this.#egressMaskerFor(config)
+    this.#egressAuditMasker = this.#egressAuditMaskerFor(config)
     this.#restorer = new Restorer(this.#table, config.toolGuard)
     this.#keepViews = config.vendorView && config.intercept === 'dispatcher'
     this.#restoreLog = config.restoreLog
@@ -544,6 +601,80 @@ export class PrivacyEngine implements RedactionEngine {
         if (this.views && this.#keepViews) this.views.put(rec.key, warnedView(sentText, r.warned, [...known, ...(r.trueforms ?? [])].map(([, placeholder]) => placeholder)))
       },
     }
+  }
+
+  /**
+   * One egress body as it goes (docs/adr/0042), or null when it is not one
+   * JSON value. Nothing about the request is remembered for restoration: the
+   * record keeps only what was masked, and the markers it wrote belong to a
+   * namespace the reply restorer does not know.
+   *
+   * A body with nothing to mask is recorded nothing, as on the model path; a
+   * body `walkJSON` cannot read unambiguously throws, and the dispatcher then
+   * fails the request (docs/adr/0005).
+   */
+  maskEgress(body: string, info: RequestInfo): EgressResult | null {
+    const started = performance.now()
+    const time = new Date().toISOString()
+    const masker = this.#egressMasker
+    const known = [...this.#auditForms, ...this.#table.trueforms()]
+    let project: (text: string) => string | undefined
+    let r: MaskResult | null
+    try {
+      r = maskEgressJSON(masker, body, info.host)
+    } catch (err) {
+      project = auditProjection(this.#egressAuditMasker, known)
+      this.records.add({
+        time,
+        what: 'egress',
+        host: project(info.host) ?? '',
+        tookMs: elapsed(started),
+        n: 0,
+        values: [],
+        restored: 0,
+        unmapped: 0,
+        failed: true,
+      })
+      throw err
+    }
+    if (r === null) return null
+    if (r.n === 0 && r.hits.length === 0) return { text: r.text, n: 0, hits: r.hits }
+    project = auditProjection(this.#egressAuditMasker, [...known, ...(r.trueforms ?? [])])
+    // The record keeps where each value was, never the value: the hits carry
+    // head/tail hints only, projected again under today's rules (docs/adr/0008, 0019).
+    const hits = r.hits.map((hit) => auditHit(hit, project))
+    this.records.add({
+      time,
+      what: 'egress',
+      host: project(info.host) ?? '',
+      tookMs: elapsed(started),
+      n: r.n,
+      values: valuesOf(hits),
+      restored: 0,
+      unmapped: 0,
+    })
+    return { text: r.text, n: r.n, hits }
+  }
+
+  /**
+   * A request bound for a store that this gateway kept here before masking it,
+   * or before it could read it at all (docs/adr/0042). The record names the
+   * host and the fact, never the body: a reader has to be able to tell a body
+   * that was refused from one that never existed.
+   */
+  noteEgressRejected(host: string): void {
+    const project = auditProjection(this.#egressAuditMasker, [...this.#auditForms, ...this.#table.trueforms()])
+    this.records.add({
+      time: new Date().toISOString(),
+      what: 'egress',
+      host: project(host) ?? '',
+      tookMs: 0,
+      n: 0,
+      values: [],
+      restored: 0,
+      unmapped: 0,
+      failed: true,
+    })
   }
 }
 

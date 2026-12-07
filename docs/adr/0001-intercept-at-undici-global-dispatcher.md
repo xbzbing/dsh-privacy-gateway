@@ -46,3 +46,11 @@
 形状白名单原先只认数组：`messages`（Chat Completions）、`input`（Responses）、`contents`（Gemini / Vertex）。embeddings 的字符串 `input` 与 completions 的字符串 `prompt` 不匹配，`maskJSON` 返回 null，dispatcher 把 body 原样发出：没有脱敏，也没有记录或提示。这是形状判定的盲区，不是有意的放行。
 
 现在字符串 `input` 与字符串 `prompt` 也按模型请求处理：其中的字符串走与其它字符串相同的查找器、动作和已知值逻辑。其余 JSON body 仍然不算模型请求，原样发出；非 JSON content-type 也不读。不认识的形状仍静默放行——判断 host 是否模型服务没有可靠依据，加告警会把普通 API 请求写成脱敏记录。README 写明覆盖范围。
+
+### 补充（2026-12-07）：单条消息也算模型请求
+
+`messages` 里的每一条是 `{role, content}`。把这一条原样拆出来单独发，内容一字不差，只是外面没有 `messages`：body 的根键成了 `role` 与 `content`，形状白名单认不出来，`maskJSON` 返回 null，dispatcher 把它原样发出，没有脱敏也没有记录。OpenViking 的会话插件正是这样发——batch 端点回 404/405 时回落到 `sessions/<id>/messages`（`@openviking/dsh-memory-plugin` 的 `shared/batch-send.mjs:61`），待发队列重放也走这一条（`shared/pending-queue.mjs:424`）。
+
+现在这种 body 也按模型请求处理，走同一条 walker：`messages.<i>` 怎么改写，它就怎么改写。判据收窄到「一个消息」本身——`role` 必须落在会话角色词表（`system`、`developer`、`user`、`assistant`、`tool`，不区分大小写），`content` 必须是字符串或数组；只写其中一个、或 `role` 不是会话角色的 body 仍然原样发出。重复成员检查同步覆盖这两个根键，免得后写的成员把形状藏起来。
+
+代价是：第三方接口若恰好以 `{role, content}` 作 body 而语义不是消息，它的内容会被改写。角色词表把这面收到最小；改这条判定时要同时看进程里其它插件的出站 body。

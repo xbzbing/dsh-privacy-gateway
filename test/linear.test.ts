@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 
 import { versionValue } from '../src/redact/checks.ts'
 import { ValueTable } from '../src/redact/known.ts'
-import { format } from '../src/redact/placeholder.ts'
+import { format, NAMESPACE } from '../src/redact/placeholder.ts'
 import { Masker } from '../src/redact/mask.ts'
 import { Restorer } from '../src/redact/restore.ts'
 
@@ -21,6 +21,18 @@ function ms(f: () => unknown): number {
   const t = performance.now()
   f()
   return performance.now() - t
+}
+
+/**
+ * The best of `runs` measurements of `f`. These tests are about super-linear
+ * behaviour, not throughput: one scheduler spike on a loaded runner must not
+ * turn a linear implementation red, and a quadratic one is over budget on
+ * every run.
+ */
+function best(runs: number, f: () => unknown): number {
+  let out = Number.POSITIVE_INFINITY
+  for (let i = 0; i < runs; i++) out = Math.min(out, ms(f))
+  return out
 }
 
 function setup() {
@@ -56,7 +68,7 @@ test('long runs that once made a pattern read the rest of the text from every pl
     'MYSQL_PWD='.repeat(5000),
   ]
   for (const s of texts) {
-    const t = ms(() => masker.maskText(s)) + ms(() => masker.maskText(s, true))
+    const t = best(3, () => masker.maskText(s)) + best(3, () => masker.maskText(s, true))
     assert.ok(t < 500, `${s.slice(0, 12)}…: took ${t} ms`)
   }
 })
@@ -71,7 +83,7 @@ test('a full table fills and matches in linear time, even when every value share
   const table = new ValueTable(4999)
   const values = Array.from({ length: 4999 }, (_, i) => `sk-proj-${i.toString(36).padStart(5, '0')}${'aB3xY9'.repeat(4)}`)
   const fill = ms(() => {
-    for (let i = 0; i < values.length; i++) table.put(format('API_KEY', hash8(i)), 'API_KEY', values[i] as string)
+    for (let i = 0; i < values.length; i++) table.put(format('API_KEY', hash8(i), NAMESPACE), 'API_KEY', values[i] as string)
   })
   assert.equal(table.size, 4999)
   assert.ok(fill < 200, `fill took ${fill} ms`)

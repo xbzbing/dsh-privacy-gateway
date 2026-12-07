@@ -4,7 +4,7 @@
  * machine's.
  */
 
-import { hasPlaceholder } from './placeholder.ts'
+import { startsWithPlaceholder } from './placeholder.ts'
 
 /**
  * A URL's host: after the scheme and any user:password@, up to a port, a
@@ -66,8 +66,11 @@ function hostsOf(text: string, out: Set<string>): void {
     for (const m of text.matchAll(URL_HOST)) {
       const scheme = (m[1] as string).toLowerCase()
       const host = (m[2] as string).toLowerCase()
-      // a host with a placeholder in it is no host: the URL is the tool's own text
-      if (LOCAL_SCHEMES.has(scheme) || isLocalHost(host) || hasPlaceholder(host)) continue
+      // a host that starts with a placeholder is no host: the URL is the tool's
+      // own text. A host that merely holds the namespace in passing is still a
+      // host to look at, or a name could carry a value past this check
+      // (docs/adr/0037)
+      if (LOCAL_SCHEMES.has(scheme) || isLocalHost(host) || startsWithPlaceholder(host)) continue
       out.add(host)
     }
   }

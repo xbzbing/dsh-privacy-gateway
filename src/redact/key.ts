@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-import { format } from './placeholder.ts'
+import { EGRESS_NAMESPACE, format, NAMESPACE } from './placeholder.ts'
 
 export const KEY_BYTES = 32
 
@@ -57,13 +57,41 @@ function base32Head(bytes: Uint8Array): string {
 }
 
 /**
+ * The 8 base32 characters a value of `kind` hashes to, before any namespace:
+ * the first 5 bytes of HMAC-SHA256(key, kind NUL value) (docs/adr/0002).
+ */
+function headOf(key: Uint8Array, kind: string, value: string): string {
+  const mac = createHmac('sha256', key).update(`${kind}\0${value}`, 'utf8').digest()
+  return base32Head(mac)
+}
+
+/**
+ * The head an egress marker of the same value carries: the model head run
+ * through the key once more, so the two namespaces never share a hash
+ * (docs/adr/0042). A marker a store holds therefore names nothing the value
+ * table knows — not even after the same value was masked for a model, and not
+ * when the namespace in the stored text is edited to the model's.
+ */
+export function egressHeadOf(key: Uint8Array, head: string): string {
+  return base32Head(createHmac('sha256', key).update(`EGRESS\0${head.toLowerCase()}`, 'utf8').digest())
+}
+
+/**
  * The placeholder a value of `kind` goes as: `⟦DSH_REDACTED:KIND_xxxxxxxx⟧`,
- * the hash part the first 8 base32 characters of HMAC-SHA256(key, kind NUL
- * value). The same value is the same placeholder every time, so a
- * conversation's history reads the same turn after turn and masking it again
- * changes nothing. The protocol is `placeholder.ts`'s (docs/adr/0037).
+ * the hash part the head above. The same value is the same placeholder every
+ * time, so a conversation's history reads the same turn after turn and masking
+ * it again changes nothing. The protocol is `placeholder.ts`'s (docs/adr/0037).
  */
 export function tagOf(key: Uint8Array, kind: string, value: string): string {
-  const mac = createHmac('sha256', key).update(`${kind}\0${value}`, 'utf8').digest()
-  return format(kind, base32Head(mac))
+  return format(kind, headOf(key, kind, value), NAMESPACE)
+}
+
+/** The one-way marker a value of `kind` goes as on its way to a store (docs/adr/0042). */
+export function egressTagOf(key: Uint8Array, kind: string, value: string): string {
+  return format(kind, egressHeadOf(key, headOf(key, kind, value)), EGRESS_NAMESPACE)
+}
+
+/** The egress marker of a model placeholder of `kind` whose head is `head` (docs/adr/0042). */
+export function egressTagFrom(key: Uint8Array, kind: string, head: string): string {
+  return format(kind, egressHeadOf(key, head), EGRESS_NAMESPACE)
 }

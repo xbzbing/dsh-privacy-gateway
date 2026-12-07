@@ -61,8 +61,8 @@ export interface UnknownNote {
   tool?: true
 }
 
-/** chat, embeddings, count or search, by the request's path. */
-export type What = 'chat' | 'embeddings' | 'count' | 'search'
+/** chat, embeddings, count or search, by the request's path; egress for a one-way body to a store (docs/adr/0042). */
+export type What = 'chat' | 'embeddings' | 'count' | 'search' | 'egress'
 
 /**
  * Whether a reply was actually read for placeholders and destinations, and
@@ -398,7 +398,7 @@ export function decodeRecord(line: string): LoadedRecord | undefined {
     const out: LoadedRecord = {
       time: r.time, n: r.n, values,
       tookMs: (r.tookMs as number | undefined) ?? 0,
-      what: r.what === 'embeddings' || r.what === 'count' || r.what === 'search' ? r.what : 'chat',
+      what: r.what === 'embeddings' || r.what === 'count' || r.what === 'search' || r.what === 'egress' ? r.what : 'chat',
       host: typeof r.host === 'string' ? r.host : '',
       restored: (r.restored as number | undefined) ?? 0,
       unmapped: (r.unmapped as number | undefined) ?? 0,
@@ -616,7 +616,10 @@ export class RecordStore {
     addRecord(this.#day(day), rec)
     this.#ring.push(rec)
     if (this.#ring.length > this.#o.keepRecords) this.#ring.splice(0, this.#ring.length - this.#o.keepRecords)
-    this.#failStreak = rec.failed ? this.#failStreak + 1 : 0
+    // A body bound for a store is not a model call: its failures are not the
+    // streak that says model masking keeps failing, and a successful memory
+    // write must not clear that warning either (docs/adr/0042).
+    if (rec.what !== 'egress') this.#failStreak = rec.failed ? this.#failStreak + 1 : 0
     if (this.#o.dir) {
       this.#queue.push({ day, line: JSON.stringify(rec) })
       this.#schedule()

@@ -1,33 +1,32 @@
-import zlib from 'node:zlib'
 import { types as utilTypes } from 'node:util'
 
 import { Agent, Dispatcher, Dispatcher1Wrapper, FormData as UndiciFormData, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
-import { RequestBlocked, type Exchange, type RedactionEngine, type RequestInfo } from './engine.ts'
-import { bypassedProvider, currentSession, inModelCall } from './providers.ts'
-import { BufferedRequest, RequestController } from './transport/request.ts'
+import { EgressInterceptor, type EgressOptions } from './egress/intercept.ts'
+import { RequestBlocked, type Exchange, type RedactionEngine } from './engine.ts'
+import { EGRESS_CODE, PrivacyGatewayError } from './errors.ts'
+import { errorName, type GatewayLogger } from './logger.ts'
+import { bypassedProvider, inModelCall } from './providers.ts'
+import { codingsOf, decodeBody, UnknownCoding } from './transport/coding.ts'
 import { ReplyDecoder } from './transport/decoder.ts'
+import { BufferedRequest, RequestController } from './transport/request.ts'
+import { isTunnel, requestInfo, targetHost } from './transport/target.ts'
+import { editHeaders, failRequest, headerValue } from './transport/wire.ts'
+
+// what the plugin and its callers have always imported from here, now that the
+// helpers live where both halves can reach them
+export { EGRESS_CODE, PrivacyGatewayError } from './errors.ts'
+export { errorName, type GatewayLogger } from './logger.ts'
+export { decodeBody } from './transport/coding.ts'
+export { editHeaders } from './transport/wire.ts'
+export type { EgressOptions, EgressSnapshot } from './egress/intercept.ts'
 
 type Options = Dispatcher.DispatchOptions
 type Handler = Dispatcher.DispatchHandler
 type Controller = Dispatcher.DispatchController
 type IncomingHeaders = Parameters<NonNullable<Handler['onResponseStart']>>[2]
 
-/** The error a request fails with when masking throws: it is not sent (docs/adr/0005). */
-export class PrivacyGatewayError extends Error {
-  /** DSH_PRIVACY_GATEWAY_FAIL_CLOSED when masking failed, DSH_PRIVACY_GATEWAY_BLOCKED when a block action stopped the request. */
-  readonly code: string
-  constructor(message: string, options?: { cause?: unknown }, code = 'DSH_PRIVACY_GATEWAY_FAIL_CLOSED') {
-    super(`dsh-privacy-gateway: ${message}`, options)
-    this.code = code
-    this.name = 'PrivacyGatewayError'
-  }
-}
-
-export interface GatewayLogger {
-  warn(...args: unknown[]): void
-}
-
+/** The egress path as one request reads it: one snapshot, so a body cannot be checked against two different settings. */
 /** `logger` with whatever its `warn` throws dropped. */
 function quiet(logger: GatewayLogger): GatewayLogger {
   return {
@@ -46,20 +45,12 @@ export interface MaskingDispatcherOptions {
   excludeHosts?: readonly string[]
   /** True for a request that goes on as it is, whatever it holds: one a provider in excludeProviders sends (docs/adr/0018). */
   skip?: () => boolean
+  /** The one-way egress path, when configured (docs/adr/0042). */
+  egress?: EgressOptions
   logger?: GatewayLogger
 }
 
 const wrapHandler = (Dispatcher1Wrapper as unknown as { wrapHandler(h: unknown): Handler }).wrapHandler
-
-/**
- * The class name of `err`, for a log line: an error's message and stack may
- * quote the request body it came from, so they are never logged or passed on
- * (docs/adr/0005). A name that is not a plain identifier is just "Error".
- */
-export function errorName(err: unknown): string {
-  const name = err instanceof Error ? err.name : typeof err
-  return /^[A-Za-z_$][\w$]{0,63}$/.test(name) ? name : 'Error'
-}
 
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 
@@ -97,66 +88,6 @@ function unwrapDisposed(d: Dispatcher): Dispatcher {
   return d
 }
 
-// ---- headers -------------------------------------------------------------------
-
-type HeaderInput = Options['headers']
-
-/** Every header of `headers`, in any of the forms undici takes (a record, flat pairs, an array of pairs, an iterable), as [name, value] entries. */
-function headerEntries(headers: HeaderInput): Array<[string, unknown]> {
-  if (!headers) return []
-  if (Array.isArray(headers)) {
-    if (headers.length > 0 && Array.isArray(headers[0])) {
-      return (headers as unknown as Array<[unknown, unknown]>).map(([k, v]) => [String(k), v])
-    }
-    const out: Array<[string, unknown]> = []
-    for (let i = 0; i + 1 < headers.length; i += 2) out.push([String(headers[i]), headers[i + 1]])
-    return out
-  }
-  if (typeof (headers as Iterable<unknown>)[Symbol.iterator] === 'function') {
-    return [...(headers as Iterable<[unknown, unknown]>)].map(([k, v]) => [String(k), v])
-  }
-  return Object.entries(headers as Record<string, unknown>)
-}
-
-/** The value of header `name` in any of the forms undici takes, or undefined. */
-export function headerValue(headers: HeaderInput, name: string): string | undefined {
-  const want = name.toLowerCase()
-  for (const [k, v] of headerEntries(headers)) {
-    if (k.toLowerCase() === want && v != null) return Array.isArray(v) ? v.join(', ') : String(v)
-  }
-  return undefined
-}
-
-/**
- * `headers` with each header named (in lower case) in `set` given its value
- * there, or taken out where that is null. A header in `set` the request lacks
- * is added only when `add` names it. Nothing to change gives `headers` back
- * as it was; a change gives flat [name, value, …] pairs, the one list form
- * every undici version reads the same way.
- */
-export function editHeaders(headers: HeaderInput, set: Readonly<Record<string, string | null>>, add: readonly string[] = []): HeaderInput {
-  const entries = headerEntries(headers)
-  const has = (k: string): boolean => Object.hasOwn(set, k)
-  const present = new Set(entries.map(([k]) => k.toLowerCase()).filter(has))
-  const added = add.filter((k) => has(k) && set[k] != null && !present.has(k))
-  if (present.size === 0 && added.length === 0) return headers
-  const out: Array<string | string[]> = []
-  const done = new Set<string>()
-  for (const [k, v] of entries) {
-    const low = k.toLowerCase()
-    if (has(low)) {
-      const value = set[low]
-      if (value == null || done.has(low)) continue
-      done.add(low)
-      out.push(k, value)
-    } else if (v != null) {
-      out.push(k, Array.isArray(v) ? v.map(String) : String(v))
-    }
-  }
-  for (const k of added) out.push(k, set[k] as string)
-  return out as unknown as HeaderInput
-}
-
 function incomingValue(headers: IncomingHeaders, name: string): string {
   const v = (headers as Record<string, string | string[] | undefined> | undefined)?.[name]
   return Array.isArray(v) ? v.join(', ') : (v ?? '')
@@ -185,60 +116,6 @@ function withoutRaw(controller: Controller, names: readonly string[]): Controlle
       return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
     },
   })
-}
-
-// ---- content codings -----------------------------------------------------------
-
-/** The content codings a body was encoded with, in the order they were applied; identity left out (docs/adr/0025). */
-export function codingsOf(value: string | undefined): string[] {
-  if (value === undefined) return []
-  return value
-    .split(',')
-    .map((c) => c.trim().toLowerCase())
-    .filter((c) => c !== '' && c !== 'identity')
-}
-
-/** A coding the gateway cannot take off a body: the request it is on is not sent. */
-class UnknownCoding extends Error {
-  constructor(coding: string) {
-    // a header value, not body text; cut and kept to token characters all the same
-    super(`unsupported content-encoding ${coding.replace(/[^\w.+-]/g, '?').slice(0, 32)}`)
-    this.name = 'UnknownCoding'
-  }
-}
-
-type ZstdZlib = typeof zlib & { zstdDecompressSync?: (b: Buffer) => Buffer }
-
-/** Takes one coding off `body`; throws when the coding is unknown or the body is not in it. */
-function decodeOnce(body: Buffer, coding: string): Buffer {
-  switch (coding) {
-    case 'gzip':
-    case 'x-gzip':
-      return zlib.gunzipSync(body)
-    case 'deflate':
-      // "deflate" is meant to be zlib-wrapped; some clients send it raw
-      try {
-        return zlib.inflateSync(body)
-      } catch {
-        return zlib.inflateRawSync(body)
-      }
-    case 'br':
-      return zlib.brotliDecompressSync(body)
-    case 'zstd': {
-      const z = zlib as ZstdZlib
-      if (typeof z.zstdDecompressSync !== 'function') throw new UnknownCoding(coding)
-      return z.zstdDecompressSync(body)
-    }
-    default:
-      throw new UnknownCoding(coding)
-  }
-}
-
-/** `body` with every coding in `codings` taken off, the last applied first. */
-export function decodeBody(body: Buffer, codings: readonly string[]): Buffer {
-  let out = body
-  for (let i = codings.length - 1; i >= 0; i--) out = decodeOnce(out, codings[i] as string)
-  return out
 }
 
 // ---- request body --------------------------------------------------------------
@@ -288,22 +165,6 @@ function isReadableBody(body: Body): boolean {
 }
 
 /** Delivers `err` to a handler whose request was never dispatched. */
-function failRequest(handler: Handler, err: Error): void {
-  const controller: Controller = {
-    aborted: false,
-    paused: false,
-    reason: null,
-    abort() {},
-    pause() {},
-    resume() {},
-  }
-  try {
-    handler.onResponseError?.(controller, err)
-  } catch {
-    // a legacy handler with no onError rethrows: nobody is left to tell
-  }
-}
-
 // ---- reply ---------------------------------------------------------------------
 
 /** The reply kinds that are restored: `whole` at its end, `stream` event by event, `lines` one JSON document per line. */
@@ -549,41 +410,6 @@ class RestoringHandler implements Handler {
 
 // ---- dispatcher ----------------------------------------------------------------
 
-function targetHost(opts: Options): { host: string; hostname: string } | undefined {
-  try {
-    const url = new URL(opts.path, opts.origin)
-    return { host: url.host.toLowerCase(), hostname: url.hostname.toLowerCase() }
-  } catch {
-    return undefined
-  }
-}
-
-/** Headers a session id may come in (oc2dsh sends x-opencode-session). */
-const SESSION_HEADERS = ['x-opencode-session', 'x-session-id', 'session_id']
-
-function requestInfo(opts: Options): RequestInfo {
-  const t = targetHost(opts)
-  let session: string | undefined
-  for (const name of SESSION_HEADERS) {
-    session = headerValue(opts.headers, name)
-    if (session) break
-  }
-  // dsh's own calls carry no header (or an empty one): the `llm/stream` listener knows their session (docs/adr/0020)
-  session ||= currentSession()
-  let path = String(opts.path ?? '')
-  try {
-    path = new URL(path, 'http://x').pathname
-  } catch {
-    // as it came
-  }
-  return { host: t?.host ?? '', path, ...(session ? { session: session.slice(0, 128) } : {}) }
-}
-
-/** An upgrade (a WebSocket's handshake, undici's `upgrade()`) or a CONNECT tunnel: after it, the bytes go past the dispatcher. */
-function isTunnel(opts: Options): boolean {
-  return Boolean(opts.upgrade) || String(opts.method).toUpperCase() === 'CONNECT'
-}
-
 function tunnelName(opts: Options): string {
   const u = typeof opts.upgrade === 'string' ? opts.upgrade : ''
   return /^[\w.+-]{1,32}$/.test(u) ? u : String(opts.method).toUpperCase() === 'CONNECT' ? 'CONNECT' : 'upgraded'
@@ -648,6 +474,7 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #engine: RedactionEngine
   readonly #excludeHosts: readonly string[]
   readonly #skip: (() => boolean) | undefined
+  readonly #egress: EgressInterceptor | undefined
   readonly #logger: GatewayLogger | undefined
   #layers: Layer[]
   readonly #fallback: Dispatcher
@@ -674,6 +501,17 @@ export class MaskingDispatcher extends Dispatcher {
     this.#skip = options.skip
     // a logger that throws must not keep a failed request from failing
     this.#logger = options.logger && quiet(options.logger)
+    // built after the logger: the egress path reports what it lets through
+    this.#egress =
+      options.egress === undefined
+        ? undefined
+        : new EgressInterceptor({ engine, options: options.egress, downstream: () => this.downstream(), hop: kHop, ...(this.#logger === undefined ? {} : { logger: this.#logger }) })
+    // An engine that cannot mask egress refuses every body bound for a store
+    // rather than sending one: say so once, where it is installed, instead of
+    // leaving each request to fail on its own (docs/adr/0042).
+    if (this.#egress !== undefined && typeof engine.maskEgress !== 'function') {
+      this.#logger?.warn('dsh-privacy-gateway: this engine cannot mask egress, so every body bound for an egress host will be refused')
+    }
   }
 
   /**
@@ -786,6 +624,27 @@ export class MaskingDispatcher extends Dispatcher {
       return next.dispatch({ ...opts, [kHop]: next } as Options, handler)
     }
     if (!this.bypass) this.heal?.()
+    // A one-way request to a store is decided before any model bypass: a
+    // session or provider switch must never hand a memory service content the
+    // user asked this gateway to mask (docs/adr/0042).
+    const egress = this.bypass ? undefined : this.#egress?.target(opts)
+    if (egress !== undefined) {
+      if (isTunnel(opts)) {
+        // the bytes after an upgrade never reach the gateway, and a store is
+        // not a transport this gateway may leave a body to unmasked
+        this.#logger?.warn(`dsh-privacy-gateway: a ${tunnelName(opts)} connection to egress host ${egress.host} was refused: its messages cannot be masked`)
+        failRequest(wrapHandler(handler), new PrivacyGatewayError('a WebSocket or other upgraded connection to an egress host cannot be masked, it was not opened', undefined, EGRESS_CODE))
+        return true
+      }
+      if (this.#egress?.carries(opts) === true) {
+        // the interceptor fails its own request on every path it knows; this
+        // catches the one it does not, so a caller is never left waiting
+        void this.#egress.intercept(opts, wrapHandler(handler), egress).catch((err: unknown) => {
+          failRequest(wrapHandler(handler), err instanceof Error ? err : new Error(String(err)))
+        })
+        return true
+      }
+    }
     // An explicit bypass comes first, then the call: a tunnel is refused only where masking would
     // apply and a model call opened it. This order is the rule, not an optimisation — /privacy off
     // or a session with masking off must let a model call's tunnel by too (docs/adr/0032).

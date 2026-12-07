@@ -274,7 +274,7 @@ function readRecord(r: MaskRecord): MaskRecord {
   return {
     ...rest,
     host: text(rawHost) ?? '',
-    what: rawWhat === 'chat' || rawWhat === 'embeddings' || rawWhat === 'count' || rawWhat === 'search' ? rawWhat : 'chat',
+    what: rawWhat === 'chat' || rawWhat === 'embeddings' || rawWhat === 'count' || rawWhat === 'search' || rawWhat === 'egress' ? rawWhat : 'chat',
     tookMs: count(rawTook),
     n: count(r.n),
     restored: count(r.restored),

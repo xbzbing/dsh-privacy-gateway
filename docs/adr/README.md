@@ -54,3 +54,4 @@
 | [ADR-0039](0039-record-traceability.md) | 历史记录查询、匿名未知证据与会话导航 | Accepted | 界面 |
 | [ADR-0040](0040-llm-stream-and-intercept-modes.md) | llm/stream 结构化脱敏半与 intercept 双模式互斥，默认 dispatcher | Accepted | 架构 |
 | [ADR-0041](0041-deterministic-detection-scope.md) | 确定性检测的格式与语境边界 | Accepted | 脱敏 |
+| [ADR-0042](0042-egress-to-stores.md) | 存储类出口的单向脱敏，不覆盖 MCP 子进程 | Accepted | 架构 |

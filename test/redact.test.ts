@@ -7,7 +7,7 @@ import { join } from 'node:path'
 
 import { loadKey, tagOf } from '../src/redact/key.ts'
 import { ValueTable } from '../src/redact/known.ts'
-import { bodies, format } from '../src/redact/placeholder.ts'
+import { bodies, format, NAMESPACE } from '../src/redact/placeholder.ts'
 import { Masker, type MaskOptions } from '../src/redact/mask.ts'
 import { newTally, Restorer } from '../src/redact/restore.ts'
 import { notASlug } from '../src/redact/rules.ts'
@@ -106,6 +106,28 @@ test('maskJSON leaves what is not a model request alone', () => {
   assert.equal(masker.maskJSON('not json'), null)
   assert.equal(masker.maskJSON(JSON.stringify({ query: OPENAI })), null)
   assert.equal(masker.maskJSON(JSON.stringify({ messages: 'x' })), null)
+})
+
+test('one message on its own is a model request (docs/adr/0001)', () => {
+  const { masker } = setup()
+  const single = masker.maskJSON(JSON.stringify({ role: 'user', content: `my key is ${OPENAI}` }))
+  assert.ok(single)
+  assert.equal(single.n, 1)
+  assert.ok(!single.text.includes(OPENAI))
+  assert.match(single.text, /⟦DSH_REDACTED:API_KEY_[a-z2-7]{8}⟧/)
+  // the same entry as it sits in `messages`: a block array for a content body
+  const blocks = masker.maskJSON(JSON.stringify({ role: 'Assistant', content: [{ type: 'text', text: `gh ${GITHUB}` }] }))
+  assert.ok(blocks)
+  assert.ok(!blocks.text.includes(GITHUB))
+  // the role vocabulary is what tells a message from a body that only names one
+  assert.equal(masker.maskJSON(JSON.stringify({ role: 'admin', content: `key ${OPENAI}` })), null)
+  assert.equal(masker.maskJSON(JSON.stringify({ role: 'user', text: `key ${OPENAI}` })), null)
+  assert.equal(masker.maskJSON(JSON.stringify({ role: 'user', content: 42 })), null)
+})
+
+test('a message body whose duplicate members hide its shape is not walked', () => {
+  const { masker } = setup()
+  assert.throws(() => masker.maskJSON('{"role":"user","content":"a","content":"b"}'), /duplicate object keys/)
 })
 
 test('maskJSON keeps every byte it does not mask', () => {
@@ -213,7 +235,7 @@ test('the stream restorer restores data lines split across chunks and passes the
 test('the value table drops its oldest half when full', () => {
   const table = new ValueTable(100)
   // real placeholders: as it rebuilds, the table reads each key's kind again (ADR-0037)
-  const key = (i: number): string => format('K', hash8(i))
+  const key = (i: number): string => format('K', hash8(i), NAMESPACE)
   for (let i = 0; i < 100; i++) table.put(key(i), 'K', `v${i}`)
   table.put(key(100), 'K', 'new')
   assert.equal(table.size, 51)

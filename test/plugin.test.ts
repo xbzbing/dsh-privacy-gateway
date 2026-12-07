@@ -101,10 +101,11 @@ test('apply installs the gateway and its disposal puts the previous dispatcher b
     for (const d of disposers) d()
     assert.equal(getGlobalDispatcher(), before)
 
-    // stream mode never touches the global dispatcher at all
+    // stream mode keeps the dispatcher installed as the egress carrier, and turns
+    // every model request over to the structured half (docs/adr/0040, 0042)
     disposers.length = 0
     apply({ logger, effect: (fn) => disposers.push(fn()) }, { intercept: 'stream' })
-    assert.equal(getGlobalDispatcher(), before)
+    assert.ok(getGlobalDispatcher() instanceof MaskingDispatcher)
     for (const d of disposers) d()
     assert.equal(getGlobalDispatcher(), before)
   } finally {
@@ -144,13 +145,15 @@ test('intercept defaults to dispatcher and hot-switches the halves in both direc
     await run()
     config.intercept = 'stream'
     await run()
-    assert.equal(getGlobalDispatcher(), before, 'the old gateway is disposed on the way to stream')
+    // the gateway stays in front of the global dispatcher for egress hosts; its
+    // skip lets every model request through to the structured half (docs/adr/0042)
+    assert.ok(getGlobalDispatcher() instanceof MaskingDispatcher, 'the gateway stays as the egress carrier on the way to stream')
     config.intercept = 'dispatcher'
     await run()
     assert.ok(getGlobalDispatcher() instanceof MaskingDispatcher, 'a switch back installs a live gateway again')
     config.intercept = 'stream'
     await run()
-    assert.equal(getGlobalDispatcher(), before, 'the second switch disposes it again')
+    assert.ok(getGlobalDispatcher() instanceof MaskingDispatcher, 'the second switch keeps one gateway, not two')
   } finally {
     for (const d of disposers.splice(0)) await d()
     if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME

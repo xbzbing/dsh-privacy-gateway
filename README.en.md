@@ -27,6 +27,7 @@ The first install in the default web profile works without a restart. Use the pl
 - **Outbound redaction**: deterministic rules recognize secrets, credentials and optional personal data, with custom sensitive terms supported. Secrets and credentials are masked by default; personal data requires a separate switch. Masking failures stop the request.
 - **Two working modes**: `dispatcher` (default) handles final JSON model requests; `llm/stream` handles supported text fields before serialization, independently of the transport or body format used afterwards.
 - **Optional reply restoration**: placeholders reach the agent and session log unchanged by default. With `restoreLog` on, mapped values are restored before tool execution and logging, and both may receive real values.
+- **One-way egress masking**: per-host masking for storage or memory services (for example OpenViking) so content is replaced with non-restorable egress markers before it leaves this machine; MCP child processes and separate processes are not covered.
 - **Records and statistics**: inspect replacement locations, types and anomalies without storing the complete originals of masked values. A statistics card appears on the plugin detail page, with an optional session Privacy tab.
 
 ## Working mode
@@ -49,6 +50,18 @@ Supported `llm/stream` text includes messages and system prompts, tool-call argu
 **Choosing a mode**: use `dispatcher` for final JSON content or global JSON model requests bypassing `llm/stream`; use `llm/stream` to mask text in DSH model calls before transports such as multipart / forms or `node:http`.
 
 With current DSH, rewriting a request in `llm/stream` mode runs the waterfall again. Upstream listeners and adapter/model resolution may execute twice, but **the vendor still receives only one request**. The default remains `dispatcher` for host compatibility, not because it covers everything more completely. See [ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md) for implementation constraints and known limits.
+
+## Egress masking
+
+Some plugins hand the session's text to a storage or memory service on another machine, which then runs a model over it, so “the server received it” means the content has left this machine. `egressHosts` opens a **one-way** path for those targets:
+
+- **Matched by host, not by shape**: list a `host` or `host:port` (a whole URL works too; only its host is kept, and no port means every port of that host); every request with a readable body to that host is handled — capture (batch and single fallback), offline replay, recall queries and `PATCH /config` included — whichever layer `intercept` selects, whatever the method.
+- **Outbound only**: matched values become `⟦EGRESS_REDACTED:…⟧` and are never written to the value table; an existing `⟦DSH_REDACTED:…⟧` in the same content moves to the egress namespace. Replies are not restored, and a stored marker cannot be turned back into its value in a later model turn.
+- **Keep the protocol, drop the content**: `role`, `type`, exact-name ids, URIs and status enums are kept by shape so the store can still assemble sessions and search; every other string, JSON keys included, goes through the same rules. The model path's `allow`, `shape`, `<env>` and tool-definition protection do not carry over.
+- **Fail closed**: a body that is not JSON or UTF-8, JSON that cannot be read unambiguously (duplicate keys), exceeds `egressMaxBytes` (8 MiB by default, enforced while reading and inside decompression), or fails to mask is not sent. `egressNonJson: 'pass'` only turns “not JSON” into sending it as it is with one log line.
+- **Under the master switch only**: `enabled` and `/privacy off` turn it off; per-session switches, `excludeProviders` and `excludeHosts` do not exempt egress — memory is shared across sessions.
+
+**Not covered**: the separate MCP child process (`mcp__openviking__*` tool calls use its own `fetch`), `node:http` / WebSocket, URLs and query strings (bodies only), multipart and attachment contents (the whole request is refused by default; `egressNonJson: 'pass'` lets it through unmasked), the originals in the local `~/.openviking/pending`, `hook-state` and note files, history already uploaded, and other harnesses' processes. See [ADR-0042](docs/adr/0042-egress-to-stores.md).
 
 ## What is masked
 
@@ -80,6 +93,10 @@ Edit everyday settings on this plugin's Configure page. Changes are saved immedi
 | `record` | `true` | Save redaction records; when off, retain only in-memory statistics and recent records |
 | `vendorView` | `false` | `dispatcher` only: keep sent content for comparison, in memory rather than on disk |
 | `showPanel` | `false` | Show the session Privacy tab for records and a per-session redaction switch |
+| `egressHosts` | `[]` | One-way masking targets (`host` or `host:port`, case-insensitive); empty turns it off |
+| `egressPersonal` | `false` | Mask personal data on egress too; secrets, credentials and cookies are masked either way |
+| `egressNonJson` | `block` | A non-JSON request to a target: do not send, or send as it is |
+| `egressMaxBytes` | `8388608` | Egress body limit, checked while reading and after decoding |
 
 Use `/privacy status` for status and `/privacy test <text>` to preview substitutions under current rules. A preview is not a safe export: unmatched or allow-listed originals may still appear in the answer.
 
@@ -87,7 +104,7 @@ See the [ADR index](docs/adr/README.md) for advanced settings and design notes. 
 
 ## Capability boundaries
 
-The gateway protects **the copy of text sent to a model**, not all outbound traffic or data at rest.
+The gateway protects **the text sent to a model**, plus JSON request bodies to hosts configured for egress; not all outbound traffic or data at rest.
 
 | Case | Boundary |
 | --- | --- |
@@ -98,6 +115,8 @@ The gateway protects **the copy of text sent to a model**, not all outbound traf
 | Unrecognized content | Misses and false positives are possible. Short passwords, obvious template values, algorithm names and values meeting the filename criteria are deliberately excluded from generic credential rules |
 | Sent-content comparison | `vendorView` copies can still contain exempt or unmatched sensitive originals and are as sensitive as session logs, not secret-free data |
 | Tool execution and compliance | Does not stop a model writing exfiltration scripts. Optional `toolGuard` covers only some restored-value exfiltration cases and is not egress control. Records prove a substitution happened, not that nothing was missed, and are not a compliance certification |
+| Other channels to a storage or memory service | `egressHosts` covers HTTP requests in the host process through the global dispatcher only; the MCP child process, `node:http`, WebSocket, attachments, originals in the local pending queue and uploaded history are outside it |
+| An egress host that also serves model calls | Egress wins: model requests to it are not restored either. List storage or memory services only |
 
 Mappings between real values and placeholders stay in the current process's memory and clear on restart. A value remembered only by the table, but unrecognizable by current rules, may go out unchanged after a restart. See [ADR-0003](docs/adr/0003-restore-before-session-log.md) for logging boundaries and [ADR-0004](docs/adr/0004-protected-regions.md) for protected regions.
 

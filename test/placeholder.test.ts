@@ -21,9 +21,9 @@ function setup(options: MaskOptions = all) {
 const shape = (kind: string, hash = HASH): string => `${OPEN}${NAMESPACE}:${kind}_${hash}${CLOSE}`
 
 test('a placeholder is the namespace, the kind and the hash between two brackets (docs/adr/0037)', () => {
-  assert.equal(format('API_KEY', HASH), OPEN + NAMESPACE + ':API_KEY_' + HASH + CLOSE)
+  assert.equal(format('API_KEY', HASH, NAMESPACE), OPEN + NAMESPACE + ':API_KEY_' + HASH + CLOSE)
   // the kind is upper case and the hash lower, whatever goes in
-  assert.equal(format('api_key', 'YRP' + '4V35F'), format('API_KEY', HASH))
+  assert.equal(format('api_key', 'YRP' + '4V35F', NAMESPACE), format('API_KEY', HASH, NAMESPACE))
   assert.equal(kindOf(shape('PRIVATE_KEY')), 'PRIVATE_KEY')
   assert.equal(kindOf(shape('EMAIL').toLowerCase()), 'EMAIL')
   assert.equal(kindOf('{{SECRET_mpklbomv}}'), '', 'the old braces name no kind now')
@@ -78,7 +78,7 @@ test('the tail a stream holds is what may still become a placeholder', () => {
 })
 
 test('the longest placeholder the masker writes stays under MAX_PLACEHOLDER', () => {
-  const longest = format('K'.padEnd(24, 'K').slice(0, 24), HASH)
+  const longest = format('K'.padEnd(24, 'K').slice(0, 24), HASH, NAMESPACE)
   assert.equal([...longest].length, MAX_PLACEHOLDER)
 })
 
@@ -137,9 +137,9 @@ test('a value masked under the old braces is not put back: it is history text no
 test('a placeholder still reads after the table rebuilds a key’s kind (review of PR #3)', () => {
   const HASHES = ['aaaa' + 'aaaa', 'bbbb' + 'bbbb', 'cccc' + 'cccc', 'dddd' + 'dddd', 'eeee' + 'eeee']
   const table = new ValueTable(2)
-  for (const h of HASHES) table.put(format('API_KEY', h), 'API_KEY', `v-${h}`)
+  for (const h of HASHES) table.put(format('API_KEY', h, NAMESPACE), 'API_KEY', `v-${h}`)
   // the rebuild read each key's kind: a scan after that must still find one
-  const last = format('API_KEY', HASHES[4] as string)
+  const last = format('API_KEY', HASHES[4] as string, NAMESPACE)
   assert.equal(table.get(last), `v-${HASHES[4]}`)
   assert.equal(bodies(last).length, 1)
   assert.equal(new Restorer(table).restoreText(`key ${last}`), `key v-${HASHES[4]}`)

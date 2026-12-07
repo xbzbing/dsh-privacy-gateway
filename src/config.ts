@@ -4,6 +4,10 @@ import { createRequire } from 'node:module'
 // without one loses the form instead of failing this module's import
 import type Schema from '@deepseek-ai/schemastery'
 
+import { normalizeEgressHost, splitEgressHosts } from './egress/host.ts'
+
+export { normalizeEgressHost } from './egress/host.ts'
+
 /**
  * Plugin configuration (cordis config object, injected via cordis.patch.yml).
  *
@@ -22,6 +26,9 @@ export type ToolGuard = 'off' | 'warn' | 'block'
 
 /** Where the gateway masks: the undici global dispatcher (the default) or the experimental llm/stream waterfall. */
 export type Intercept = 'stream' | 'dispatcher'
+
+/** What a body bound for an egress host does when it is not one JSON value (docs/adr/0042). */
+export type EgressNonJson = 'block' | 'pass'
 
 /** excludeProviders' description. */
 export const EXCLUDE_PROVIDERS_DESCRIPTION = '不脱敏的 provider / Providers whose requests are not masked'
@@ -135,6 +142,22 @@ export interface PrivacyGatewayConfig {
   /** Dispatcher only: mask unprotected final JSON keys; stream text masking is independent (docs/adr/0029). */
   maskKeys?: boolean
   /**
+   * Hosts (a `host` or `host:port`, in any case) whose request bodies are
+   * masked one-way before they leave this machine: a memory or storage service
+   * this session's content is handed to, never a model endpoint (docs/adr/0042).
+   * Empty turns the path off.
+   */
+  egressHosts?: string[] | LiveValue<string[]>
+  /** Mask personal data (emails, supported phone formats, ID and bank card numbers) on egress hosts too. */
+  egressPersonal?: boolean | LiveValue<boolean>
+  /**
+   * A body bound for an egress host that is not one JSON value: `block` (the
+   * default) does not send it, `pass` sends it as it is and says so in the log.
+   */
+  egressNonJson?: EgressNonJson | LiveValue<EgressNonJson>
+  /** The most bytes an egress body may hold, read and after decoding; past it the request is not sent. */
+  egressMaxBytes?: number
+  /**
    * Offer a Privacy tab at the top of the session, in its view strip (docs/adr/0017).
    * Volatile: cordis hands it over as a live reference the detail page's
    * switch updates without remounting the plugin.
@@ -187,6 +210,10 @@ function settingsSchema(Schema: SchemaFactory): ConfigSchema {
     shape: Schema.boolean().default(false).volatile(),
     restoreLog: Schema.boolean().default(false).volatile(),
     maskKeys: Schema.boolean().default(true).volatile(),
+    egressHosts: Schema.array(Schema.string()).default([]).volatile(),
+    egressPersonal: Schema.boolean().default(false).volatile(),
+    egressNonJson: Schema.union(['block', 'pass'] as const).default('block').volatile(),
+    egressMaxBytes: Schema.number().step(1).min(1024).default(8 * 1024 * 1024),
     cookieNames: Schema.array(Schema.string()).default([]),
     cookieKeep: Schema.array(Schema.string()).default(['lang', 'locale', 'theme', 'tz']),
     protectEnvBlock: Schema.boolean().default(true),
@@ -208,10 +235,17 @@ function settingsSchema(Schema: SchemaFactory): ConfigSchema {
 /** What the configuration page edits; absent on a host that does not resolve schemastery. */
 export const Config: ConfigSchema | undefined = schemaFactory === undefined ? undefined : settingsSchema(schemaFactory)
 
-export type ResolvedConfig = Required<Omit<PrivacyGatewayConfig, 'showPanel' | 'excludeProviders' | 'intercept'>> & { showPanel: boolean; excludeProviders: string[]; intercept: Intercept }
+export type ResolvedConfig = Required<Omit<PrivacyGatewayConfig, 'showPanel' | 'excludeProviders' | 'intercept' | 'egressHosts' | 'egressPersonal' | 'egressNonJson'>> & {
+  showPanel: boolean
+  excludeProviders: string[]
+  intercept: Intercept
+  egressHosts: string[]
+  egressPersonal: boolean
+  egressNonJson: EgressNonJson
+}
 
 /** The volatile fields the gateway rebuilds its rules and stores from; intercept is in it so a mode edit reaches `current()` at once (showPanel and excludeProviders are read where they are used). */
-export const LIVE_FIELDS = ['enabled', 'intercept', 'secrets', 'personal', 'words', 'allow', 'toolGuard', 'shape', 'restoreLog', 'maskKeys', 'record', 'keepDays', 'vendorView', 'recordContext'] as const
+export const LIVE_FIELDS = ['enabled', 'intercept', 'secrets', 'personal', 'words', 'allow', 'toolGuard', 'shape', 'restoreLog', 'maskKeys', 'egressHosts', 'egressPersonal', 'egressNonJson', 'record', 'keepDays', 'vendorView', 'recordContext'] as const
 
 /** A string that changes when one of LIVE_FIELDS does. */
 export function liveMark(cfg: ResolvedConfig): string {
@@ -230,6 +264,10 @@ export const defaults: ResolvedConfig = {
   shape: false,
   restoreLog: false,
   maskKeys: true,
+  egressHosts: [],
+  egressPersonal: false,
+  egressNonJson: 'block',
+  egressMaxBytes: 8 * 1024 * 1024,
   cookieNames: [],
   cookieKeep: ['lang', 'locale', 'theme', 'tz'],
   protectEnvBlock: true,
@@ -287,6 +325,14 @@ export function resolveConfig(config: PrivacyGatewayConfig = {}): ResolvedConfig
     shape: bool(c.shape, defaults.shape),
     restoreLog: bool(c.restoreLog, defaults.restoreLog),
     maskKeys: bool(c.maskKeys, defaults.maskKeys),
+    // a paste of several lines or a comma-separated list is several targets
+    // (docs/adr/0042)
+    egressHosts: [...new Set(strings(c.egressHosts).flatMap(splitEgressHosts).map(normalizeEgressHost).filter((h) => h !== ''))],
+    egressPersonal: bool(c.egressPersonal, defaults.egressPersonal),
+    egressNonJson: c.egressNonJson === 'pass' ? 'pass' : 'block',
+    // the schema's floor is the floor here too: a value under it is raised, not
+    // silently replaced by the default (docs/adr/0042)
+    egressMaxBytes: Math.max(1024, int(c.egressMaxBytes, 1024, defaults.egressMaxBytes)),
     cookieNames: strings(c.cookieNames),
     cookieKeep: strings(c.cookieKeep, defaults.cookieKeep),
     protectEnvBlock: bool(c.protectEnvBlock, defaults.protectEnvBlock),

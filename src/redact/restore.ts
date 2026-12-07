@@ -2,7 +2,7 @@ import { externalHosts } from './guard.ts'
 import { knownKind } from './kinds.ts'
 import type { ValueTable } from './known.ts'
 import { asJSON, jsonEscape, KEPT, SIGNATURE_KEYS, walkJSON } from './json.ts'
-import { bodies, CLOSE, format, OPEN, tailLen } from './placeholder.ts'
+import { bodies, CLOSE, format, NAMESPACE, OPEN, tailLen } from './placeholder.ts'
 
 /**
  * What a reply had put back, for the record: places per placeholder, the
@@ -329,7 +329,12 @@ export class Restorer {
       const a = view ? (view.at[f.start] as number) : f.start
       const z = view ? (view.at[f.end] as number) : f.end
       if (a < last) continue
-      const p = format(f.kind, f.hash)
+      // An egress marker was written for a one-way request: putting a value back
+      // would undo exactly what it promised. Its head is derived from the model
+      // one, so a marker whose namespace was edited to this one still names a
+      // head the table does not hold (docs/adr/0042).
+      if (f.namespace !== NAMESPACE) continue
+      const p = format(f.kind, f.hash, NAMESPACE)
       const v = this.#table.get(p)
       if (v === undefined) {
         // only a placeholder written exactly as the masker writes one counts:
@@ -696,4 +701,3 @@ function argumentsText(text: string): ToolText | undefined {
   })
   return t
 }
-
