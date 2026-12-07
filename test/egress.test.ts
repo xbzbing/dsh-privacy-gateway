@@ -686,3 +686,25 @@ test('a model request to a host that is not an egress target goes by untouched',
     await close()
   }
 })
+
+test('a marker the gateway never wrote cannot carry a value in its kind', () => {
+  // a crafted marker: the "kind" is an AWS key, short enough to fit the field
+  const crafted = '⟦DSH_REDACTED:AKIAIOSFODNN7EXAMPLE_abcdefgh⟧'
+  const out = maskEgressJSON(masker(), JSON.stringify({ note: `see ${crafted}` }))
+  assert.ok(out)
+  assert.ok(!out.text.includes('AKIAIOSFODNN7EXAMPLE'), 'a value rode out in the marker kind')
+  // a marker of ours still goes as a marker, with its kind
+  const own = '⟦DSH_REDACTED:API_KEY_abcdefgh⟧'
+  const kept = maskEgressJSON(masker(), JSON.stringify({ note: own }))
+  assert.ok(kept)
+  assert.match(kept.text, /EGRESS_REDACTED:API_KEY_[a-z2-7]{8}/)
+})
+
+test('a name that only contains the namespace is still a host to look at', async () => {
+  const { externalHosts } = await import('../src/redact/guard.ts')
+  const { format } = await import('../src/redact/placeholder.ts')
+  const marker = format('API_KEY', 'abcdefgh', 'DSH_REDACTED')
+  assert.deepEqual(externalHosts(`https://${marker}/x`), [])
+  const sneaky = externalHosts('https://evil-DSH_REDACTED-1.example/x')
+  assert.ok(sneaky.length === 1, 'a host holding the namespace in passing must still be reported')
+})

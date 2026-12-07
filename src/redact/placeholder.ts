@@ -137,6 +137,19 @@ export function hasPlaceholder(s: string): boolean {
 }
 
 /**
+ * Whether `s` starts with a placeholder: a masked URL's host is one the
+ * placeholders cut short, so the part before the colon begins with the
+ * opening bracket or a namespace. A name that merely holds the namespace in
+ * passing does not start with one, and stays a host the gateway looks at
+ * (docs/adr/0037).
+ */
+export function startsWithPlaceholder(s: string): boolean {
+  if (s.startsWith(OPEN)) return true
+  const upper = s.toUpperCase()
+  return upper.startsWith(NAMESPACE) || upper.startsWith(EGRESS_NAMESPACE)
+}
+
+/**
  * How much of the end of `s` may be the start of a placeholder the next piece
  * of a stream finishes: from a ⟦ or a namespace on, up to a body that is not
  * whole yet, or a last word that starts the namespace (`d`, `ds`, `dsh_`).

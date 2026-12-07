@@ -5,6 +5,7 @@ import { multilineSpans } from './multiline.ts'
 import { egressTagFrom, egressTagOf, tagOf } from './key.ts'
 import type { KnownSpan, ValueTable } from './known.ts'
 import { bodies, hasPlaceholder, NAMESPACE } from './placeholder.ts'
+import { KNOWN_KIND_SET } from './kinds.ts'
 import { rules } from './rules.ts'
 import { CRYPTO_BUDGET, MAX_KEYPAIR_TEXT, cryptoSpans, publicWalletHex, type CryptoBudget } from './crypto.ts'
 import { mnemonicSpans } from './mnemonic.ts'
@@ -367,7 +368,12 @@ export class Masker {
     for (let i = found.length - 1; i >= 0; i--) {
       const f = found[i] as { start: number; end: number; namespace: string; kind: string; hash: string }
       if (f.namespace !== NAMESPACE) continue
-      out = `${out.slice(0, f.start)}${egressTagFrom(this.#key, f.kind, f.hash)}${out.slice(f.end)}`
+      // The kind is content the text brought along. The gateway only ever
+      // writes its own kinds, so anything else is text pretending to be one,
+      // and a key can be short enough to sit in a kind: it is not carried over
+      // (docs/adr/0042).
+      const kind = KNOWN_KIND_SET.has(f.kind.toUpperCase()) ? f.kind : 'CUSTOM'
+      out = `${out.slice(0, f.start)}${egressTagFrom(this.#key, kind, f.hash)}${out.slice(f.end)}`
     }
     return out
   }
@@ -521,10 +527,15 @@ export class Masker {
     // The brackets may go as JSON escapes (`\u27e6`), so the decoded view is
     // read first and its places mapped back onto the text as it came.
     const fixed: Range[] = [...keep]
+    // A one-way body may hold a marker some other text wrote. One that names a
+    // kind the gateway never writes cannot be trusted to be masking anything:
+    // it is left unprotected, so a value sitting in its "kind" is found and
+    // replaced like any other (docs/adr/0042).
+    const ours = (kind: string): boolean => !this.#options.egress || KNOWN_KIND_SET.has(kind.toUpperCase())
     if (view !== undefined) {
       const seen = bodies(view.text)
-      if (seen.length > 0) fixed.push(...inRaw(raw, view, seen.map((b) => ({ ...b, by: 'known' as const }))))
-    } else if (hasPlaceholder(raw)) fixed.push(...bodies(raw))
+      if (seen.length > 0) fixed.push(...inRaw(raw, view, seen.filter((b) => ours(b.kind)).map((b) => ({ ...b, by: 'known' as const }))))
+    } else if (hasPlaceholder(raw)) fixed.push(...bodies(raw).filter((b) => ours(b.kind)))
     // Nor inside a made-up key already there: one that came back unrestored is
     // not a key of its own. An egress body may not carry one either — the value
     // table would put the real value back from it, and the model path's shape
