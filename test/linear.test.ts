@@ -23,6 +23,18 @@ function ms(f: () => unknown): number {
   return performance.now() - t
 }
 
+/**
+ * The best of `runs` measurements of `f`. These tests are about super-linear
+ * behaviour, not throughput: one scheduler spike on a loaded runner must not
+ * turn a linear implementation red, and a quadratic one is over budget on
+ * every run.
+ */
+function best(runs: number, f: () => unknown): number {
+  let out = Number.POSITIVE_INFINITY
+  for (let i = 0; i < runs; i++) out = Math.min(out, ms(f))
+  return out
+}
+
 function setup() {
   const table = new ValueTable(5000)
   const masker = new Masker(randomBytes(32), table, { secrets: true, personal: true, protectEnvBlock: true, protectTools: true })
@@ -56,7 +68,7 @@ test('long runs that once made a pattern read the rest of the text from every pl
     'MYSQL_PWD='.repeat(5000),
   ]
   for (const s of texts) {
-    const t = ms(() => masker.maskText(s)) + ms(() => masker.maskText(s, true))
+    const t = best(3, () => masker.maskText(s)) + best(3, () => masker.maskText(s, true))
     assert.ok(t < 500, `${s.slice(0, 12)}…: took ${t} ms`)
   }
 })
