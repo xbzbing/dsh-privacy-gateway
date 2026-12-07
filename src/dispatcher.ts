@@ -637,7 +637,11 @@ export class MaskingDispatcher extends Dispatcher {
         return true
       }
       if (this.#egress?.carries(opts) === true) {
-        void this.#egress.intercept(opts, wrapHandler(handler), egress)
+        // the interceptor fails its own request on every path it knows; this
+        // catches the one it does not, so a caller is never left waiting
+        void this.#egress.intercept(opts, wrapHandler(handler), egress).catch((err: unknown) => {
+          failRequest(wrapHandler(handler), err instanceof Error ? err : new Error(String(err)))
+        })
         return true
       }
     }
