@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-![Privacy Gateway: matched, non-exempt sensitive text becomes placeholders before reaching the model; replies keep placeholders by default](docs/assets/screenshots/0-banner-en.png)
+![Privacy Gateway: secrets and credentials become placeholders before they leave, and the process's outbound requests are recorded per destination](docs/assets/screenshots/0-banner-en.png)
 
 A process-level redaction gateway for DSH. Matched, non-exempt secrets, credentials, personal data and custom terms in text sent to models become placeholders. Replies keep placeholders by default; enable `restoreLog` to restore real values. Two working modes, `dispatcher` and `llm/stream`, mask the final JSON request body or structured text before adapter serialization, respectively.
 
@@ -28,8 +28,8 @@ The first install in the default web profile works without a restart. Use the pl
 - **Two working modes**: `dispatcher` (default) handles final JSON model requests; `llm/stream` handles supported text fields before serialization, independently of the transport or body format used afterwards.
 - **Optional reply restoration**: placeholders reach the agent and session log unchanged by default. With `restoreLog` on, mapped values are restored before tool execution and logging, and both may receive real values.
 - **One-way egress masking**: per-host masking for storage or memory services (for example OpenViking) so content is replaced with non-restorable egress markers before it leaves this machine; MCP child processes and separate processes are not covered.
-- **Records and statistics**: inspect replacement locations, types and anomalies without storing the complete originals of masked values. A statistics card appears on the plugin detail page, with an optional session Privacy tab. A new record names the layer that handled it (`dispatcher` or `llm/stream`), so records from before and after a switch are never mixed up; a record written before the field existed shows no layer.
-- **Outbound inventory**: counts the requests that pass through the global dispatcher during the current run, those never sent included, per destination, with declared volume and handling (masked path / egress masked / handed to the stream layer / passed through / not sent); a session's Privacy tab shows that session's own share. Observation only, never blocking; query strings and request content are not kept, and a restart starts it over.
+- **Records and statistics**: inspect replacement locations, types and anomalies without storing the complete originals of masked values. The plugin detail page shows a statistics card whose two tabs — masking records and outbound requests — show one list at a time, with an optional session Privacy tab. A new record on the model path names the layer that handled it (`dispatcher` or `llm/stream`), so records from before and after a switch are never mixed up; a record written before the field existed shows no layer. Egress records carry no layer — that path runs under either layer — and name themselves “egress”.
+- **Outbound inventory**: counts the requests that pass through the global dispatcher during the current run, those never sent included, and per destination lists count, declared traffic, methods, hottest paths, handling (masked path / egress masked / handed to the stream layer / passed through / not sent) and the last one, plus a latest-requests table; a session's Privacy tab shows that session's own share. For now it only records; it does not block a request. Query strings and request content are not kept, and a restart starts it over.
 
 ## Working mode
 
@@ -59,7 +59,7 @@ Some plugins hand the session's text to a storage or memory service on another m
 - **Matched by host, not by shape**: list a `host` or `host:port` (a whole URL works too; only its host is kept, and no port means every port of that host); every request with a readable body to that host is handled — capture (batch and single fallback), offline replay, recall queries and `PATCH /config` included — whichever layer `intercept` selects, whatever the method.
 - **Outbound only**: matched values become `⟦EGRESS_REDACTED:…⟧` and are never written to the value table; an existing `⟦DSH_REDACTED:…⟧` in the same content moves to the egress namespace. Replies are not restored, and a stored marker cannot be turned back into its value in a later model turn.
 - **Keep the protocol, drop the content**: `role`, `type`, exact-name ids, URIs and status enums are kept by shape so the store can still assemble sessions and search; every other string, JSON keys included, goes through the same rules. The model path's `allow`, `shape`, `<env>` and tool-definition protection do not carry over.
-- **Fail closed**: a body that is not JSON or UTF-8, JSON that cannot be read unambiguously (duplicate keys), exceeds `egressMaxBytes` (8 MiB by default, enforced while reading and inside decompression), or fails to mask is not sent. `egressNonJson: 'pass'` only turns “not JSON” into sending it as it is with one log line.
+- **Fail closed**: a body that is not JSON or not valid UTF-8, JSON that cannot be read unambiguously (duplicate keys), exceeds `egressMaxBytes` (8 MiB by default, enforced while reading and inside decompression), has an unreadable content coding, or fails to mask is not sent. `egressNonJson: 'pass'` turns those unreadable bodies — not JSON, or not valid UTF-8 — into sending them as they arrived, with one log line per host.
 - **Under the master switch only**: `enabled` and `/privacy off` turn it off; per-session switches, `excludeProviders` and `excludeHosts` do not exempt egress — memory is shared across sessions.
 
 **Not covered**: the separate MCP child process (`mcp__openviking__*` tool calls use its own `fetch`), `node:http` / WebSocket, URLs and query strings (bodies only), multipart and attachment contents (the whole request is refused by default; `egressNonJson: 'pass'` lets it through unmasked), the originals in the local `~/.openviking/pending`, `hook-state` and note files, history already uploaded, and other harnesses' processes. See [ADR-0042](docs/adr/0042-egress-to-stores.md).
@@ -127,7 +127,7 @@ The screenshots show the Chinese interface.
 
 | Plugin configuration | Session Privacy tab |
 | :---: | :---: |
-| ![Plugin configuration: redaction settings and working mode](docs/assets/screenshots/1-plugin-config.png) | ![Session Privacy tab: per-session switch, statistics and records](docs/assets/screenshots/2-privacy-panel.png) |
+| ![Plugin configuration: redaction settings](docs/assets/screenshots/1-plugin-config.png) | ![Session Privacy tab: per-session switch, statistics and recent records](docs/assets/screenshots/2-privacy-panel.png) |
 
 ## Development
 

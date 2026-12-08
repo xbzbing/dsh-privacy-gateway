@@ -155,6 +155,9 @@ export interface SummaryPart {
 /** What a group's header says while it is folded, so the page can stay short without hiding the state. */
 export function groupSummary(g: GroupId, value: Record<string, unknown>): SummaryPart[] {
   const on = (k: 'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreLog' | 'maskKeys' | 'record' | 'vendorView' | 'showPanel'): boolean => switchValue(value[k], spec(k, 'switch').default)
+  // llm/stream never sees the final body: a summary must not claim a key-only
+  // mask or a kept copy that this half cannot produce (docs/adr/0040)
+  const stream = value.intercept === 'stream'
   switch (g) {
     case 'mask': {
       if (!on('enabled')) return [{ key: 'cfg.s.maskOff', off: true }]
@@ -162,7 +165,7 @@ export function groupSummary(g: GroupId, value: Record<string, unknown>): Summar
       const layer = spec('intercept', 'choice')
       const parts: SummaryPart[] = [{ key: `cfg.s.intercept.${choiceValue(value.intercept, layer.choices, layer.default)}` }]
       const kinds = (['secrets', 'personal'] as const).filter(on)
-      parts.push(...(kinds.length === 0 ? [{ key: on('maskKeys') ? 'cfg.s.maskKeysOnly' : 'cfg.s.maskNothing', off: true as const }] : kinds.map((k) => ({ key: `cfg.s.${k}` }))))
+      parts.push(...(kinds.length === 0 ? [{ key: on('maskKeys') && !stream ? 'cfg.s.maskKeysOnly' : 'cfg.s.maskNothing', off: true as const }] : kinds.map((k) => ({ key: `cfg.s.${k}` }))))
       if (on('shape')) parts.push({ key: 'cfg.s.shape' })
       const guard = spec('toolGuard', 'choice')
       parts.push({ key: `cfg.s.toolGuard.${choiceValue(value.toolGuard, guard.choices, guard.default)}` })
@@ -177,7 +180,7 @@ export function groupSummary(g: GroupId, value: Record<string, unknown>): Summar
     case 'record': {
       const days = spec('keepDays', 'count')
       const parts: SummaryPart[] = on('record') ? [{ key: 'cfg.s.record', params: { n: countValue(value.keepDays, days.min, days.default) } }] : [{ key: 'cfg.s.recordOff', off: true }]
-      if (on('vendorView')) parts.push({ key: 'cfg.s.vendorView' })
+      if (on('vendorView')) parts.push(stream ? { key: 'cfg.s.vendorViewInert', off: true } : { key: 'cfg.s.vendorView' })
       return parts
     }
     case 'view': {

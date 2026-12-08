@@ -112,7 +112,7 @@ function Card(props: CardProps): ReactNode {
         ? h(
             Tag,
             { tone: layer === 'stream' ? 'warning' : 'outline', title: t(layer === 'stream' ? 'card.layerStreamHint' : 'card.layerDispatcherHint') },
-            t('card.layer', { layer: layer === 'stream' ? 'llm/stream' : 'dispatcher' }),
+            t('card.layer', { layer: t(layer === 'stream' ? 'layer.stream' : 'layer.dispatcher') }),
           )
         : null,
       // the value table is shared by every session, so it is told on the plugin's own card only

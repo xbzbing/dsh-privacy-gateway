@@ -1,8 +1,8 @@
 {
   "name": "dsh-privacy-gateway",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "type": "module",
-  "description": "Text redaction for DSH model calls via dispatcher or llm/stream: masks matched, non-exempt secrets; replies keep placeholders by default, with optional restoration.",
+  "description": "Text redaction for DSH model calls via dispatcher or llm/stream, plus one-way masking of request bodies to egress hosts; records and a per-process outbound list show what was replaced and what left.",
   "icon": "./assets/icon.svg",
   "license": "MIT",
   "author": "xbzbing <xbzbing@gmail.com>",
@@ -62,6 +62,9 @@
     "redaction",
     "privacy",
     "secrets",
+    "egress",
+    "outbound",
+    "openviking",
     "undici"
   ],
   "dependencies": {

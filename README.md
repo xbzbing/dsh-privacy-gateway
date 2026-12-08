@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-![隐私网关：命中规则且未被豁免的敏感文本发给模型前换成占位符，回复默认保留占位符](docs/assets/screenshots/0-banner.png)
+![隐私网关：密钥、凭据等敏感文本发出前换成占位符，并按目标记下本进程的出站请求](docs/assets/screenshots/0-banner.png)
 
 DSH 的进程级脱敏网关。发给模型的文本中，命中规则且未被豁免的密钥、凭据、个人信息和自定义敏感词换成占位符；模型回复默认保留占位符，打开 `restoreLog` 才换回真值。支持 `dispatcher` 与 `llm/stream` 两种工作模式，分别在最终 JSON 请求体和 adapter 序列化前的结构化文本上脱敏。
 
@@ -28,8 +28,8 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 - **两种工作模式**：`dispatcher`（默认）处理最终 JSON 模型请求；`llm/stream` 处理序列化前已支持的文本字段，不受后续传输方式或 body 格式影响。
 - **可选回复还原**：默认让占位符原样到达 agent 和会话日志；打开 `restoreLog` 后在工具执行和日志落盘前还原可映射的值，两者都可能拿到真值。
 - **出口脱敏（单向）**：按 host 为存储或记忆服务（例如 OpenViking）再开一条路径，内容离开本机前换成不还原的出口标记；不覆盖 MCP 子进程与独立进程。
-- **记录与统计**：查看替换位置、类型和异常记录；记录不保存已脱敏值的完整原文。插件详情页提供统计卡，也可开启会话「隐私保护」标签页。新记录标明由哪一层处理（`dispatcher` 或 `llm/stream`），切换之后新旧记录不会混淆；升级前的旧记录没有这个字段，就不显示层名。
-- **出站清单**：统计本次运行中本进程经过全局 dispatcher 的请求（含没有发出去的），按目标列出次数、声明流量与处理方式（经脱敏／出口脱敏／交由流式层／原样放行／未发出）；会话「隐私保护」标签页显示该会话自己的那一份。只观测、不拦截，不保存 URL 查询串与请求内容，重启清零。
+- **记录与统计**：查看替换位置、类型和异常记录；记录不保存已脱敏值的完整原文。插件详情页提供统计卡，卡里分「脱敏记录」「出站请求」两个标签页，一次看一份；也可开启会话「隐私保护」标签页。模型路径的新记录标明由哪一层处理（`dispatcher` 或 `llm/stream`），切换之后新旧记录不会混淆；升级前的旧记录没有这个字段，就不显示层名。出口记录不带层名——它在两种拦截层下都生效，行里以「出口」标出。
+- **出站清单**：统计本次运行中本进程经过全局 dispatcher 的请求（含没有发出去的），按目标列出次数、声明流量、方法、最热路径、处理方式（经脱敏／出口脱敏／交由流式层／原样放行／未发出）与最近一次，另有一张「最近请求」表；会话「隐私保护」标签页显示该会话自己的那一份。目前它只做记录、不拦截请求；不保存 URL 查询串与请求内容，重启清零。
 
 ## 工作模式
 
@@ -58,7 +58,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 - **按 host 命中，不猜形状**：填 `host` 或 `host:port`（粘贴整条 URL 也可以，只取 host；不带端口表示该 host 的所有端口）；命中的 host 上任何带可读 body 的请求都处理——采集（批量与单条回退）、离线重放、召回查询、`PATCH /config` 都在内，与 `intercept` 选哪层无关，方法也不参与判断。
 - **只出不进**：命中的值换成 `⟦EGRESS_REDACTED:…⟧`，不写入值表；内容里已有的 `⟦DSH_REDACTED:…⟧` 改为出口标记。回复不还原，记忆里的标记也不会在之后某个模型轮次被换回真值。
-- **保留协议、去掉内容**：`role`、`type`、精确键名的 id、URI 与状态枚举按形状保留，记忆库仍能组装会话与检索；其余字符串（含 JSON 键）按同一套规则脱敏。模型路径的 `allow`、`shape`、`<env>`／工具定义保护不继承。
+- **保留协议、去掉内容**：`role`、`type`、精确键名的 id、URI 与状态枚举按形状保留，记忆库仍能组装会话与检索；这些槽位里的值仍先过识别规则，命中就替换；其余字符串（含 JSON 键）按同一套规则脱敏。模型路径的 `allow`、`shape`、`<env>`／工具定义保护不继承。
 - **失败就不发**：读不出来的 body（不是 JSON、不是有效 UTF-8）、重复键这类读不准的 JSON、超过 `egressMaxBytes`（默认 8 MiB，读取与解压都受限）、编码解不开、脱敏出错，一律不发送并留一条失败记录；`egressNonJson: 'pass'` 把「读不出来的 body」这一类改成原样发送，并在日志里为每个主机提示一次。
 - **只在总开关下生效**：`enabled` 与 `/privacy off` 会关掉它；会话开关、`excludeProviders`、`excludeHosts` 不豁免出口——记忆是跨会话的。
 
@@ -125,7 +125,7 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 | 插件配置 | 会话「隐私保护」 |
 | :---: | :---: |
-| ![插件配置：脱敏设置与工作模式](docs/assets/screenshots/1-plugin-config.png) | ![会话「隐私保护」：本会话开关、统计与记录](docs/assets/screenshots/2-privacy-panel.png) |
+| ![插件配置：脱敏设置](docs/assets/screenshots/1-plugin-config.png) | ![会话「隐私保护」：本会话开关、统计与最近记录](docs/assets/screenshots/2-privacy-panel.png) |
 
 ## 开发
 

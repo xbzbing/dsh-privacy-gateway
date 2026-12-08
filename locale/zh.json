@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "隐私网关",
-    "description": "模型调用文本脱敏：dispatcher 处理最终 JSON，llm/stream 在序列化前处理支持的文本。命中且未豁免的敏感值换成占位符；回复默认保留占位符，restoreLog 可还原真值。",
+    "description": "模型调用与出口 host 的请求按规则脱敏，命中值换成占位符或出口标记；统计卡可查脱敏记录与出站清单。",
     "detail": "docs/details/DETAIL.md"
   }
 }

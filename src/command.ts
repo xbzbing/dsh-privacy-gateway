@@ -36,9 +36,9 @@ const TEXT = {
   zh: {
     usage: '用法：/privacy [status | on | off | test <文本>]',
     on: '脱敏已开启。',
-    gated: '运行开关已打开，但配置里脱敏是关闭的：模型请求仍按原文发出。请在设置页打开「启用脱敏」。',
+    gated: '运行开关已打开，但配置里脱敏是关闭的：模型请求和发往出口主机的请求仍按原文发出。请在设置页打开「启用脱敏」。',
     configOff: '配置：脱敏关闭（设置页的「启用脱敏」）',
-    off: '脱敏已关闭：模型请求按原文发出，直到 /privacy on 或重启。配置未改动。',
+    off: '脱敏已关闭：模型请求和发往出口主机的请求都按原文发出，直到 /privacy on 或重启。配置未改动。',
     already: (on: boolean) => (on ? '脱敏本来就是开启的。' : '脱敏本来就是关闭的。'),
     testEmpty: '用法：/privacy test <文本>',
     nothing: '这段文本里没有要脱敏的值。',
@@ -65,9 +65,9 @@ const TEXT = {
   en: {
     usage: 'Usage: /privacy [status | on | off | test <text>]',
     on: 'Masking is on.',
-    gated: 'The run switch is on, but masking is disabled in the configuration: model requests still go as written. Turn on "Enable masking" in the settings.',
+    gated: 'The run switch is on, but masking is disabled in the configuration: model requests and requests to the egress hosts still go as written. Turn on "Enable masking" in the settings.',
     configOff: 'Config: masking off (the settings page\'s "Enable masking")',
-    off: 'Masking is off: model requests go as written until /privacy on or a restart. The config is unchanged.',
+    off: 'Masking is off: model requests and requests to the egress hosts go as written until /privacy on or a restart. The config is unchanged.',
     already: (on: boolean) => (on ? 'Masking was already on.' : 'Masking was already off.'),
     testEmpty: 'Usage: /privacy test <text>',
     nothing: 'Nothing in this text would be masked.',

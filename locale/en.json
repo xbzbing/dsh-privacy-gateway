@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Privacy Gateway",
-    "description": "Text redaction for model calls: dispatcher handles final JSON, while llm/stream handles supported text before serialization. Matched, non-exempt values become placeholders; replies keep them by default, with optional restoreLog restoration.",
+    "description": "Redacts model calls and requests to egress hosts by rule — placeholders or one-way markers — with masking records and a per-process outbound list on the stats card.",
     "detail": "docs/details/DETAIL.en.md"
   }
 }
