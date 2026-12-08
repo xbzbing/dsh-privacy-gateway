@@ -135,15 +135,20 @@ export function isExcluded(provider: unknown, excluded: readonly string[]): prov
 export type MaskingOwner = Intercept | 'off'
 
 export interface OwnerSources {
-  /** Whether masking is on at all: config enabled and `/privacy` together. */
-  enabled: () => boolean
-  /** The layer the configuration names (docs/adr/0040). */
-  intercept: () => Intercept
+  /**
+   * The two settings the answer is made of, read in one call: reading them one
+   * at a time can pair the "on" of one configuration with the layer of the next,
+   * which is the disagreement this function exists to remove.
+   */
+  now: () => { enabled: boolean; intercept: Intercept }
 }
 
-/** Read once per request, so a request cannot be judged by one layer and then the other. */
+/** Which half owns the model path, or that nothing does. */
 export function maskingOwner(sources: OwnerSources): () => MaskingOwner {
-  return () => (sources.enabled() ? sources.intercept() : 'off')
+  return () => {
+    const { enabled, intercept } = sources.now()
+    return enabled ? intercept : 'off'
+  }
 }
 
 export interface SkipSources {

@@ -55,7 +55,7 @@ function row(over: Partial<Omit<MaskRecord, 'key'>> = {}): Omit<MaskRecord, 'key
 }
 
 function engine(s: RecordStore, over: Partial<ConstructorParameters<typeof QueryEngine>[0]> = {}): QueryEngine {
-  const q = new QueryEngine({ store: s, sliceMs: 1000, ttlMs: 60_000, ...over })
+  const q = new QueryEngine({ store: s, sliceMs: 1000, ttlMs: 60_000, project: (text) => text, ...over })
   owners.get(s)?.engines.push(q)
   return q
 }

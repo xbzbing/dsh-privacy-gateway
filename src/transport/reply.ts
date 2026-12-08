@@ -75,6 +75,8 @@ export class RestoringHandler implements Handler {
   readonly #logger: GatewayLogger | undefined
   /** The most bytes this reply may hold while it is kept (docs/adr/0044). */
   readonly #limit: number
+  /** The bytes the unterminated line in `#lines` holds, so the cap counts bytes rather than UTF-16 code units. */
+  #lineBytes = 0
   #mode: ReplyMode = 'pass'
   #stream: ReturnType<Exchange['streamRestorer']> | undefined
   #lines: { decoder: InstanceType<typeof TextDecoder>; buf: string } | undefined
@@ -143,7 +145,7 @@ export class RestoringHandler implements Handler {
           (err: Error) => this.#fail(err instanceof ReplyTooLarge ? err : new PrivacyGatewayError('the reply is not in the content-encoding it names')),
           () => this.#controller.paused || this.#done || this.#controller.aborted,
           () => this.#resumeInput(),
-          MAX_REPLY_BYTES,
+          this.#limit,
         )
         if (this.#decoder === undefined) this.#logger?.warn(`dsh-privacy-gateway: reply is ${codings.join(', ')}-encoded, placeholders in it are not restored`)
       }
@@ -233,9 +235,12 @@ export class RestoringHandler implements Handler {
     const l = this.#lines
     if (!l) return ''
     l.buf += chunk === undefined ? l.decoder.decode() : l.decoder.decode(chunk, { stream: true })
+    if (chunk !== undefined) this.#lineBytes += chunk.length
     // One line is one JSON document; a reply that never ends a line must not
-    // grow this buffer without bound (docs/adr/0044).
-    if (l.buf.length > this.#limit) {
+    // grow this buffer without bound. The budget is bytes, as the constant
+    // says: a line of CJK takes three bytes a character, so counting UTF-16
+    // code units would let it reach three times the stated cap (docs/adr/0044).
+    if (this.#lineBytes > this.#limit) {
       this.#fail(new ReplyTooLarge(this.#limit))
       return ''
     }
@@ -243,6 +248,7 @@ export class RestoringHandler implements Handler {
     if (cut === 0) return ''
     const ready = l.buf.slice(0, cut)
     l.buf = l.buf.slice(cut)
+    this.#lineBytes = Buffer.byteLength(l.buf, 'utf8')
     return ready
       .split(/(?<=\n)/)
       .map((line) => this.#restoreLine(line))

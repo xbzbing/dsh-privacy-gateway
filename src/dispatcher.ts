@@ -619,16 +619,23 @@ export class MaskingDispatcher extends Dispatcher {
   async #intercept(opts: Options, handler: Handler, out: OutboundEntry | undefined): Promise<void> {
     // Nothing below may leave a request hanging: this is called with `void`, so a
     // rejection here would be an unhandled one and the caller would wait for a
-    // reply that never comes (docs/adr/0005).
+    // reply that never comes (docs/adr/0005). A request already handed to the
+    // layer below is not failed a second time, though: a handler answered twice
+    // is worse than one left alone, and the dispatch itself is wrapped below.
+    const state = { handed: false }
     try {
-      await this.#interceptOne(opts, handler, out)
+      await this.#interceptOne(opts, handler, out, state)
     } catch (err) {
       out?.verdict('refused')
+      if (state.handed) {
+        try { this.#logger?.warn(`dsh-privacy-gateway: the masking path failed after the request was handed on (${errorName(err)})`) } catch {}
+        return
+      }
       failRequest(handler, err instanceof Error ? err : new Error(String(err)))
     }
   }
 
-  async #interceptOne(opts: Options, handler: Handler, out: OutboundEntry | undefined): Promise<void> {
+  async #interceptOne(opts: Options, handler: Handler, out: OutboundEntry | undefined, state: { handed: boolean }): Promise<void> {
     const buffered = new BufferedRequest(handler, opts.body)
     handler = buffered.handler
     let exchange: Exchange | null = null
@@ -737,6 +744,7 @@ export class MaskingDispatcher extends Dispatcher {
       return
     }
     const h = exchange === null ? handler : new RestoringHandler(handler, exchange, this.#logger, buffered.controller, finish, this.#maxReplyBytes)
+    state.handed = true
     if (exchange === null) buffered.controller.onAbort = (err) => h.onResponseError?.(buffered.controller, err)
     try {
       to.dispatch(next, buffered.bridge(h))

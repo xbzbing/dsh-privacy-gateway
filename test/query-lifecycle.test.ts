@@ -73,7 +73,7 @@ async function fixture(t: TestContext, body: (f: {
   syncBuiltinESMExports()
   try {
     await body({ path, store, handles, hooks, engine: (options = {}) => {
-      const q = new QueryEngine({ store, sliceMs: 1000, ...options })
+      const q = new QueryEngine({ store, sliceMs: 1000, project: (text) => text, ...options })
       engines.push(q)
       return q
     } })

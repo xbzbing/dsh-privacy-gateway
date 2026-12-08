@@ -148,8 +148,12 @@ export interface QueryOptions {
    * is read again under the rules in force now, so a value learned after the row
    * was written is still hidden. Applied to the page's own rows, never to the
    * candidate the scan keeps, which is not shown.
+   *
+   * Required on purpose: an optional projection whose absence means "pass the
+   * text through" is one more caller away from showing a value the record was
+   * written to hide.
    */
-  project?: (text: string) => string | undefined
+  project: (text: string) => string | undefined
   /** The clock, for the tests. */
   now?: () => Date
   /** The zone the page names, as the host's own name for it. */
@@ -335,7 +339,7 @@ async function* lines(file: string, from: number, active: () => boolean): AsyncG
  * cursor keeps its meaning while a scan goes on.
  */
 export class QueryEngine {
-  readonly #o: Required<Omit<QueryOptions, 'detectionOn' | 'project'>> & Pick<QueryOptions, 'detectionOn' | 'project'>
+  readonly #o: Required<Omit<QueryOptions, 'detectionOn'>> & Pick<QueryOptions, 'detectionOn'>
   readonly #builds = new Map<string, Build>()
   readonly #snapshots = new Map<string, Snapshot>()
   /**
@@ -429,7 +433,7 @@ export class QueryEngine {
   #state(build: Build): QueryReply {
     if (!this.#owns(build)) return this.#expired()
     if (build.done) return this.#publish(build, false)
-    if (build.stopped !== undefined && build.page) return { status: 'partial', page: build.page, queryId: build.id }
+    if (build.stopped !== undefined && build.page) return this.#repage(build.page, build.req.limit ?? DEFAULT_LIMIT, build.id)
     if (build.stopped !== undefined) {
       return { status: 'paused', queryId: build.id, scanned: build.index, total: build.files.length, canResume: false, reason: build.stopped }
     }
@@ -623,7 +627,7 @@ export class QueryEngine {
   /** A slice is over: either the build goes on from here, or it is published. */
   async #resume(build: Build): Promise<QueryReply> {
     if (build.done) return this.#publish(build, false)
-    if (build.stopped !== undefined && build.page) return { status: 'partial', page: build.page, queryId: build.id }
+    if (build.stopped !== undefined && build.page) return this.#repage(build.page, build.req.limit ?? DEFAULT_LIMIT, build.id)
     if (build.stopped !== undefined) {
       return { status: 'paused', queryId: build.id, scanned: build.index, total: build.files.length, canResume: false, reason: build.stopped }
     }
@@ -640,7 +644,7 @@ export class QueryEngine {
   #publish(build: Build, partial: boolean): QueryReply {
     if (!this.#owns(build)) return this.#expired()
     // a page asked for twice is the same page: a build goes on, a snapshot does not
-    if (partial && build.page) return { status: 'partial', page: build.page, queryId: build.id }
+    if (partial && build.page) return this.#repage(build.page, build.req.limit ?? DEFAULT_LIMIT, build.id)
     const rows = this.#ordered(build)
     const places = new Map<string, Place>()
     for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.memory ? { row: row.memory } : {}) })
@@ -691,6 +695,15 @@ export class QueryEngine {
     return { status: page.coverage.scan === 'ready' ? 'ready' : 'partial', page: this.#cut(id, page, build.req.limit ?? DEFAULT_LIMIT), ...(partial ? { queryId: build.id } : {}) }
   }
 
+  /**
+   * A page this build already published, read again: the rows come from its
+   * snapshot and the projection runs now, because a value learned since the
+   * page was published must not ride out in a cached copy.
+   */
+  #repage(page: QueryPage, limit: number, queryId: string): QueryReply & { status: 'partial' } {
+    return { status: 'partial', page: this.#cut(page.snapshotId, page, limit), queryId }
+  }
+
   /** The page a snapshot answers with, from where the last one stopped. */
   #cut(id: string, page: QueryPage, limit: number): QueryPage {
     // a snapshot the cap has already dropped still answers with the rows the
@@ -712,7 +725,6 @@ export class QueryEngine {
    */
   #shown(rows: readonly QuerySummary[]): QuerySummary[] {
     const project = this.#o.project
-    if (project === undefined) return [...rows]
     return rows.map((row) => ({
       ...row,
       ...(row.model !== undefined ? { model: project(row.model) ?? '' } : {}),

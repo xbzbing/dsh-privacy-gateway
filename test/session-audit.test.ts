@@ -83,6 +83,7 @@ test('new rules clean an existing safe session label before it is used in a new 
     // identifier it was written with, which is why the lookup above still found it.
     const shownSession = overview.recent[0]?.session
     assert.ok(shownSession !== undefined && !shownSession.includes(word), 'the list is projected under the rules in force now')
+    assert.match(shownSession, /^sess-\u27E6DSH_REDACTED:TERM_/, 'the projection replaced only the value, not the whole label')
     assert.equal(source.overview(10, session).recent.length, 1, 'the stored row is not rewritten by a read')
   } finally {
     for (const dispose of disposers) await dispose()

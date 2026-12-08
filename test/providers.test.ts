@@ -231,7 +231,7 @@ test('the sums and the latest records can be narrowed to one session', async () 
 test('one owner answer drives the skip, the outbound list and the egress switch', () => {
   let enabled = true
   let intercept: 'dispatcher' | 'stream' = 'dispatcher'
-  const owner = maskingOwner({ enabled: () => enabled, intercept: () => intercept })
+  const owner = maskingOwner({ now: () => ({ enabled, intercept }) })
   const skip = makeSkip({ owner, sessionOff: () => false })
   // the layer that owns masking lets its own requests through the other one
   assert.equal(owner(), 'dispatcher')

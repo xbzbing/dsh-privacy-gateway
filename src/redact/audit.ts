@@ -1,7 +1,7 @@
 import { decodedView } from './find.ts'
 import { jsonEscape, walkJSON } from './json.ts'
 import type { Masker } from './mask.ts'
-import { bodies, MAX_PLACEHOLDER, OPEN } from './placeholder.ts'
+import { bodies } from './placeholder.ts'
 
 /**
  * The audit boundary of a record (docs/adr/0008, 0019): every string a record
@@ -127,6 +127,16 @@ export function literalProjector(known: ReadonlyArray<readonly [string, string]>
     for (const view of views) {
       const s = view.text
       const opaque = new Uint8Array(s.length)
+      // Every placeholder already in the text is opaque, whether this value set
+      // knows it or not: a row written by an earlier process, a value the table
+      // has since dropped, or an egress marker — which never enters the table at
+      // all (docs/adr/0042). Rewriting one would nest a placeholder inside a
+      // placeholder and lose the mapping the text came with.
+      for (const found of bodies(s)) {
+        for (let k = found.start; k < found.end; k++) opaque[k] = 1
+      }
+      // A made-up key or a placeholder `bodies` leaves out because a word
+      // character sits against it is still whole when the set names it.
       scanForms(s, atoms, (start, end) => {
         for (let k = start; k < end; k++) opaque[k] = 1
       })

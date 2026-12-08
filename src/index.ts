@@ -265,8 +265,11 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
    * read from it, so they cannot disagree (docs/adr/0040, 0043).
    */
   const owner = maskingOwner({
-    enabled: () => engine.active && current().enabled,
-    intercept: () => current().intercept,
+    now: () => {
+      // one configuration read pairs the two, as one request must be judged by one
+      const c = current()
+      return { enabled: engine.active && c.enabled, intercept: c.intercept }
+    },
   })
   /**
    * Installs the dispatcher once and keeps it installed. Under `llm/stream`
