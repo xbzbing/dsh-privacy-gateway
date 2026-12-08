@@ -1,9 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
@@ -11,6 +8,7 @@ import { langOf, runPrivacyCommand, type PrivacyFace } from '../src/command.ts'
 import { defaults } from '../src/config.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { apply, type CommandsService, type PluginContext } from '../src/index.ts'
+import { tempStateHome } from './support.ts'
 
 const SENTINEL = 'sk-' + 'proj-SENTINELsentinel0123456789abcd'
 const chat = (content: string) => JSON.stringify({ model: 'm', messages: [{ role: 'user', content }] })
@@ -95,9 +93,7 @@ test('the answer language follows the locale preference', () => {
 })
 
 test('apply registers /privacy once dsh-commands is there, with its input kept out of the log', () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-cmd-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { restore } = tempStateHome('dpg-cmd-')
   const before = getGlobalDispatcher()
   const disposers: Array<() => void> = []
   const registered: Array<Parameters<CommandsService['register']>[0]> = []
@@ -133,9 +129,7 @@ test('apply registers /privacy once dsh-commands is there, with its input kept o
   } finally {
     for (const d of disposers) d()
     setGlobalDispatcher(before)
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
   assert.equal(unregistered, 1)
 })

@@ -1,20 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { deflateSync, gzipSync } from 'node:zlib'
 import { Dispatcher, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults, normalizeEgressHost, resolveConfig } from '../src/config.ts'
 import { canonicalHost } from '../src/egress/host.ts'
 import { BodyTooLarge, BufferedRequest } from '../src/transport/request.ts'
-import { MaskingDispatcher, decodeBody, installGateway, type EgressOptions, type EgressSnapshot } from '../src/dispatcher.ts'
+import { MaskingDispatcher, decodeBody, type EgressOptions, type EgressSnapshot } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { keepsProtocolValue, maskEgressJSON } from '../src/redact/egress.ts'
 import { ValueTable } from '../src/redact/known.ts'
 import { Masker } from '../src/redact/mask.ts'
 import { Restorer } from '../src/redact/restore.ts'
+import { origin } from './support.ts'
 
 const KEY = 'sk-' + 'proj-EgressABCDEFGH1234ijklMNOP56'
 const PASSWORD = 'hunter2hunter2qwerty'
@@ -217,32 +217,8 @@ test('the engine records an egress request by target and never by value', () => 
   assert.ok(!JSON.stringify(recent).includes(KEY))
 })
 
-interface Seen {
-  method: string
-  url: string
-  body: string
-  headers: Record<string, unknown>
-}
-
-/** A local origin that records each request and answers JSON. */
-async function origin() {
-  const seen: Seen[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      seen.push({ method: req.method ?? '', url: req.url ?? '', body: Buffer.concat(chunks).toString('utf8'), headers: { ...req.headers } })
-      res.setHeader('content-type', 'application/json')
-      res.end('{"status":"ok","result":{}}')
-    })
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const { port } = server.address() as AddressInfo
-  return { seen, base: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())) }
-}
-
 test('the dispatcher masks every egress route a memory plugin uses, before any model bypass', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const before = getGlobalDispatcher()
   const warnings: unknown[][] = []
   const egress = [`127.0.0.1:${(new URL(base).port)}`]
@@ -294,7 +270,7 @@ test('the dispatcher masks every egress route a memory plugin uses, before any m
 })
 
 test('an egress body past the size limit is refused before it is read in full', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
     checkIntervalMs: 0,
@@ -316,7 +292,7 @@ test('an egress body past the size limit is refused before it is read in full', 
 })
 
 test('the egress path is off when no host matches, and egressNonJson pass sends and says so once', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const before = getGlobalDispatcher()
   const warnings: unknown[][] = []
   // the entry and the policy are read per request, as the page's live fields are
@@ -472,7 +448,7 @@ test('several hosts pasted at once become several entries', () => {
 })
 
 test('an ambiguous JSON body is never sent, whatever egressNonJson says', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
     checkIntervalMs: 0,
@@ -494,7 +470,7 @@ test('an ambiguous JSON body is never sent, whatever egressNonJson says', async 
 })
 
 test('an engine that cannot mask egress never lets a body through, even with egressNonJson pass', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const before = getGlobalDispatcher()
   // an older or partial engine: no egress half at all, and the permissive
   // non-JSON policy is on, which must not turn into "send it unmasked"
@@ -552,7 +528,7 @@ test('a downstream that throws fails the request instead of leaving it open', as
 })
 
 test('an empty body carries nothing and goes as it is', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const port = new URL(base).port
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
@@ -572,7 +548,7 @@ test('an empty body carries nothing and goes as it is', async () => {
 })
 
 test('a coding this gateway cannot read fails with the egress code and is recorded', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const port = new URL(base).port
   const before = getGlobalDispatcher()
   const engine = new PrivacyEngine(randomBytes(32), defaults)
@@ -640,7 +616,7 @@ test('an egress record neither clears nor feeds the masking failure streak', () 
 })
 
 test('a compressed egress body goes on decoded, with its headers rewritten', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const port = new URL(base).port
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
@@ -669,7 +645,7 @@ test('a compressed egress body goes on decoded, with its headers rewritten', asy
 })
 
 test('a model request to a host that is not an egress target goes by untouched', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const before = getGlobalDispatcher()
   const engine = new PrivacyEngine(randomBytes(32), defaults)
   // `skip` true is what the stream half sets: the dispatcher is installed, and
@@ -734,7 +710,7 @@ test('an egress body keeps no model exemption: allow, cookieKeep and the protect
 })
 
 test('a destination in excludeHosts is still masked on the egress path (docs/adr/0018, 0042)', async () => {
-  const { seen, base, close } = await origin()
+  const { seen, url: base, close } = await origin()
   const before = getGlobalDispatcher()
   const host = `127.0.0.1:${(new URL(base).port)}`
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {

@@ -11,6 +11,8 @@ volatile 的 `intercept` 在两种模式间切换，两者互斥，共用规则�
 ```
 src/
   index.ts        插件入口：读配置、装网关、注册 /privacy、挂 Remote 服务、llm/stream 监听
+  first.ts        FirstSending：每个值在会话里第一次发出的位置（ADR-0030），一值一条，内存有上限
+  steps.ts        StepBook：会话最近的 turn／step（ADR-0030），由 session/event 的 step/start 写入
   config.ts       schemastery 配置；volatile 字段、LIVE_FIELDS、liveMark、resolveConfig、defaults
   dispatcher.ts   MaskingDispatcher：改写请求 body、流式还原回复；脱敏失败则不发（fail closed）
   stream.ts       llm/stream 半：adapter 序列化前脱敏支持的文本，回复块在工具执行前还原；支持字段的载荷形状错误时不发，未知块原样保留；记录与 dispatcher 半同样带 detection 与匿名 unknown
@@ -18,9 +20,10 @@ src/
   providers.ts    AsyncLocalStorage 上下文：把 llm/stream 的 provider 与会话 id 带到 dispatcher
   sessions.ts     关闭了脱敏的会话名单（状态目录的 sessions.json）
   records.ts      脱敏记录：内存环 + 按天 JSONL（状态目录的 masking/）与统计
+  query.ts        历史查询（ADR-0039）：按天文件分片扫描、冻结快照与分页，时间片用完留下可续的位置
   views.ts        「保留发出内容」的内存副本（vendorView）
   outbound.ts     出站清单：本进程经全局 dispatcher 的请求按目标聚合，目前只记录不拦截（ADR-0043）
-  remote.ts       typert Remote 服务 privacyGateway/*（overview、providers、reset、sessionMasking、vendorView）
+  remote.ts       typert Remote 服务 privacyGateway/*（overview、providers、reset、sessionMasking、records、record、vendorView）
   command.ts      /privacy 命令
   protect.ts      必须原样发出的区域（<env> 块、工具定义）
   paths.ts        状态目录：当前实例自己的目录，DSH_PRIVACY_GATEWAY_HOME 可改（ADR-0027）
@@ -29,14 +32,26 @@ src/
   egress/         存储类出口（ADR-0042）：host（两侧共用的 canonicalHost/normalizeEgressHost，客户端也用）、
                   intercept（EgressInterceptor：读体、解压、调用 maskEgress、原样放行与失败关闭）
   transport/      undici 层：request（缓冲读取、BodyTooLarge）、decoder（回复解码）、
-                  coding（content-coding 与解压上限）、wire（headers、failRequest）、target（目标 host、CONNECT、requestInfo）
-  redact/         查找、脱敏、还原：placeholder（占位符协议）/rules/checks/personal/cookie/find/mask/restore/known/shape/guard/json/key，
+                  coding（content-coding 与解压上限）、limits（请求与回复的 body 上限，ADR-0044）、
+                  wire（headers、failRequest）、target（目标 host、CONNECT、requestInfo）
+  redact/         查找、脱敏、还原：placeholder（占位符协议）/rules/checks/personal/cookie/find/mask/restore/known/shape/guard/json/key/ids/kinds/multiline，
+                  audit（写记录前按当前规则再投影一次，ADR-0008），
                   egress（出口 body 的单向脱敏：协议槽位、派生标记、模型占位符改写），
                   确定性检测：crypto（钱包导出）/mnemonic/bip39-english（词表）/phones/credentials
-  client/         Web 端：配置页（ConfigSection、configControls、fields）、统计卡（StatsCard、StatsParts、RecordsSection）、
-                  会话「隐私保护」标签页（sidebar）、发出内容对照（VendorView）、locales/（zh.ts、en.ts）
-                  与其门面 locales.ts、styles、rpc
-test/             node:test 单测，文件名 *.test.ts（package.json 的 test 脚本按通配符收集）
+  client/         Web 端，一项一个文件：
+                  index（注册配置槽、统计卡与 Privacy 标签）、ConfigSection（配置页）、
+                  configControls（官方控件与折叠分组）、fields（页面可编辑字段；fields.test.ts 核对默认值）、
+                  ids（注册名）、providerChoice（excludeProviders 的可选项）、
+                  StatsCard（统计卡与会话内的 Privacy 标签页）、StatsParts（卡片的各块）、
+                  RecordsSection（记录表与分页）、OutboundSection（出站清单）、
+                  PrincipleDiagram（空状态示意图）、VendorView（发出内容对照）、
+                  sidebar（conversation.view 的「隐私保护」标签）、panelConfig（showPanel 的跟随）、
+                  rpc（Remote 调用）、view（不依赖 DOM 与 React 的展示计算）、
+                  store（useSyncExternalStore 的 store）、writeQueue（配置写串行化）、
+                  styles（卡片 CSS）、locales/（zh.ts、en.ts）与门面 locales.ts、
+                  primitives.d.ts（官方控件按需类型）
+test/             node:test 单测，文件名 *.test.ts（package.json 的 test 脚本按通配符收集）；
+                  support.ts 是共用的本地 origin、状态目录与关闭 server 的助手
 scripts/          build-client.mjs（client 打包）、assert-pack.mjs（打包检查）
 docs/adr/         ADR，编号递增；docs/details/ 是插件详情页文档（随包分发）
 docs/assets/      README 用的截图（根目录的 screenshots.json 列出它们的路径；截图随包分发）

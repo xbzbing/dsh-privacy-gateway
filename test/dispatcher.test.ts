@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
 import zlib, { gzipSync } from 'node:zlib'
@@ -9,46 +9,16 @@ import zlib, { gzipSync } from 'node:zlib'
 import { Agent, Dispatcher, Dispatcher1Wrapper, getGlobalDispatcher, request, setGlobalDispatcher } from 'undici'
 
 import { defaults, resolveConfig } from '../src/config.ts'
-import { installGateway, MaskingDispatcher, type InstalledGateway } from '../src/dispatcher.ts'
+import { MaskingDispatcher } from '../src/dispatcher.ts'
+import { installGateway, type InstalledGateway } from '../src/install.ts'
 import { PrivacyEngine, type Exchange, type RedactionEngine, type RequestInfo } from '../src/engine.ts'
 import { OutboundTracker } from '../src/outbound.ts'
 import { asModelCall, currentSession, inModelCall, routeStream, makeSkip } from '../src/providers.ts'
 import { makeStreamListener, type WireChunk, type WireRequest } from '../src/stream.ts'
+import { closeServer, origin } from './support.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 const PLACEHOLDER = /⟦DSH_REDACTED:API_KEY_[a-z2-7]{8}⟧/
-
-interface Seen {
-  method: string
-  url: string
-  headers: IncomingMessage['headers']
-  body: string
-  raw: Buffer
-}
-
-type Reply = (seen: Seen, res: ServerResponse) => unknown
-
-/** A local origin that records each request and answers with `reply`. */
-async function origin(reply: Reply) {
-  const seen: Seen[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks)
-      const s: Seen = { method: req.method ?? '', url: req.url ?? '', headers: req.headers, body: raw.toString('utf8'), raw }
-      seen.push(s)
-      void reply(s, res)
-    })
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const { port } = server.address() as AddressInfo
-  return {
-    url: `http://127.0.0.1:${port}`,
-    seen,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  }
-}
 
 /** Installs a gateway around `run`, then puts the global dispatcher back exactly as it was. */
 async function withGateway(run: (g: InstalledGateway) => Promise<void>, engine: RedactionEngine = new PrivacyEngine(randomBytes(32), defaults), excludeHosts: string[] = [], outbound?: OutboundTracker) {
@@ -904,7 +874,7 @@ test('a WebSocket is refused only inside a model call; an explicit bypass still 
     gateway.dispose()
   } finally {
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await closeServer(server)
   }
 })
 

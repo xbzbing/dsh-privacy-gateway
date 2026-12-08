@@ -1,8 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +12,7 @@ import { MaskingDispatcher } from '../src/dispatcher.ts'
 import { apply, name, type StreamListener } from '../src/index.ts'
 import { stateDir } from '../src/paths.ts'
 import type { OverviewSource } from '../src/remote.ts'
+import { clearStateHome, origin, tempStateHome } from './support.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { name: string }
@@ -83,9 +82,7 @@ test('resolveConfig clamps what the schema cannot', () => {
 })
 
 test('apply installs the gateway and its disposal puts the previous dispatcher back', () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-apply-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { home, restore } = tempStateHome('dpg-apply-')
   const before = getGlobalDispatcher()
   const disposers: Array<() => void> = []
   const logger = { info: () => {}, warn: () => {}, error: () => {} }
@@ -111,16 +108,12 @@ test('apply installs the gateway and its disposal puts the previous dispatcher b
     for (const d of disposers) d()
     assert.equal(getGlobalDispatcher(), before)
   } finally {
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
 })
 
 test('intercept defaults to dispatcher and hot-switches the halves in both directions', async () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-modes-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { restore } = tempStateHome('dpg-modes-')
   const before = getGlobalDispatcher()
   const disposers: Array<() => void | Promise<void>> = []
   const config: PrivacyGatewayConfig = {}
@@ -158,17 +151,14 @@ test('intercept defaults to dispatcher and hot-switches the halves in both direc
     assert.ok(getGlobalDispatcher() instanceof MaskingDispatcher, 'the second switch keeps one gateway, not two')
   } finally {
     for (const d of disposers.splice(0)) await d()
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
+    restore()
     assert.equal(getGlobalDispatcher(), before)
   }
 })
 
 test("apply keeps the state in the instance's directory, not in the shared one (docs/adr/0027)", () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
   const profile = mkdtempSync(join(tmpdir(), 'dpg-profile-'))
-  delete process.env.DSH_PRIVACY_GATEWAY_HOME
+  const restore = clearStateHome()
   const disposers: Array<() => void> = []
   const logger = { info: () => {}, warn: () => {}, error: () => {} }
   try {
@@ -179,31 +169,27 @@ test("apply keeps the state in the instance's directory, not in the shared one (
     assert.equal(readFileSync(join(dir, 'redact.key')).length, 32)
   } finally {
     for (const d of disposers.splice(0)) d()
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
+    restore()
     rmSync(profile, { recursive: true, force: true })
   }
 })
 
 test('stateDir honours DSH_PRIVACY_GATEWAY_HOME', () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
+  const restore = clearStateHome()
   try {
-    delete process.env.DSH_PRIVACY_GATEWAY_HOME
     assert.equal(stateDir(), join(homedir(), '.dsh', 'privacy-gateway'))
     process.env.DSH_PRIVACY_GATEWAY_HOME = '/tmp/pg-home'
     assert.equal(stateDir(), '/tmp/pg-home')
   } finally {
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
+    restore()
   }
 })
 
 test("stateDir is the instance's own directory, so two instances keep their own data (docs/adr/0027)", () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
   const web = join(tmpdir(), 'dpg-instance-web')
   const desktop = join(tmpdir(), 'dpg-instance-desktop')
+  const restore = clearStateHome()
   try {
-    delete process.env.DSH_PRIVACY_GATEWAY_HOME
     assert.equal(stateDir({ dir: web }), join(web, 'plugin-data', 'dsh-privacy-gateway'))
     assert.notEqual(stateDir({ dir: web }), stateDir({ dir: desktop }))
     // no profile facts (a run of the SDK or the tests): the home directory still takes it
@@ -213,15 +199,12 @@ test("stateDir is the instance's own directory, so two instances keep their own 
     process.env.DSH_PRIVACY_GATEWAY_HOME = '/tmp/pg-home'
     assert.equal(stateDir({ dir: web }), '/tmp/pg-home')
   } finally {
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
+    restore()
   }
 })
 
 test('/privacy on does not claim masking is on while the configuration keeps it off', () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-command-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { restore } = tempStateHome('dpg-command-')
   const disposers: Array<() => void> = []
   const logger = { info: () => {}, warn: () => {}, error: () => {} }
   const config = { enabled: false }
@@ -254,16 +237,12 @@ test('/privacy on does not claim masking is on while the configuration keeps it 
     assert.match(run({ rawInput: 'status' }).text ?? '', /State: off/)
   } finally {
     for (const d of disposers.splice(0)) d()
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
 })
 
 test('the card\'s reset clears the day files and the kept bodies', async () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-reset-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { home, restore } = tempStateHome('dpg-reset-')
   const disposers: Array<() => void> = []
   const logger = { info: () => {}, warn: () => {}, error: () => {} }
   let source: { reset(): Promise<{ files: number }> } | undefined
@@ -289,16 +268,12 @@ test('the card\'s reset clears the day files and the kept bodies', async () => {
     assert.equal(existsSync(day), false)
   } finally {
     for (const d of disposers.splice(0)) d()
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
 })
 
 for (const action of ['warn', 'block'] as const) test(`the Remote session display reuses the ${action} request's safe audit snapshot`, async () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), `dpg-session-${action}-`))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { restore } = tempStateHome(`dpg-session-${action}-`)
   const key = 'sk-proj-' + 'auditBoundarySENTINEL0123456789abcd'
   const rawSession = `prefix${key}suffix`
   const disposers: Array<() => unknown> = []
@@ -306,20 +281,16 @@ for (const action of ['warn', 'block'] as const) test(`the Remote session displa
   const logger = { info: (...args: unknown[]) => logs.push(args), warn: (...args: unknown[]) => logs.push(args), error: (...args: unknown[]) => logs.push(args) }
   let source: OverviewSource | undefined
   let sent = false
-  const server = createServer((req, res) => {
+  const o = await origin((_req, res) => {
     sent = true
-    req.resume()
-    req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{"choices":[{"message":{"content":"ok"}}]}')
-    })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"choices":[{"message":{"content":"ok"}}]}')
   })
   try {
     apply({ logger, effect: (fn) => disposers.push(fn()), plugin: (_plugin, value) => { source = value as OverviewSource } }, { record: false, actions: { API_KEY: action } })
     await new Promise((resolve) => setImmediate(resolve))
     assert.ok(source)
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+    const url = `${o.url}/v1/chat/completions`
     const request = fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-opencode-session': rawSession }, body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `key ${key}` }] }) })
     if (action === 'block') await assert.rejects(request, /fetch failed/)
     else await (await request).text()
@@ -334,17 +305,13 @@ for (const action of ['warn', 'block'] as const) test(`the Remote session displa
     assert.ok(!JSON.stringify(logs).includes(key))
   } finally {
     for (const dispose of disposers.reverse()) await dispose()
-    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
+    await o.close()
+    restore()
   }
 })
 
 test('/privacy test applies each volatile change before its first preview without recording any input', async () => {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-preview-live-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { restore } = tempStateHome('dpg-preview-live-')
   const key = 'sk-proj-' + 'livePreviewSENTINEL0123456789abcd'
   const word = 'private-' + 'launch-project-codename'
   const allowed = 'private-' + 'previously-allowed-codename'
@@ -360,13 +327,10 @@ test('/privacy test applies each volatile change before its first preview withou
   let source: OverviewSource | undefined
   let recordInput: boolean | undefined
   let sent = ''
-  const server = createServer((req, res) => {
-    req.setEncoding('utf8')
-    req.on('data', (chunk: string) => { sent += chunk })
-    req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{"choices":[{"message":{"content":"ok"}}]}')
-    })
+  const o = await origin((req, res) => {
+    sent += req.body
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"choices":[{"message":{"content":"ok"}}]}')
   })
   try {
     apply({
@@ -405,8 +369,7 @@ test('/privacy test applies each volatile change before its first preview withou
     assert.ok(source)
     assert.equal(source.overview(50).values, 0, 'previews never enter the value table')
     assert.equal(source.overview(50).recent.length, 0, 'previews never create records')
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+    const url = `${o.url}/v1/chat/completions`
     const sourceSession = `s1-${word}-${key}`
     const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-opencode-session': sourceSession }, body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `${word} ${allowed} ${email} ${key}` }] }) })
     assert.equal(response.status, 200)
@@ -430,9 +393,7 @@ test('/privacy test applies each volatile change before its first preview withou
     }
   } finally {
     for (const dispose of disposers.reverse()) await dispose()
-    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
+    await o.close()
+    restore()
   }
 })

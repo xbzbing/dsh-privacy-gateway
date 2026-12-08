@@ -1,17 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply } from '../src/index.ts'
 import type { OverviewSource } from '../src/remote.ts'
+import { closeServer, tempStateHome } from './support.ts'
 
 test('a session toggle applies live rules and never logs the raw sensitive identifier', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'dpg-session-audit-'))
-  const previous = process.env.DSH_PRIVACY_GATEWAY_HOME
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { home, restore } = tempStateHome('dpg-session-audit-')
   const disposers: Array<() => void | Promise<void>> = []
   const logs: string[] = []
   let source: OverviewSource | undefined
@@ -38,17 +36,13 @@ test('a session toggle applies live rules and never logs the raw sensitive ident
     assert.ok(!JSON.stringify(source.overview(10, session)).includes(word))
   } finally {
     for (const dispose of disposers) await dispose()
-    if (previous === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = previous
     assert.ok(home.startsWith(join(tmpdir(), 'dpg-session-audit-')))
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
 })
 
 test('new rules clean an existing safe session label before it is used in a new log or query label', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'dpg-session-label-'))
-  const previous = process.env.DSH_PRIVACY_GATEWAY_HOME
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { home, restore } = tempStateHome('dpg-session-label-')
   const disposers: Array<() => void | Promise<void>> = []
   const logs: string[] = []
   let source: OverviewSource | undefined
@@ -93,10 +87,8 @@ test('new rules clean an existing safe session label before it is used in a new 
   } finally {
     for (const dispose of disposers) await dispose()
     server.closeAllConnections()
-    await new Promise<void>((r) => server.close(() => r()))
-    if (previous === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = previous
+    await closeServer(server)
     assert.ok(home.startsWith(join(tmpdir(), 'dpg-session-label-')))
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
 })

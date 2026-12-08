@@ -5,13 +5,12 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { Context } from '@deepseek-ai/cordis'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { currentSession, inModelCall } from '../src/providers.ts'
 
 import { apply } from '../src/index.ts'
+import { origin, useStateHome } from './support.ts'
 
 const KEY = 'sk-' + 'proj-MOUNTmount0123456789abcdefgh'
 
@@ -26,8 +25,7 @@ const KEY = 'sk-' + 'proj-MOUNTmount0123456789abcdefgh'
  */
 test('the settings card service mounts under a real cordis context', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pgw-mount-'))
-  const previous = process.env.DSH_PRIVACY_GATEWAY_HOME
-  process.env.DSH_PRIVACY_GATEWAY_HOME = join(dir, 'state')
+  const restore = useStateHome(join(dir, 'state'))
   try {
     const app = new Context()
     // what the loader gives a plugin entry: the profile it runs from
@@ -52,8 +50,7 @@ test('the settings card service mounts under a real cordis context', async () =>
     assert.equal(scoped.outbound?.requests, 0, 'a session tab shows its own list, not the process one')
     assert.deepEqual(scoped.outbound?.hosts, [])
   } finally {
-    if (previous === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = previous
+    restore()
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -68,19 +65,13 @@ test('the settings card service mounts under a real cordis context', async () =>
  */
 test('a structured call’s adapter request is counted as handed to the stream half, with its session', async () => {
   const bodies: string[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      res.end('{}')
-    })
+  const o = await origin((req, res) => {
+    bodies.push(req.body)
+    res.end('{}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+  const url = `${o.url}/v1/chat/completions`
   const dir = mkdtempSync(join(tmpdir(), 'pgw-stream-'))
-  const previous = process.env.DSH_PRIVACY_GATEWAY_HOME
-  process.env.DSH_PRIVACY_GATEWAY_HOME = join(dir, 'state')
+  const restore = useStateHome(join(dir, 'state'))
   const before = getGlobalDispatcher()
   try {
     const app = new Context()
@@ -127,10 +118,9 @@ test('a structured call’s adapter request is counted as handed to the stream h
     await (fiber as unknown as { dispose?(): unknown })?.dispose?.()
   } finally {
     setGlobalDispatcher(before)
-    if (previous === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = previous
+    restore()
     rmSync(dir, { recursive: true, force: true })
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })
 
@@ -142,19 +132,13 @@ test('a structured call’s adapter request is counted as handed to the stream h
  */
 test('an excluded provider is named once, though both halves see its request', async () => {
   const bodies: string[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      res.end('{}')
-    })
+  const o = await origin((req, res) => {
+    bodies.push(req.body)
+    res.end('{}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+  const url = `${o.url}/v1/chat/completions`
   const dir = mkdtempSync(join(tmpdir(), 'pgw-warn-'))
-  const previous = process.env.DSH_PRIVACY_GATEWAY_HOME
-  process.env.DSH_PRIVACY_GATEWAY_HOME = join(dir, 'state')
+  const restore = useStateHome(join(dir, 'state'))
   const before = getGlobalDispatcher()
   try {
     const app = new Context()
@@ -188,9 +172,8 @@ test('an excluded provider is named once, though both halves see its request', a
     await (fiber as unknown as { dispose?(): unknown })?.dispose?.()
   } finally {
     setGlobalDispatcher(before)
-    if (previous === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = previous
+    restore()
     rmSync(dir, { recursive: true, force: true })
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })

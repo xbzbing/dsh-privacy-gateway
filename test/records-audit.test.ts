@@ -13,6 +13,12 @@ import { dayOf, MAX_RECORD_PLACES, MAX_RECORD_VALUES, RecordStore } from '../src
 const NOW = new Date(2026, 9, 31, 12)
 const value = () => ({ placeholder: '⟦DSH_REDACTED:API_KEY_aaaabbbb⟧', kind: 'API_KEY', finder: 'rule', head: 'sk-', len: 40, n: 1 })
 const row = (key: number, extra: Record<string, unknown> = {}) => ({ key, time: NOW.toISOString(), what: 'chat' as const, tookMs: 1, host: 'h', n: 1, values: [value()], restored: 0, unmapped: 0, ...extra })
+
+/** The row most tests add, without its key: `add` takes a row that has none yet. */
+function rowWithoutKey() {
+  const { key: _key, ...input } = row(1)
+  return input
+}
 const store = (dir: string) => new RecordStore({ dir, keepDays: 30, keepBytes: 100 << 20, keepRecords: 500, now: () => NOW })
 
 async function read(rows: unknown[], check: (s: RecordStore) => void, older?: unknown[]): Promise<void> {
@@ -54,7 +60,7 @@ test('numeric and time corruption cannot poison totals or future record keys', a
   await read([row(1), ...corrupt, row(20)], (s) => {
     assert.deepEqual(s.recent().map((r) => r.key), [20, 1])
     assert.equal(s.stats().today.n, 2)
-    const { key: _key, ...input } = row(1)
+    const input = rowWithoutKey()
     const first = s.add(input)
     const second = s.add(input)
     assert.ok(Number.isSafeInteger(first.key) && first.key > 0)
@@ -113,7 +119,7 @@ test('prototype-named distributions are ordinary finite counts', async () => {
 })
 
 test('legacy missing keys are assigned after all historical keys without collisions', async () => {
-  const { key: _key, ...legacy } = row(1)
+  const legacy = rowWithoutKey()
   await read([legacy, row(2)], (s) => {
     const keys = s.recent().map((r) => r.key)
     assert.equal(new Set(keys).size, 3)
@@ -129,7 +135,7 @@ test('raw session lookup stays private, while normal persisted ids keep their ex
   const raw = 'sk-proj-' + 'sourceSessionSENTINEL0123456789abcd'
   try {
     await s.loaded
-    const { key: _key, ...input } = row(1)
+    const input = rowWithoutKey()
     s.add({ ...input, session: 'safe-audit-session' }, raw)
     s.add({ ...input, session: 'sess-1:worker', n: 2 }, 'sess-1:worker')
     assert.equal(s.recent(50, raw).length, 1)
@@ -154,7 +160,7 @@ test('raw session lookup stays private, while normal persisted ids keep their ex
 
 test('duplicate keys keep the first valid row read across both same-day and older-day files', async () => {
   const yesterday = new Date(2026, 9, 30, 12).toISOString()
-  const { key: _key, ...legacy } = row(1)
+  const legacy = rowWithoutKey()
   await read([row(7, { values: [null] }), row(7, { n: 1 }), row(7, { n: 2 }), row(8, { n: 3 }), legacy], (s) => {
     const keys = s.recent().map((r) => r.key)
     assert.equal(new Set(keys).size, 4)
@@ -173,7 +179,7 @@ test('duplicate disk keys never count records added while loading twice, and key
   const { RecordStore: IsolatedStore } = await import(new URL('../src/records.ts?loading-duplicates', import.meta.url).href) as typeof import('../src/records.ts')
   const dir = mkdtempSync(join(tmpdir(), 'dpg-record-loading-duplicates-'))
   const liveKey = NOW.getTime() * 1000
-  const { key: _key, ...input } = row(1)
+  const input = rowWithoutKey()
   writeFileSync(join(dir, `${dayOf(NOW)}.jsonl`), [row(liveKey, { n: 10 }), row(liveKey, { n: 20 }), row(7), row(7, { n: 2 }), input].map((r) => JSON.stringify(r)).join('\n') + '\n')
   const s = new IsolatedStore({ dir, keepDays: 30, keepBytes: 100 << 20, keepRecords: 500, now: () => NOW })
   try {
@@ -199,7 +205,7 @@ test('the allocator never repeats or emits unsafe keys at the integer endpoint',
   const s = new IsolatedStore({ dir, keepDays: 30, keepBytes: 100 << 20, keepRecords: 500, now: () => NOW })
   try {
     await s.loaded
-    const { key: _key, ...input } = row(1)
+    const input = rowWithoutKey()
     assert.equal(s.add(input).key, Number.MAX_SAFE_INTEGER - 1)
     assert.throws(() => s.add(input), /record key space exhausted/)
     assert.equal(s.recent().length, 2)

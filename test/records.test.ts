@@ -1,19 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults } from '../src/config.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { CONTEXT_CHARS } from '../src/redact/mask.ts'
 import { dayOf, MAX_RECORD_PLACES, MAX_RECORD_VALUES, RecordStore, whatOf, type MaskRecord, type ValueRecord } from '../src/records.ts'
+import { origin } from './support.ts'
 
 const SENTINEL = 'sk-' + 'proj-SENTINELsentinel0123456789abcd'
 const chat = (content: string) => JSON.stringify({ model: 'gpt-x', stream: false, messages: [{ role: 'user', content }] })
@@ -251,18 +250,14 @@ test('a write that fails is told once and the request still gets its reply (best
   const warnings: unknown[][] = []
   const records = store(join(blocker, 'masking'), () => new Date(), { logger: { warn: (...a: unknown[]) => warnings.push(a) } })
   const engine = new PrivacyEngine(randomBytes(32), defaults, { records })
-  const server = createServer((req, res) => {
-    req.resume()
-    req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{"choices":[{"message":{"content":"ok"}}]}')
-    })
+  const o = await origin((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"choices":[{"message":{"content":"ok"}}]}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const before = getGlobalDispatcher()
   const gateway = installGateway(engine, { checkIntervalMs: 0 })
   try {
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+    const url = `${o.url}/v1/chat/completions`
     for (let i = 0; i < 2; i++) {
       const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-opencode-session': 'sess-9' }, body: chat(`key ${SENTINEL}`) })
       assert.equal(res.status, 200)
@@ -279,7 +274,7 @@ test('a write that fails is told once and the request still gets its reply (best
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
     rmSync(root, { recursive: true, force: true })
   }
 })

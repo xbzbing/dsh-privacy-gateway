@@ -1,17 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults, resolveConfig } from '../src/config.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine, RequestBlocked } from '../src/engine.ts'
 import { RecordStore } from '../src/records.ts'
+import { origin } from './support.ts'
 
 // These fixtures have no vendor prefix and are not live credentials.
 const VALUES = ['Q7fK2m' + 'Zx9RtL4wVb', 'Nc1Ys6' + 'Hd3Tj5Ug0Pl']
@@ -88,23 +87,17 @@ test('multiline records persist only safe metadata in private day files', async 
 
 test('native fetch sends multiline tokens masked and only restores the reply when enabled', async () => {
   const seen: string[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      const body = Buffer.concat(chunks).toString('utf8')
-      seen.push(body)
-      const content = (JSON.parse(body) as { messages: Array<{ content: string }> }).messages[0]?.content
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ choices: [{ message: { content } }] }))
-    })
+  const o = await origin((req, res) => {
+    seen.push(req.body)
+    const content = (JSON.parse(req.body) as { messages: Array<{ content: string }> }).messages[0]?.content
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }))
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const previous = getGlobalDispatcher()
   const engine = new PrivacyEngine(randomBytes(32), defaults)
   const gateway = installGateway(engine, { checkIntervalMs: 0 })
   try {
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+    const url = `${o.url}/v1/chat/completions`
     for (const restoreLog of [false, true]) {
       engine.reconfigure(resolveConfig({ ...defaults, restoreLog }))
       for (const content of [YAML, TOML]) {
@@ -124,6 +117,6 @@ test('native fetch sends multiline tokens masked and only restores the reply whe
   } finally {
     gateway.dispose()
     setGlobalDispatcher(previous)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })

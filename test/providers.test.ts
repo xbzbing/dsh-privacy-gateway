@@ -1,17 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults, liveStrings, resolveConfig } from '../src/config.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { bypassedProvider, bypassing, currentSession, inModelCall, isExcluded, makeSkip, maskingOwner, routeStream } from '../src/providers.ts'
 import { excludeChoices, toggleExcluded } from '../src/client/providerChoice.ts'
 import { Config } from '../src/index.ts'
+import { origin } from './support.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 const PLACEHOLDER = /⟦DSH_REDACTED:API_KEY_[a-z2-7]{8}⟧/
@@ -62,18 +61,13 @@ test('a nested call to a masked provider leaves the bypass; one to an excluded p
 test('a request made inside an excluded provider goes out unmasked and its reply is not restored', async () => {
   const bodies: string[] = []
   let answer = ''
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      const body = JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer } }] })
-      res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
-      res.end(body)
-    })
+  const o = await origin((req, res) => {
+    bodies.push(req.body)
+    const body = JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer } }] })
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+    res.end(body)
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+  const url = `${o.url}/v1/chat/completions`
   const before = getGlobalDispatcher()
   // the reply comes back with its values: the log restore switch on (docs/adr/0003)
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, restoreLog: true })), { checkIntervalMs: 0, skip: makeSkip({ owner: () => 'dispatcher', sessionOff: () => false }), logger: { warn: () => {} } })
@@ -106,7 +100,7 @@ test('a request made inside an excluded provider goes out unmasked and its reply
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })
 

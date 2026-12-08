@@ -1,16 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 
 import { getGlobalDispatcher } from 'undici'
 
 import { apply, type PluginContext } from '../src/index.ts'
 import { makeSkip, routeStream, type MaskingOwner } from '../src/providers.ts'
+import { closeServer, origin, tempStateHome } from './support.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 
@@ -18,20 +16,13 @@ type Listener = (options: { provider?: unknown; sessionId?: unknown }, next: () 
 
 test('requests through the plugin’s own llm/stream listener are masked unless their provider is excluded', async () => {
   const bodies: string[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{}')
-    })
+  const o = await origin((seen, res) => {
+    bodies.push(seen.body)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-skip-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const url = `${o.url}/v1/chat/completions`
+  const { restore } = tempStateHome('dpg-skip-')
   const before = getGlobalDispatcher()
   const disposers: Array<() => void> = []
   let listener: Listener | undefined
@@ -64,30 +55,21 @@ test('requests through the plugin’s own llm/stream listener are masked unless 
     for (const sessionId of [undefined, 'sess-1']) assert.ok((await run('DeepSeek', sessionId)).includes(OPENAI), 'an excluded provider goes as it is')
   } finally {
     for (const d of disposers) d()
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    restore()
+    await o.close()
   }
   assert.equal(getGlobalDispatcher(), before)
 })
 
 test('an excluded provider’s request goes out unmasked, and the log says so once for that provider', async () => {
   const bodies: string[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{}')
-    })
+  const o = await origin((seen, res) => {
+    bodies.push(seen.body)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-skip-warn-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const url = `${o.url}/v1/chat/completions`
+  const { restore } = tempStateHome('dpg-skip-warn-')
   const before = getGlobalDispatcher()
   const disposers: Array<() => void> = []
   const warnings: unknown[][] = []
@@ -126,10 +108,8 @@ test('an excluded provider’s request goes out unmasked, and the log says so on
     assert.ok(!JSON.stringify(warnings).includes(OPENAI), 'no value in a warn')
   } finally {
     for (const d of disposers) d()
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    restore()
+    await o.close()
   }
   assert.equal(getGlobalDispatcher(), before)
 })
@@ -146,9 +126,7 @@ test('through the plugin’s own listener, a plugin’s WebSocket is let through
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/inbound`
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-ws-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { restore } = tempStateHome('dpg-ws-')
   const before = getGlobalDispatcher()
   const disposers: Array<() => void> = []
   const warnings: unknown[][] = []
@@ -188,10 +166,8 @@ test('through the plugin’s own listener, a plugin’s WebSocket is let through
     assert.match(String(warnings[1]?.[0]), /was refused: its messages cannot be masked/)
   } finally {
     for (const d of disposers) d()
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true })
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    restore()
+    await closeServer(server)
   }
   assert.equal(getGlobalDispatcher(), before)
 })

@@ -1,9 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import type { AddressInfo } from 'node:net'
-import { tmpdir } from 'node:os'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { Context } from '@deepseek-ai/cordis'
@@ -13,6 +10,7 @@ import type { PrivacyGatewayConfig } from '../src/config.ts'
 import { MaskingDispatcher } from '../src/dispatcher.ts'
 import { apply } from '../src/index.ts'
 import { isSessionId, NAMESPACE, PrivacyGatewayService, type OverviewSource } from '../src/remote.ts'
+import { origin, tempStateHome } from './support.ts'
 
 const SENTINEL = 'sk-' + 'proj-SOURCEsource0123456789abcdef'
 // found by its context only (the password in a URL): bare in a title, only the value table knows it
@@ -33,18 +31,12 @@ interface Harness {
 }
 
 async function withPlugin(config: PrivacyGatewayConfig, names: { title: string; workspace: string }, run: (h: Harness) => Promise<void>): Promise<void> {
-  const saved = process.env.DSH_PRIVACY_GATEWAY_HOME
-  const home = mkdtempSync(join(tmpdir(), 'dpg-source-'))
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
-  const server = createServer((req, res) => {
-    req.resume()
-    req.on('end', () => {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{"choices":[{"message":{"content":"ok"}}]}')
-    })
+  const { home, restore } = tempStateHome('dpg-source-', { maxRetries: 20, retryDelay: 25 })
+  const o = await origin((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"choices":[{"message":{"content":"ok"}}]}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+  const url = `${o.url}/v1/chat/completions`
   const disposers: Array<() => void | Promise<void>> = []
   const logs: string[] = []
   const live = { id: SESSION }
@@ -90,10 +82,8 @@ async function withPlugin(config: PrivacyGatewayConfig, names: { title: string; 
     await run({ source, logs, emit, send, close: () => close() })
   } finally {
     await close(false)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
-    if (saved === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = saved
-    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 })
+    await o.close()
+    restore()
   }
 }
 
