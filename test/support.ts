@@ -59,11 +59,16 @@ export async function origin(
 }
 
 /**
- * Closes a server once its connections end. `server.close` only takes a
- * callback, and a suite that forgets to wait leaks the handle into the next
- * test, so the conversion to a promise lives here.
+ * Closes a server and every connection it still holds. `server.close` only
+ * takes a callback, and it waits for each connection to end on its own: a test
+ * that aborted a reply leaves undici's pooled keep-alive socket open, and an
+ * idle pooled socket never ends, so teardown would wait for the runner's
+ * timeout instead of returning. Dropping the connections first makes teardown
+ * the same on a fast machine and a loaded one. (The suite that aborts replies
+ * has always done this; a shared helper should not depend on which suite it is.)
  */
 export function closeServer(server: Server): Promise<void> {
+  server.closeAllConnections()
   return new Promise<void>((resolve) => server.close(() => resolve()))
 }
 

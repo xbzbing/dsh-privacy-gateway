@@ -25,6 +25,8 @@
 - 请求：`read(max)` 在读到上限时抛 `BodyTooLarge`，`decodeBody(raw, codings, max)` 在解压后超过上限时抛同一个错。两者都走 ADR-0005 的同一规则——不能安全读的 body 不发出——日志只写「超过多少字节」，不回显 body。
 - 回复：`whole` 模式按累计字节数停，`lines` 模式按单行缓冲的**字节数**停（不是 UTF-16 码元：一行 CJK 三字节一个字符），压缩回复在 `ReplyDecoder` 把解码后的字节数记在交付处停（`zlib` 流的 `maxOutputLength` 只对同步便捷方法生效，对流不生效，实测如此）。停止的方式是 `#fail(ReplyTooLarge)`：回复在下游失败，网关不把半截内容交出去。
 
+**终止回调不能在自己还在线路回调里时同步发出**（2026-12-08 实测）。上限是在 `onResponseData`／`#flush` 里发现的，而 undici 会丢掉从它自己的回调里同步发出的终止回调：调用方 `await` 的 body promise 于是永远不落定，回复变成「挂住」而不是「失败」。Node 24 上必现（`Promise resolution is still pending but the event loop has already resolved`），Node 26 上不出现——所以本机测不出来，CI 上把整个 job 拖到 15 分钟超时。修法：`#fail` 只在「自己仍在线路回调里」时把终止回调放到下一个 tick（`setImmediate`），undici 自己报上来的 abort／error 仍然同步——那已经是终态，而且主动 abort 的调用方期望错误回调在下一条语句之前到达（`test/transport-audit.test.ts` 的 R7 就是这条约定）。`#done` 之后所有回调都被吞掉，所以调用方恰好被告知一次，且绝不会拿到一段被截断却读起来像完整的 body。
+
 **计数位置比配置更关键**。压缩回复必须在**解码输出**这一层计数，不能在 `#chunks.push` 处数：后者只看得到解码后的成品，炸弹早已在 zlib 里展开。`ReplyDecoder.resume` 是唯一把解码结果交给调用方的地方，所以上限记在那里。
 
 ## Consequences

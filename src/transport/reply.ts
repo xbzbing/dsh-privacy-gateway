@@ -75,6 +75,12 @@ export class RestoringHandler implements Handler {
   readonly #logger: GatewayLogger | undefined
   /** The most bytes this reply may hold while it is kept (docs/adr/0044). */
   readonly #limit: number
+  /**
+   * Whether a wire callback of ours is on the stack: the cap and a downstream
+   * callback can fail the reply from inside `onResponseData` or `#flush`, and
+   * undici drops a terminal callback delivered that way (see `#fail`).
+   */
+  #inWireCallback = false
   /** The bytes the unterminated line in `#lines` holds, so the cap counts bytes rather than UTF-16 code units. */
   #lineBytes = 0
   #mode: ReplyMode = 'pass'
@@ -168,13 +174,18 @@ export class RestoringHandler implements Handler {
 
   onResponseData(controller: Controller, chunk: Buffer): void {
     if (this.#done) return
-    if (this.#mode === 'pass') {
-      this.#next.onResponseData?.(this.#view ?? controller, chunk)
-      return
+    this.#inWireCallback = true
+    try {
+      if (this.#mode === 'pass') {
+        this.#next.onResponseData?.(this.#view ?? controller, chunk)
+        return
+      }
+      if (this.#decoder) {
+        if (!this.#decoder.write(chunk)) this.#controller.target?.pause()
+      } else this.#plain(chunk)
+    } finally {
+      this.#inWireCallback = false
     }
-    if (this.#decoder) {
-      if (!this.#decoder.write(chunk)) this.#controller.target?.pause()
-    } else this.#plain(chunk)
   }
 
   /** One piece of the reply as the vendor wrote it, before any coding. */
@@ -272,8 +283,13 @@ export class RestoringHandler implements Handler {
     this.#view ??= controller
     this.#trailers = trailers
     this.#inputEnded = true
-    if (this.#decoder) this.#decoder.end()
-    else this.#end()
+    this.#inWireCallback = true
+    try {
+      if (this.#decoder) this.#decoder.end()
+      else this.#end()
+    } finally {
+      this.#inWireCallback = false
+    }
   }
 
   #end(): void {
@@ -314,13 +330,29 @@ export class RestoringHandler implements Handler {
     this.#output = []
     this.#chunks = []
     this.#held = 0
+    this.#lineBytes = 0
     this.#finish()
-    try {
-      this.#view?.abort(err)
-    } catch {
-      // the connection is gone already
+    const view = this.#view
+    const tell = (): void => {
+      try {
+        view?.abort(err)
+      } catch {
+        // the connection is gone already
+      }
+      this.#next.onResponseError?.(view as Controller, err)
     }
-    this.#next.onResponseError?.(this.#view as Controller, err)
+    // A terminal callback delivered from inside one of our own wire callbacks is
+    // re-entrant for undici: it drops it, and the body promise the caller is
+    // awaiting then never settles — the reply hangs instead of failing (Node 24,
+    // a reply past the cap). From there the terminal callbacks go out on the
+    // next tick, after undici has unwound; everything after `#done` is
+    // swallowed, so the caller is told exactly once, and never with a truncated
+    // body that reads as a complete one. An abort or an error undici itself
+    // reports stays synchronous: it is already terminal, and a caller that
+    // aborts expects the error callback before its next statement
+    // (docs/adr/0044).
+    if (this.#inWireCallback) setImmediate(tell)
+    else tell()
   }
 
   onResponseError(controller: Controller, err: Error): void {
