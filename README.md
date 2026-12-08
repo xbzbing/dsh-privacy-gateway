@@ -64,6 +64,17 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 **不覆盖**：独立 MCP 子进程（`mcp__openviking__*` 工具调用走子进程自己的 `fetch`）、`node:http`／WebSocket、URL 与查询串（只看 body）、multipart 与附件内容（默认整条请求被拒，`egressNonJson: 'pass'` 才放行且不脱敏）、本地 `~/.openviking/pending`、`hook-state` 与笔记里的原文、已经上传的历史，以及其他 harness 的进程。实现与取舍见 [ADR-0042](docs/adr/0042-egress-to-stores.md)。
 
+### 与 OpenViking 记忆插件配合
+
+OpenViking 插件会把会话正文采集到记忆服务，服务端往往还会再交给模型分析——这正是 `egressHosts` 的用途。
+
+- **填它的地址**：把 OpenViking 连接配置里的 `baseUrl` 主机填进 `egressHosts`（`host` 或 `host:port`，粘整条 URL 也可以，只取主机）。采集用的 `/api/v1/sessions/<id>/messages`（单条回退）与 `/messages/batch`、离线重放与召回查询都命中同一条规则，不用按端点分别配置。
+- **建议同时打开 `egressPersonal`**：默认只换密钥、凭据与自定义敏感词；打开后邮箱、手机号、身份证号与银行卡号也会换成标记。
+- **记忆仍然可用**：`role`、`type`、精确键名的 id、URI 与状态枚举按形状保留，服务端仍能组装会话与检索，换掉的只是内容。
+- **MCP 工具调用不在内，但可以不用它**：自动采集与自动召回走 OpenViking 插件自己的 REST（`/api/v1/sessions/…` 与检索端点），本插件已经覆盖；`mcp__openviking__*` 是 agent 主动发起的写入与查询，走 MCP 子进程自己的 `fetch`，不经过本进程的 dispatcher。不需要这类主动调用时可以把 MCP 关掉，自动链路照旧受保护。本地 `~/.openviking/pending`、`hook-state` 与笔记里的原文，以及已经上传的历史，仍不在范围内。
+- **怎么确认生效**：发一条含形如 `sk-` 假值的消息，再打开统计卡的「出站请求」标签页——该主机的处理方式会显示「出口脱敏」，「脱敏记录」里也会多出一行标着「出口」的记录。
+- **配置入口**：OpenViking 的连接地址与开关可以用 [dsh-openviking-manager](https://github.com/xbzbing/dsh-openviking-manager) 配置；往 `egressHosts` 里填的时候，取它配的那个地址的主机。
+
 ## 脱敏范围
 
 两种模式使用相同规则，但只作用于各自可见且未被豁免的内容。
@@ -123,9 +134,13 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 ## 界面
 
-| 插件配置 | 会话「隐私保护」 |
+| 插件配置：脱敏与拦截层 | 插件配置：记录与出口 |
 | :---: | :---: |
-| ![插件配置：脱敏设置](docs/assets/screenshots/1-plugin-config.png) | ![会话「隐私保护」：本会话开关、统计与最近记录](docs/assets/screenshots/2-privacy-panel.png) |
+| ![插件配置：启用脱敏、拦截层与各项脱敏开关](docs/assets/screenshots/1-plugin-config.png) | ![插件配置：记录写盘、保留天数、替换处上下文与单向脱敏目标](docs/assets/screenshots/2-plugin-config.png) |
+
+| 会话「隐私保护」：出站请求 | 统计卡：出站请求 |
+| :---: | :---: |
+| ![会话「隐私保护」：本会话的出站请求，按目标列出次数、声明流量与处理方式](docs/assets/screenshots/3-privacy-panel.png) | ![统计卡：进程级出站请求，按目标列出次数、声明流量、处理方式与最近一次](docs/assets/screenshots/4-privacy-panel.png) |
 
 ## 开发
 

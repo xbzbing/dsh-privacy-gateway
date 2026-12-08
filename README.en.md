@@ -64,6 +64,17 @@ Some plugins hand the session's text to a storage or memory service on another m
 
 **Not covered**: the separate MCP child process (`mcp__openviking__*` tool calls use its own `fetch`), `node:http` / WebSocket, URLs and query strings (bodies only), multipart and attachment contents (the whole request is refused by default; `egressNonJson: 'pass'` lets it through unmasked), the originals in the local `~/.openviking/pending`, `hook-state` and note files, history already uploaded, and other harnesses' processes. See [ADR-0042](docs/adr/0042-egress-to-stores.md).
 
+### With the OpenViking memory plugin
+
+The OpenViking plugin captures session text into a memory service, which then runs a model over it — the case `egressHosts` exists for.
+
+- **Point it at the service**: put the host from OpenViking's `baseUrl` into `egressHosts` (a `host` or `host:port`; a whole URL works too, only its host is kept). The capture calls — `/api/v1/sessions/<id>/messages` (single fallback) and `/messages/batch` — offline replay and recall queries all match the same rule, so there is nothing to configure per endpoint.
+- **Turn on `egressPersonal` as well**: by default only secrets, credentials and your own words are replaced; with it on, emails, phone numbers, ID and bank card numbers become markers too.
+- **Memory keeps working**: `role`, `type`, exact-name ids, URIs and status enums are kept by shape, so the service can still assemble sessions and search; only the content is replaced.
+- **MCP tool calls are outside, and optional**: automatic capture and recall go over the OpenViking plugin's own REST (`/api/v1/sessions/…` and the search endpoints), which this plugin covers. `mcp__openviking__*` tools are agent-initiated writes and queries that use the MCP child process's own `fetch` and never reach this process's dispatcher; if those calls are not needed, turn the MCP off and the automatic path stays protected. The originals in the local `~/.openviking/pending`, `hook-state` and note files, and history already uploaded, remain outside either way.
+- **How to confirm**: send a message containing a fake value shaped like `sk-`, then open the statistics card's outbound tab — that host shows “Egress masked”, and the masking-records tab gains a row marked “egress”.
+- **Where to configure it**: OpenViking's own connection settings and switches are set with [dsh-openviking-manager](https://github.com/xbzbing/dsh-openviking-manager); use the host it configures when filling `egressHosts`.
+
 ## What is masked
 
 Both modes use the same rules, applied only to content visible to that layer and not exempted.
@@ -125,9 +136,13 @@ Mappings between real values and placeholders stay in the current process's memo
 
 The screenshots show the Chinese interface.
 
-| Plugin configuration | Session Privacy tab |
+| Plugin configuration: masking and intercept layer | Plugin configuration: records and egress |
 | :---: | :---: |
-| ![Plugin configuration: redaction settings](docs/assets/screenshots/1-plugin-config.png) | ![Session Privacy tab: per-session switch, statistics and recent records](docs/assets/screenshots/2-privacy-panel.png) |
+| ![Plugin configuration: master switch, intercept layer and masking options](docs/assets/screenshots/1-plugin-config.png) | ![Plugin configuration: record writing, retention, replacement context and one-way egress targets](docs/assets/screenshots/2-plugin-config.png) |
+
+| Session Privacy tab: outbound requests | Statistics card: outbound requests |
+| :---: | :---: |
+| ![Session Privacy tab: this session's outbound requests by destination, volume and handling](docs/assets/screenshots/3-privacy-panel.png) | ![Statistics card: process-wide outbound requests per destination with volume, handling and the last one](docs/assets/screenshots/4-privacy-panel.png) |
 
 ## Development
 
