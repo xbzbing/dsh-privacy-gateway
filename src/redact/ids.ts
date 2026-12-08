@@ -82,17 +82,6 @@ function idAround(s: string, a: number, b: number, field?: string): [number, num
   return [l, r]
 }
 
-/** s[l:r] is a JSON object's key ({"5d41402abc4b2a76": …}), never a secret. */
-export function nameOfField(s: string, l: number, r: number): boolean {
-  if (l === 0 || s[l - 1] !== '"') return false
-  let i = r
-  if (s[i] === '\\') i++
-  if (s[i] !== '"') return false
-  i++
-  while (s[i] === ' ' || s[i] === '\t') i++
-  return s[i] === ':'
-}
-
 function keyPhrase(s: string, at: number): boolean {
   let before = s.slice(Math.max(0, at - 24), at).toLowerCase()
   const i = before.lastIndexOf('key')

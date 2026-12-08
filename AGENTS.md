@@ -11,16 +11,20 @@ volatile 的 `intercept` 在两种模式间切换，两者互斥，共用规则�
 ```
 src/
   index.ts        插件入口：读配置、装网关、注册 /privacy、挂 Remote 服务、llm/stream 监听
+  first.ts        FirstSending：每个值在会话里第一次发出的位置（ADR-0030），一值一条，内存有上限
+  steps.ts        StepBook：会话最近的 turn／step（ADR-0030），由 session/event 的 step/start 写入
   config.ts       schemastery 配置；volatile 字段、LIVE_FIELDS、liveMark、resolveConfig、defaults
-  dispatcher.ts   MaskingDispatcher：改写请求 body、流式还原回复；脱敏失败则不发（fail closed）
+  dispatcher.ts   MaskingDispatcher：请求侧——改写请求 body、出口分流、出站记账、ADR-0012 层链；脱敏失败则不发（fail closed）
+  install.ts      installGateway：把网关设在全局 dispatcher 前面，并在被换掉后自愈重装
   stream.ts       llm/stream 半：adapter 序列化前脱敏支持的文本，回复块在工具执行前还原；支持字段的载荷形状错误时不发，未知块原样保留；记录与 dispatcher 半同样带 detection 与匿名 unknown
   engine.ts       PrivacyEngine：Masker/Restorer/值表/记录的组合；reconfigure 热替换规则
   providers.ts    AsyncLocalStorage 上下文：把 llm/stream 的 provider 与会话 id 带到 dispatcher
   sessions.ts     关闭了脱敏的会话名单（状态目录的 sessions.json）
   records.ts      脱敏记录：内存环 + 按天 JSONL（状态目录的 masking/）与统计
+  query.ts        历史查询（ADR-0039）：按天文件分片扫描、冻结快照与分页，时间片用完留下可续的位置
   views.ts        「保留发出内容」的内存副本（vendorView）
   outbound.ts     出站清单：本进程经全局 dispatcher 的请求按目标聚合，目前只记录不拦截（ADR-0043）
-  remote.ts       typert Remote 服务 privacyGateway/*（overview、providers、reset、sessionMasking、vendorView）
+  remote.ts       typert Remote 服务 privacyGateway/*（overview、providers、reset、sessionMasking、records、record、vendorView）
   command.ts      /privacy 命令
   protect.ts      必须原样发出的区域（<env> 块、工具定义）
   paths.ts        状态目录：当前实例自己的目录，DSH_PRIVACY_GATEWAY_HOME 可改（ADR-0027）
@@ -28,15 +32,27 @@ src/
   logger.ts       GatewayLogger 与只输出错误名的 errorName（日志不引原文，ADR-0005）
   egress/         存储类出口（ADR-0042）：host（两侧共用的 canonicalHost/normalizeEgressHost，客户端也用）、
                   intercept（EgressInterceptor：读体、解压、调用 maskEgress、原样放行与失败关闭）
-  transport/      undici 层：request（缓冲读取、BodyTooLarge）、decoder（回复解码）、
-                  coding（content-coding 与解压上限）、wire（headers、failRequest）、target（目标 host、CONNECT、requestInfo）
-  redact/         查找、脱敏、还原：placeholder（占位符协议）/rules/checks/personal/cookie/find/mask/restore/known/shape/guard/json/key，
+  transport/      undici 层：request（缓冲读取、BodyTooLarge）、reply（RestoringHandler 回复管线）、decoder（回复解码）、
+                  coding（content-coding 与解压上限）、limits（请求与回复的 body 上限，ADR-0044）、
+                  wire（headers、failRequest）、target（目标 host、CONNECT、requestInfo）
+  redact/         查找、脱敏、还原：placeholder（占位符协议）/rules/checks/personal/cookie/find/mask/restore/known/shape/guard/json/key/ids/kinds/multiline，
+                  audit（写记录前按当前规则再投影一次，ADR-0008），
                   egress（出口 body 的单向脱敏：协议槽位、派生标记、模型占位符改写），
                   确定性检测：crypto（钱包导出）/mnemonic/bip39-english（词表）/phones/credentials
-  client/         Web 端：配置页（ConfigSection、configControls、fields）、统计卡（StatsCard、StatsParts、RecordsSection）、
-                  会话「隐私保护」标签页（sidebar）、发出内容对照（VendorView）、locales/（zh.ts、en.ts）
-                  与其门面 locales.ts、styles、rpc
-test/             node:test 单测，文件名 *.test.ts（package.json 的 test 脚本按通配符收集）
+  client/         Web 端，一项一个文件：
+                  index（注册配置槽、统计卡与 Privacy 标签）、ConfigSection（配置页）、
+                  configControls（官方控件与折叠分组）、fields（页面可编辑字段；fields.test.ts 核对默认值）、
+                  ids（注册名）、providerChoice（excludeProviders 的可选项）、
+                  StatsCard（统计卡与会话内的 Privacy 标签页）、StatsParts（卡片的各块）、
+                  RecordsSection（记录表与分页）、OutboundSection（出站清单）、
+                  PrincipleDiagram（空状态示意图）、VendorView（发出内容对照）、
+                  sidebar（conversation.view 的「隐私保护」标签）、panelConfig（showPanel 的跟随）、
+                  rpc（Remote 调用）、view（不依赖 DOM 与 React 的展示计算）、
+                  store（useSyncExternalStore 的 store）、writeQueue（配置写串行化）、
+                  styles（卡片 CSS）、locales/（zh.ts、en.ts）与门面 locales.ts、
+                  primitives.d.ts（官方控件按需类型）
+test/             node:test 单测，文件名 *.test.ts（package.json 的 test 脚本按通配符收集）；
+                  support.ts 是共用的本地 origin、状态目录与关闭 server 的助手
 scripts/          build-client.mjs（client 打包）、assert-pack.mjs（打包检查）
 docs/adr/         ADR，编号递增；docs/details/ 是插件详情页文档（随包分发）
 docs/assets/      README 用的截图（根目录的 screenshots.json 列出它们的路径；截图随包分发）
@@ -71,6 +87,7 @@ pnpm build    # tsdown 构建 lib/index.js，esbuild 构建 lib/client.js
   - 放行（`enabled` 关、排除的 provider、关闭了脱敏的会话）只能由明确的条件触发。空串、`undefined` 不能被当成放行：曾经因为 `provider: ''` 被当成排除，所有带会话 id 的请求都没脱敏。改 `skip` 或 `providers.ts` 时，补一条「带会话 id、未排除的请求必须脱敏」的回归测试。
   - 出口脱敏（ADR-0042）只写 `EGRESS_REDACTED` 标记、不写值表，**标记的 hash 由模型 hash 派生**（改回 `DSH_REDACTED` 也查不到值表）：任何让出口命中进入还原器、复用模型 `allow`／`shape`／`<env>`／工具定义豁免、或在失败时原样发出的改动，都要补一条「出口标记不可还原、失败不发」的断言。出口不受会话开关、`excludeProviders`、`excludeHosts` 豁免；出口记录不参与模型的「连续失败」告警。协议槽位的形状豁免必须排在 finder 之后，先跑 finder 再决定保留（否则已识别的值会从 `role`／`id`／URI 漏出去）。
   - 落盘文件权限 0600，原子写（临时文件 + rename）。
+  - 模型请求与回复的体量上限是 64 MiB（ADR-0044）：请求在读入与解压两处都按上限停、超限不发；回复在 `whole`、`lines` 与压缩解码三处按上限停、超限让回复在下游失败。压缩回复必须记在**解码输出**上——`zlib` 流的 `maxOutputLength` 只对同步便捷方法生效，对流不生效。
   - 出站清单（ADR-0043）目前只观测：不加开关、不拦截、不影响任何请求的结果，不进记录文件也不落盘；观测代码自己抛错一律吞掉并只 warn 一次（`begin` 挂住请求或 `verdict` 变成未处理拒绝都是回归）。只存 `host:port`、方法、去标识且去查询串的路径、声明字节数、时间、处理方式；header、body、完整 URL、查询串一律不存（查询串正是放 token 的地方，ADR-0008）。会话只做分桶的键，不随某一行出网。**路径去标识是白名单**：只有小写单词（字母开头、≤24 字符、之后只含字母或 `-`、`_`）与 `v1`／`v1beta` 这类版本段原样保留，其余一律 `:id`——反过来列形状会被 JWT、带 `=` 的 base64、`;token=`、百分号编码的问号绕过（2026-12-08 评审实测）。**处理方式在请求交出去之后才落定**：出口失败、下游抛错、交接时抛错都记 `refused`；`stream` 模式下由 `llm/stream` 处理的**模型调用**（`inModelCall()`）记 `stream` 而不是 `passed`，插件自己的 JSON `POST` 仍记 `passed`，`excludeHosts` 不参与判定（它只对 dispatcher 生效）；总量 `requests` 含超出 64 目标上限的请求与未发出的请求，`dropped` 分别给目标数、请求数、字节数与是否已到名字上限（`capped`）。**不抓调用栈、不做发起方归因**：2026-12-08 实测栈在异步边界就断了，拿到的永远是传输实现（`@anthropic-ai/sdk`、`@earendil-works/pi-ai`）或包装层（`dsh-cost-meter`），不是真正的调用方；要恢复这个能力，得先让宿主把插件身份传进请求上下文。
   - 会让内容原样发出或删除数据的操作，界面上要二次确认（RiskConfirmation）。
 - **宿主共享的包用可选 peer，开发依赖钉 rc 线**：`devDependencies` 里的 `@deepseek-ai/*` 取 DSH 同一个 rc 发布带的版本（现在是 `0.2.2-rc.5` 那组：cordis `4.1.0`、schemastery `3.19.0`、typert-protocol `0.2.2-rc.5`），不钉 alpha 开发线。`engines.node`（`>=24.9.0`，取依赖的 DSH 0.2.2 自己声明的下限）与 `engines.dsh`（`>=0.2.2-rc.1 <0.3.0-0`）是宿主的版本闸门，改支持范围时一起改：宿主只按 `engines.dsh` 判兼容，而它用 `includePrerelease` 判范围，上界写 `<0.3.0` 会把 0.3 的预发布也放进来。`@deepseek-ai/schemastery` 与 `@deepseek-ai/dsh-typert-protocol` 由宿主提供，写在 `peerDependencies` + `peerDependenciesMeta.optional`（只在 `devDependencies` 里留一份给构建与测试），并在启动期用 `createRequire` 包在 `try` 里加载、**只在成功时缓存**；`apply()` 里按 250ms × 20 次重试后才放弃——装卸其它插件会让 profile 的 `node_modules` 短暂不可解析，这种一次性失败不能变成「这个进程没有卡片」。写成 `dependencies` 时 pnpm 会在 profile 里为插件另装一份（`^3.18.4` 配宿主的 `3.20.0-alpha.2` 实测装成 3.19.0），装卸插件时那份副本被删掉再物化，运行中的宿主恰好 import 到就会把这次失败记到进程结束；而顶层静态 import 一个可选的包，缺了就是整个插件不再加载。

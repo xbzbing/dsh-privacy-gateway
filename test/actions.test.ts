@@ -1,15 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { runPrivacyCommand } from '../src/command.ts'
 import { defaults, resolveConfig } from '../src/config.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine, RequestBlocked } from '../src/engine.ts'
+import { origin } from './support.ts'
 
 const KEY = 'sk-' + 'proj-ACTIONSactions0123456789abcd'
 const MAIL = 'rina.k@kowalczyk.pl'
@@ -84,30 +83,24 @@ test('/privacy test shows a warned or blocked value as its placeholder, with wha
 })
 
 test('the gateway fails a blocked request with its own code, and the origin never sees it', async () => {
-  let seen = 0
-  const server = createServer((req, res) => {
-    seen++
-    req.resume()
-    res.end('{}')
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const o = await origin()
   const before = getGlobalDispatcher()
   const warnings: unknown[][] = []
   const gateway = installGateway(engine({ API_KEY: 'block' }), { checkIntervalMs: 0, logger: { warn: (...a: unknown[]) => warnings.push(a) } })
   try {
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+    const url = `${o.url}/v1/chat/completions`
     const err = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(`key ${KEY}`) }).then(
       () => assert.fail('request was sent'),
       (e: unknown) => e as Error & { cause?: { code?: string; message?: string } },
     )
     assert.equal(err.cause?.code, 'DSH_PRIVACY_GATEWAY_BLOCKED')
     assert.match(err.cause?.message ?? '', /request blocked: it has API_KEY/)
-    assert.equal(seen, 0)
+    assert.equal(o.seen.length, 0)
     assert.equal(warnings.length, 1)
     assert.ok(!JSON.stringify(warnings).includes(KEY))
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })

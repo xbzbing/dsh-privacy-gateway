@@ -318,3 +318,18 @@ test('traffic reads as a size a person can scan', () => {
   assert.equal(bytesText(6_400_000), '6.1 MB')
   assert.equal(bytesText(Number.NaN), '0 B')
 })
+
+test('a destination name or method past its limit is counted, never kept (docs/adr/0043)', () => {
+  const tracker = new OutboundTracker()
+  const longHost = `${'a'.repeat(260)}.example`
+  tracker.begin({ host: longHost, method: 'P'.repeat(32), path: '/v1/chat', bytes: 1 }).verdict('passed')
+  tracker.begin({ host: 'ok.example', method: 'POST', path: '/v1/chat', bytes: 1 }).verdict('passed')
+  const snap = tracker.snapshot()
+  assert.equal(snap.requests, 2, 'both requests are counted')
+  const hosts = snap.hosts.map((h) => h.host)
+  assert.ok(!hosts.some((h) => h.length > 253), 'no name past the limit is kept')
+  assert.ok(hosts.includes('ok.example'))
+  const other = snap.hosts.find((h) => h.host === '!other')
+  assert.ok(other, 'the long name is grouped under the fixed one')
+  assert.deepEqual(other?.methods, { OTHER: 1 })
+})

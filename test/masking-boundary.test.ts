@@ -1,16 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { getGlobalDispatcher, request, setGlobalDispatcher } from 'undici'
 
 import { defaults } from '../src/config.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { walkJSON } from '../src/redact/json.ts'
 import { ValueTable } from '../src/redact/known.ts'
 import { Masker } from '../src/redact/mask.ts'
+import { origin } from './support.ts'
 
 const KEY = 'sk-' + 'proj-Boundaryabcdefgh0123456789ABCD'
 const options = { secrets: true, protectTools: true, protectEnvBlock: true, maskKeys: true, context: true }
@@ -86,20 +85,17 @@ test('tool argument and definition container keys are protected at their child l
 test('ambiguous duplicate requests never reach a real gateway origin with fetch or undici.request', async () => {
   let seen = 0
   const bodies: string[] = []
-  const server = createServer((req, res) => {
+  const o = await origin((req, res) => {
     seen++
-    let body = ''
-    req.setEncoding('utf8')
-    req.on('data', (chunk: string) => { body += chunk })
-    req.on('end', () => { bodies.push(body); res.end('{}') })
+    bodies.push(req.body)
+    res.end('{}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const before = getGlobalDispatcher()
   const warnings: unknown[][] = []
   const e = new PrivacyEngine(randomBytes(32), defaults)
   const gateway = installGateway(e, { checkIntervalMs: 0, logger: { warn: (...args: unknown[]) => warnings.push(args) } })
   try {
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+    const url = `${o.url}/v1/chat/completions`
     for (const body of DUPLICATES) {
       await assert.rejects(fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body }), (err: unknown) => {
         assert.ok(err instanceof Error && err.cause instanceof Error && 'code' in err.cause)
@@ -123,6 +119,6 @@ test('ambiguous duplicate requests never reach a real gateway origin with fetch 
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })

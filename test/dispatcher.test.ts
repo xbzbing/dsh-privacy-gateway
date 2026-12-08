@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
 import zlib, { gzipSync } from 'node:zlib'
@@ -9,46 +9,16 @@ import zlib, { gzipSync } from 'node:zlib'
 import { Agent, Dispatcher, Dispatcher1Wrapper, getGlobalDispatcher, request, setGlobalDispatcher } from 'undici'
 
 import { defaults, resolveConfig } from '../src/config.ts'
-import { installGateway, MaskingDispatcher, type InstalledGateway } from '../src/dispatcher.ts'
+import { MaskingDispatcher } from '../src/dispatcher.ts'
+import { installGateway, type InstalledGateway } from '../src/install.ts'
 import { PrivacyEngine, type Exchange, type RedactionEngine, type RequestInfo } from '../src/engine.ts'
 import { OutboundTracker } from '../src/outbound.ts'
 import { asModelCall, currentSession, inModelCall, routeStream, makeSkip } from '../src/providers.ts'
 import { makeStreamListener, type WireChunk, type WireRequest } from '../src/stream.ts'
+import { closeServer, origin } from './support.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 const PLACEHOLDER = /⟦DSH_REDACTED:API_KEY_[a-z2-7]{8}⟧/
-
-interface Seen {
-  method: string
-  url: string
-  headers: IncomingMessage['headers']
-  body: string
-  raw: Buffer
-}
-
-type Reply = (seen: Seen, res: ServerResponse) => unknown
-
-/** A local origin that records each request and answers with `reply`. */
-async function origin(reply: Reply) {
-  const seen: Seen[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks)
-      const s: Seen = { method: req.method ?? '', url: req.url ?? '', headers: req.headers, body: raw.toString('utf8'), raw }
-      seen.push(s)
-      void reply(s, res)
-    })
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const { port } = server.address() as AddressInfo
-  return {
-    url: `http://127.0.0.1:${port}`,
-    seen,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  }
-}
 
 /** Installs a gateway around `run`, then puts the global dispatcher back exactly as it was. */
 async function withGateway(run: (g: InstalledGateway) => Promise<void>, engine: RedactionEngine = new PrivacyEngine(randomBytes(32), defaults), excludeHosts: string[] = [], outbound?: OutboundTracker) {
@@ -859,7 +829,7 @@ test('a WebSocket is refused only inside a model call; an explicit bypass still 
     const warnings: unknown[][] = []
     let gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
       checkIntervalMs: 0,
-      skip: makeSkip({ enabled: () => true, sessionOff: (s) => s === 'sess-off' }),
+      skip: makeSkip({ owner: () => 'dispatcher', sessionOff: (s) => s === 'sess-off' }),
       logger: { warn: (...a: unknown[]) => warnings.push(a) },
     })
     // a WebSocket a plugin opens outside any model call (dsh-im-infoflow's inbound): let through, warned about once
@@ -891,7 +861,7 @@ test('a WebSocket is refused only inside a model call; an explicit bypass still 
     // masking off altogether opens it, in a call or not: the real skip, composed the host's way
     gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
       checkIntervalMs: 0,
-      skip: makeSkip({ enabled: () => false, sessionOff: () => false }),
+      skip: makeSkip({ owner: () => 'off', sessionOff: () => false }),
     })
     assert.equal(await openInCall('openai', []), 'open')
     assert.equal(upgrades, 5)
@@ -904,7 +874,7 @@ test('a WebSocket is refused only inside a model call; an explicit bypass still 
     gateway.dispose()
   } finally {
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await closeServer(server)
   }
 })
 
@@ -935,7 +905,7 @@ test('a tunnel a model call opens fails with the code the gateway promises', asy
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
     checkIntervalMs: 0,
-    skip: makeSkip({ enabled: () => true, sessionOff: () => false }),
+    skip: makeSkip({ owner: () => 'dispatcher', sessionOff: () => false }),
     logger: { warn: () => {} },
   })
   try {
@@ -1430,5 +1400,102 @@ test('check() does not adopt a closed dispatcher that took the slot', async () =
   } finally {
     setGlobalDispatcher(before)
     g.dispose()
+  }
+})
+
+test('a model body past the size this process holds is refused, before and after its coding (docs/adr/0044)', async () => {
+  const o = await origin((s, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, echo: s.body.length }))
+  })
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, maxBodyBytes: 4096 })
+  try {
+    // the body as it stands is past the cap: it is not read to the end, so the fetch fails
+    await assert.rejects(
+      fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat('x'.repeat(8192)) }),
+      /fetch failed/,
+    )
+    assert.equal(o.seen.length, 0, 'nothing reached the origin')
+    // a small body that decodes past it: the same cap, taken off after the coding
+    const bomb = zlib.gzipSync(Buffer.from(chat('y'.repeat(65536)), 'utf8'))
+    assert.ok(bomb.length < 4096, 'the compressed body itself is small')
+    await assert.rejects(
+      fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: bomb }),
+      /fetch failed/,
+    )
+    assert.equal(o.seen.length, 0, 'a body that decodes past the cap is not sent either')
+    // a request under it still goes, so the cap is a cap and not a switch
+    const ok = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat('short') })
+    assert.equal(ok.status, 200)
+    assert.equal(o.seen.length, 1)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await o.close()
+  }
+})
+
+test('a reply past the size this process holds fails the reply rather than growing here (docs/adr/0044)', async () => {
+  const big = JSON.stringify({ messages: [{ role: 'assistant', content: 'z'.repeat(8192) }] })
+  const o = await origin((_s, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(big) })
+    res.end(big)
+  })
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(restoring(), { checkIntervalMs: 0, maxReplyBytes: 4096 })
+  try {
+    await assert.rejects(async () => {
+      const res = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })
+      await res.text()
+    })
+    assert.equal(o.seen.length, 1, 'the reply was read from the origin and stopped at the cap')
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await o.close()
+  }
+})
+
+test('an outbound list that throws neither holds a request nor keeps quiet about it (docs/adr/0043)', async () => {
+  const o = await origin((_s, res) => res.end('{}'))
+  const before = getGlobalDispatcher()
+  const warnings: unknown[][] = []
+  // one list that cannot note a request, one that cannot record its outcome
+  const broken = {
+    begin: () => { throw new Error('begin is broken') },
+    snapshot: () => ({ since: '', requests: 0, hosts: [], recent: [], dropped: { hosts: 0, requests: 0, bytes: 0, capped: false } }),
+  } as unknown as OutboundTracker
+  let gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, outbound: broken, logger: { warn: (...a: unknown[]) => warnings.push(a) } })
+  try {
+    for (let i = 0; i < 3; i++) {
+      const res = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })
+      assert.equal(res.status, 200, 'the request went')
+      await res.text()
+    }
+    assert.equal(o.seen.length, 3)
+    const said = warnings.filter((w) => String(w[0]).includes('the outbound list failed'))
+    assert.equal(said.length, 1, 'said once, not once per request')
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+  }
+  // the outcome side: a verdict that throws is swallowed the same way
+  const tracker = new OutboundTracker()
+  const brokenVerdict = {
+    begin: () => ({ verdict: () => { throw new Error('verdict is broken') } }),
+    snapshot: () => tracker.snapshot(),
+  } as unknown as OutboundTracker
+  warnings.length = 0
+  gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, outbound: brokenVerdict, logger: { warn: (...a: unknown[]) => warnings.push(a) } })
+  try {
+    const res = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })
+    assert.equal(res.status, 200)
+    await res.text()
+    assert.equal(warnings.filter((w) => String(w[0]).includes('the outbound list failed')).length, 1)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await o.close()
   }
 })

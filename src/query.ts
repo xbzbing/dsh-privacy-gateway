@@ -143,6 +143,17 @@ export interface QueryOptions {
   maxLive?: number
   /** Whether the reply path is on for this run (config restoreLog). */
   detectionOn?: () => boolean
+  /**
+   * The audit projection of one string (docs/adr/0008): the list a page shows
+   * is read again under the rules in force now, so a value learned after the row
+   * was written is still hidden. Applied to the page's own rows, never to the
+   * candidate the scan keeps, which is not shown.
+   *
+   * Required on purpose: an optional projection whose absence means "pass the
+   * text through" is one more caller away from showing a value the record was
+   * written to hide.
+   */
+  project: (text: string) => string | undefined
   /** The clock, for the tests. */
   now?: () => Date
   /** The zone the page names, as the host's own name for it. */
@@ -190,10 +201,6 @@ interface Build {
   /** Keys already met, newest first, so the first row read is the winner. */
   seen: Set<number>
   rows: Candidate[]
-  /** Rows that matched, and unknown placeholders among them. */
-  matched: number
-  unmapped: number
-  risk: number
   /** Why the scan stopped short, if it did. */
   stopped?: string
   /** Whether the last slice ended on its budget rather than on the file. */
@@ -357,6 +364,7 @@ export class QueryEngine {
       ttlMs: atLeastOne(options.ttlMs, DEFAULT_TTL_MS),
       maxLive: atLeastOne(options.maxLive, DEFAULT_MAX_LIVE),
       detectionOn: options.detectionOn,
+      project: options.project,
       now: options.now ?? (() => new Date()),
       timeZone: options.timeZone ?? 'Asia/Shanghai',
     }
@@ -425,7 +433,7 @@ export class QueryEngine {
   #state(build: Build): QueryReply {
     if (!this.#owns(build)) return this.#expired()
     if (build.done) return this.#publish(build, false)
-    if (build.stopped !== undefined && build.page) return { status: 'partial', page: build.page, queryId: build.id }
+    if (build.stopped !== undefined && build.page) return this.#repage(build.page, build.req.limit ?? DEFAULT_LIMIT, build.id)
     if (build.stopped !== undefined) {
       return { status: 'paused', queryId: build.id, scanned: build.index, total: build.files.length, canResume: false, reason: build.stopped }
     }
@@ -466,9 +474,6 @@ export class QueryEngine {
       rest: '',
       seen: new Set(),
       rows: [],
-      matched: 0,
-      unmapped: 0,
-      risk: 0,
       done: files.length === 0,
       paused: false,
       stamps: new Map(),
@@ -484,9 +489,6 @@ export class QueryEngine {
       if (row.key !== undefined) build.seen.add(row.key)
       if (req.session !== undefined && row.session !== req.session) continue
       if (!matches(row, req.event)) continue
-      build.matched++
-      build.unmapped += row.unmapped
-      build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
       const ref = nextRef(build)
       build.rows.push({ day, offset: -1, print: '', ref, summary: summaryOf(row, ref), memory: row })
     }
@@ -614,14 +616,10 @@ export class QueryEngine {
     }
     if (build.req.session !== undefined && row.session !== build.req.session) return
     if (!matches(row, build.req.event)) return
-    build.matched++
-    build.unmapped += row.unmapped
-    build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
     const ref = nextRef(build)
     build.rows.push({ day, offset, print: printOf(line), ref, summary: summaryOf(row, ref) })
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.pop()
-      build.matched--
       build.stopped = 'too-many-matches'
     }
   }
@@ -629,7 +627,7 @@ export class QueryEngine {
   /** A slice is over: either the build goes on from here, or it is published. */
   async #resume(build: Build): Promise<QueryReply> {
     if (build.done) return this.#publish(build, false)
-    if (build.stopped !== undefined && build.page) return { status: 'partial', page: build.page, queryId: build.id }
+    if (build.stopped !== undefined && build.page) return this.#repage(build.page, build.req.limit ?? DEFAULT_LIMIT, build.id)
     if (build.stopped !== undefined) {
       return { status: 'paused', queryId: build.id, scanned: build.index, total: build.files.length, canResume: false, reason: build.stopped }
     }
@@ -646,7 +644,7 @@ export class QueryEngine {
   #publish(build: Build, partial: boolean): QueryReply {
     if (!this.#owns(build)) return this.#expired()
     // a page asked for twice is the same page: a build goes on, a snapshot does not
-    if (partial && build.page) return { status: 'partial', page: build.page, queryId: build.id }
+    if (partial && build.page) return this.#repage(build.page, build.req.limit ?? DEFAULT_LIMIT, build.id)
     const rows = this.#ordered(build)
     const places = new Map<string, Place>()
     for (const row of rows) places.set(row.ref, { day: row.day, offset: row.offset, print: row.print, ...(row.memory ? { row: row.memory } : {}) })
@@ -661,9 +659,13 @@ export class QueryEngine {
     const page: QueryPage = {
       snapshotId: id,
       items: rows.map((r) => r.summary),
+      // The three numbers describe the rows this snapshot holds, so they are
+      // read off those rows: an accumulator kept beside them drifts the moment a
+      // row is dropped (the candidate cap does exactly that), and a count that
+      // disagrees with the list it describes is worse than no count.
       matchedRequests: rows.length,
-      unmappedOccurrences: build.unmapped,
-      riskMatches: build.risk,
+      unmappedOccurrences: rows.reduce((n, r) => n + (r.summary.unmapped ?? 0), 0),
+      riskMatches: rows.reduce((n, r) => n + ((r.summary.exfil ?? 0) > 0 ? 1 : 0), 0),
       coverage: {
         storage,
         scan: reasons.length === 0 ? 'ready' : 'partial',
@@ -693,17 +695,42 @@ export class QueryEngine {
     return { status: page.coverage.scan === 'ready' ? 'ready' : 'partial', page: this.#cut(id, page, build.req.limit ?? DEFAULT_LIMIT), ...(partial ? { queryId: build.id } : {}) }
   }
 
+  /**
+   * A page this build already published, read again: the rows come from its
+   * snapshot and the projection runs now, because a value learned since the
+   * page was published must not ride out in a cached copy.
+   */
+  #repage(page: QueryPage, limit: number, queryId: string): QueryReply & { status: 'partial' } {
+    return { status: 'partial', page: this.#cut(page.snapshotId, page, limit), queryId }
+  }
+
   /** The page a snapshot answers with, from where the last one stopped. */
   #cut(id: string, page: QueryPage, limit: number): QueryPage {
     // a snapshot the cap has already dropped still answers with the rows the
     // build held, cut to the size asked for rather than handed out whole
     const rows = this.#snapshots.get(id)?.rows ?? page.items
-    const items = rows.slice(0, limit)
+    const items = this.#shown(rows.slice(0, limit))
     return {
       ...page,
       items,
       ...(rows.length > items.length ? { nextCursor: this.#cursor(id, items.length) } : {}),
     }
+  }
+
+  /**
+   * The rows of one page as the card may show them (docs/adr/0008): the model,
+   * host and origin a row kept are projected again under the rules in force
+   * now, so a value learned after the row was written is still hidden. A
+   * projection that fails leaves a field it must have empty rather than raw.
+   */
+  #shown(rows: readonly QuerySummary[]): QuerySummary[] {
+    const project = this.#o.project
+    return rows.map((row) => ({
+      ...row,
+      ...(row.model !== undefined ? { model: project(row.model) ?? '' } : {}),
+      host: project(row.host) ?? '',
+      from: project(row.from) ?? '',
+    }))
   }
 
   #cursor(id: string, index: number): string {
@@ -740,7 +767,7 @@ export class QueryEngine {
     // or a page they have not opened yet would expire under them (docs/adr/0039).
     snap.expiresAt = new Date(this.#o.now().getTime() + this.#o.ttlMs).toISOString()
     const limit = mode.limit ?? snap.limit
-    const items = snap.rows.slice(index, index + limit)
+    const items = this.#shown(snap.rows.slice(index, index + limit))
     const page: QueryPage = {
       snapshotId: snap.id,
       items,

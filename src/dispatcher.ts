@@ -1,6 +1,6 @@
 import { types as utilTypes } from 'node:util'
 
-import { Agent, Dispatcher, Dispatcher1Wrapper, FormData as UndiciFormData, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
+import { Agent, Dispatcher, Dispatcher1Wrapper, FormData as UndiciFormData } from 'undici'
 
 import { EgressInterceptor, type EgressOptions } from './egress/intercept.ts'
 import { RequestBlocked, type Exchange, type RedactionEngine } from './engine.ts'
@@ -9,27 +9,23 @@ import { errorName, type GatewayLogger } from './logger.ts'
 import type { OutboundEntry, OutboundTracker } from './outbound.ts'
 import { bypassedProvider, inModelCall } from './providers.ts'
 import { codingsOf, decodeBody, UnknownCoding } from './transport/coding.ts'
-import { ReplyDecoder } from './transport/decoder.ts'
-import { BufferedRequest, RequestController } from './transport/request.ts'
+import { MAX_MODEL_BODY_BYTES, MAX_REPLY_BYTES } from './transport/limits.ts'
+import { RestoringHandler } from './transport/reply.ts'
+import { BodyTooLarge, BufferedRequest } from './transport/request.ts'
 import { connectTarget, isTunnel, requestInfo, targetHost } from './transport/target.ts'
 import { editHeaders, failRequest, headerValue } from './transport/wire.ts'
 
-// what the plugin and its callers have always imported from here, now that the
-// helpers live where both halves can reach them
-export { EGRESS_CODE, PrivacyGatewayError } from './errors.ts'
-export { errorName, type GatewayLogger } from './logger.ts'
+// what the tests mount and read from here; the helpers themselves live where both
+// halves can reach them, and the rest of the old pass-through is gone (nothing
+// imported it, and `package.json` exports only `.` and `./client`)
 export { decodeBody } from './transport/coding.ts'
-export { editHeaders } from './transport/wire.ts'
 export type { EgressOptions, EgressSnapshot } from './egress/intercept.ts'
 
 type Options = Dispatcher.DispatchOptions
 type Handler = Dispatcher.DispatchHandler
-type Controller = Dispatcher.DispatchController
-type IncomingHeaders = Parameters<NonNullable<Handler['onResponseStart']>>[2]
 
-/** The egress path as one request reads it: one snapshot, so a body cannot be checked against two different settings. */
 /** `logger` with whatever its `warn` throws dropped. */
-function quiet(logger: GatewayLogger): GatewayLogger {
+export function quiet(logger: GatewayLogger): GatewayLogger {
   return {
     warn: (...args: unknown[]) => {
       try {
@@ -42,7 +38,7 @@ function quiet(logger: GatewayLogger): GatewayLogger {
 }
 
 export interface MaskingDispatcherOptions {
-  /** Lower-case `host` or `host:port` entries never rewritten. */
+  /** Canonical `host` or `host:port` entries never rewritten (see `normalizeEgressHost`). */
   excludeHosts?: readonly string[]
   /** True for a request that goes on as it is, whatever it holds: one a provider in excludeProviders sends (docs/adr/0018). */
   skip?: () => boolean
@@ -65,7 +61,17 @@ export interface MaskingDispatcherOptions {
    * here, and the outbound list must not call it "sent as it came".
    */
   delegated?: () => boolean
+  /** The most bytes one model request body may hold (docs/adr/0044); the tests need it small. */
+  maxBodyBytes?: number
+  /** The most bytes one reply may hold while it is restored (docs/adr/0044). */
+  maxReplyBytes?: number
   logger?: GatewayLogger
+}
+
+/** The options installing the gateway takes on top of its own, in `./install.ts`. */
+export interface GatewayInstallOptions extends MaskingDispatcherOptions {
+  /** How often to check the gateway is still the global dispatcher; 0 turns the timer off. Default 1 s. */
+  checkIntervalMs?: number
 }
 
 const wrapHandler = (Dispatcher1Wrapper as unknown as { wrapHandler(h: unknown): Handler }).wrapHandler
@@ -97,43 +103,13 @@ function isGateway(d: unknown): d is GatewayLike {
  * gateway goes on top of the dispatcher an old one was on, never on the old
  * one, so reloads do not stack gateways.
  */
-function unwrapDisposed(d: Dispatcher): Dispatcher {
+export function unwrapDisposed(d: Dispatcher): Dispatcher {
   const seen = new Set<Dispatcher>()
   while (isGateway(d) && d.bypass && !seen.has(d)) {
     seen.add(d)
     d = d.handback()
   }
   return d
-}
-
-function incomingValue(headers: IncomingHeaders, name: string): string {
-  const v = (headers as Record<string, string | string[] | undefined> | undefined)?.[name]
-  return Array.isArray(v) ? v.join(', ') : (v ?? '')
-}
-
-/** `headers` without the headers in `names` (lower case). */
-function withoutHeaders(headers: IncomingHeaders, names: readonly string[]): IncomingHeaders {
-  const out: Record<string, unknown> = { ...(headers as Record<string, unknown>) }
-  for (const n of names) delete out[n]
-  return out as IncomingHeaders
-}
-
-/** `controller` with the headers in `names` (lower case) taken out of its raw headers, which fetch reads in place of `headers`. */
-function withoutRaw(controller: Controller, names: readonly string[]): Controller {
-  const raw = controller.rawHeaders
-  if (!Array.isArray(raw)) return controller
-  const kept: Array<Buffer | string> = []
-  for (let i = 0; i + 1 < raw.length; i += 2) {
-    if (names.includes(String(raw[i]).toLowerCase())) continue
-    kept.push(raw[i] as Buffer | string, raw[i + 1] as Buffer | string)
-  }
-  return new Proxy(controller, {
-    get(target, key) {
-      if (key === 'rawHeaders') return kept
-      const v: unknown = Reflect.get(target, key)
-      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
-    },
-  })
 }
 
 // ---- request body --------------------------------------------------------------
@@ -182,250 +158,6 @@ function isReadableBody(body: Body): boolean {
   return body != null && !isMultipartBody(body)
 }
 
-/** Delivers `err` to a handler whose request was never dispatched. */
-// ---- reply ---------------------------------------------------------------------
-
-/** The reply kinds that are restored: `whole` at its end, `stream` event by event, `lines` one JSON document per line. */
-type ReplyMode = 'pass' | 'stream' | 'lines' | 'whole'
-
-function replyMode(type: string): ReplyMode {
-  if (type.includes('event-stream')) return 'stream'
-  if (type.includes('ndjson') || type.includes('jsonl') || type.includes('json-seq')) return 'lines'
-  return type.includes('json') ? 'whole' : 'pass'
-}
-
-/**
- * Passes a model reply on: with the placeholders in it put back while the
- * exchange is restoring, untouched when it is not — the log restore switch is
- * off then (docs/adr/0003), so the placeholders reach the agent and the
- * session log as they are. A `text/event-stream` goes line by line as it
- * arrives, an `application/x-ndjson` reply one line (one JSON document) at a
- * time, a JSON body whole at its end. Backpressure is the downstream handler's
- * own, through the same controller. While restoring, the gateway asks for an
- * unencoded reply (docs/adr/0025); one that comes compressed all the same is
- * decoded here and goes on unencoded. A coding there is no decoder for goes on
- * as it is, with a warning: the placeholders reach the agent, the secrets
- * never left.
- */
-class RestoringHandler implements Handler {
-  readonly #next: Handler
-  readonly #exchange: Exchange
-  readonly #finish: () => void
-  readonly #logger: GatewayLogger | undefined
-  #mode: ReplyMode = 'pass'
-  #stream: ReturnType<Exchange['streamRestorer']> | undefined
-  #lines: { decoder: InstanceType<typeof TextDecoder>; buf: string } | undefined
-  #chunks: Buffer[] = []
-  #view: Controller | undefined
-  #decoder: ReplyDecoder | undefined
-  #trailers: IncomingHeaders | undefined
-  readonly #controller: RequestController
-  #inputEnded = false
-  #ending = false
-  #output: Buffer[] = []
-  #flushing = false
-  /** The reply ended or failed, as the downstream handler was told: nothing more goes to it. */
-  #done = false
-
-  constructor(next: Handler, exchange: Exchange, logger: GatewayLogger | undefined, controller: RequestController, finish: () => void) {
-    this.#next = next
-    this.#exchange = exchange
-    this.#finish = finish
-    this.#logger = logger
-    this.#controller = controller
-    controller.onAbort = (err) => this.#fail(err)
-    controller.onResume = () => {
-      this.#flush()
-      this.#decoder?.resume()
-      this.#resumeInput()
-    }
-  }
-
-  #resumeInput(): void {
-    if (!this.#done && !this.#inputEnded && !this.#controller.paused && !this.#decoder?.backpressured) this.#controller.target?.resume()
-  }
-
-  onRequestStart(controller: Controller, context: unknown): void {
-    this.#next.onRequestStart?.(controller, context)
-  }
-
-  onRequestUpgrade(controller: Controller, statusCode: number, headers: IncomingHeaders, socket: Parameters<NonNullable<Handler['onRequestUpgrade']>>[3]): void {
-    this.#next.onRequestUpgrade?.(controller, statusCode, headers, socket)
-  }
-
-  onResponseStarted(): void {
-    this.#next.onResponseStarted?.()
-  }
-
-  onBodySent(chunk: Buffer): void {
-    this.#next.onBodySent?.(chunk)
-  }
-
-  onRequestSent(): void {
-    this.#next.onRequestSent?.()
-  }
-
-  onResponseStart(controller: Controller, statusCode: number, headers: IncomingHeaders, statusMessage?: string): void {
-    const kind = replyMode(incomingValue(headers, 'content-type').toLowerCase())
-    const codings = codingsOf(incomingValue(headers, 'content-encoding') || undefined)
-    if (statusCode >= 200 && kind !== 'pass' && this.#exchange.restoring()) {
-      if (codings.length > 0) {
-        this.#decoder = ReplyDecoder.for(
-          codings,
-          (b) => this.#plain(b),
-          () => this.#end(),
-          () => this.#fail(new PrivacyGatewayError('the reply is not in the content-encoding it names')),
-          () => this.#controller.paused || this.#done || this.#controller.aborted,
-          () => this.#resumeInput(),
-        )
-        if (this.#decoder === undefined) this.#logger?.warn(`dsh-privacy-gateway: reply is ${codings.join(', ')}-encoded, placeholders in it are not restored`)
-      }
-      if (codings.length === 0 || this.#decoder !== undefined) {
-        this.#mode = kind
-        if (kind === 'stream') this.#stream = this.#exchange.streamRestorer()
-        if (kind === 'lines') this.#lines = { decoder: new TextDecoder('utf-8'), buf: '' }
-      }
-    }
-    if (this.#mode === 'pass') {
-      this.#view = controller
-      this.#next.onResponseStart?.(controller, statusCode, headers, statusMessage)
-      return
-    }
-    // the restored body has another length, and goes on unencoded
-    const drop = this.#decoder === undefined ? ['content-length'] : ['content-length', 'content-encoding']
-    this.#view = withoutRaw(controller, drop)
-    this.#next.onResponseStart?.(this.#view, statusCode, withoutHeaders(headers, drop), statusMessage)
-  }
-
-  onResponseData(controller: Controller, chunk: Buffer): void {
-    if (this.#done) return
-    if (this.#mode === 'pass') {
-      this.#next.onResponseData?.(this.#view ?? controller, chunk)
-      return
-    }
-    if (this.#decoder) {
-      if (!this.#decoder.write(chunk)) this.#controller.target?.pause()
-    } else this.#plain(chunk)
-  }
-
-  /** One piece of the reply as the vendor wrote it, before any coding. */
-  #plain(chunk: Buffer): void {
-    if (this.#done) return
-    if (this.#mode === 'whole') {
-      this.#chunks.push(chunk)
-      return
-    }
-    const out = this.#mode === 'lines' ? this.#pushLines(chunk) : (this.#stream?.push(chunk) ?? '')
-    this.#send(out)
-  }
-
-  #send(out: string): void {
-    if (out !== '') this.#output.push(Buffer.from(out, 'utf8'))
-    this.#flush()
-  }
-
-  /** Output and completion remain pending until the consumer resumes; abort discards both. */
-  #flush(): void {
-    if (this.#flushing || this.#done || !this.#view) return
-    this.#flushing = true
-    try {
-      while (!this.#done && !this.#controller.paused && this.#output.length > 0) {
-        this.#next.onResponseData?.(this.#view, this.#output.shift() as Buffer)
-      }
-      if (!this.#done && !this.#controller.paused && this.#ending && this.#output.length === 0) {
-        this.#done = true
-        this.#finish()
-        this.#next.onResponseEnd?.(this.#view, this.#trailers ?? {})
-      }
-    } catch (err) {
-      this.#fail(err instanceof Error ? err : new Error('response callback failed'))
-    } finally { this.#flushing = false }
-  }
-
-  #pushLines(chunk: Buffer | undefined): string {
-    const l = this.#lines
-    if (!l) return ''
-    l.buf += chunk === undefined ? l.decoder.decode() : l.decoder.decode(chunk, { stream: true })
-    const cut = chunk === undefined ? l.buf.length : l.buf.lastIndexOf('\n') + 1
-    if (cut === 0) return ''
-    const ready = l.buf.slice(0, cut)
-    l.buf = l.buf.slice(cut)
-    return ready
-      .split(/(?<=\n)/)
-      .map((line) => this.#restoreLine(line))
-      .join('')
-  }
-
-  #restoreLine(line: string): string {
-    const m = /\r?\n$/.exec(line)
-    const doc = m ? line.slice(0, m.index) : line
-    if (doc.trim() === '') return line
-    try {
-      return this.#exchange.restoreBody(doc) + (m?.[0] ?? '')
-    } catch (err) {
-      this.#logger?.warn(`dsh-privacy-gateway: a reply line could not be restored (${errorName(err)}); it goes on with its placeholders`)
-      return line
-    }
-  }
-
-  onResponseEnd(controller: Controller, trailers: IncomingHeaders): void {
-    if (this.#done) return
-    this.#view ??= controller
-    this.#trailers = trailers
-    this.#inputEnded = true
-    if (this.#decoder) this.#decoder.end()
-    else this.#end()
-  }
-
-  #end(): void {
-    if (this.#done || this.#ending) return
-    if (this.#mode === 'stream') {
-      this.#send(this.#stream?.end() ?? '')
-    } else if (this.#mode === 'lines') {
-      this.#send(this.#pushLines(undefined))
-    } else if (this.#mode === 'whole') {
-      const raw = Buffer.concat(this.#chunks)
-      this.#chunks = []
-      let body: Buffer = raw
-      try {
-        body = Buffer.from(this.#exchange.restoreBody(utf8.decode(raw)), 'utf8')
-      } catch (err) {
-        // not UTF-8, or the restorer failed: on as it came, placeholders and all; the error may quote the body, so only its name is logged
-        this.#logger?.warn(`dsh-privacy-gateway: a JSON reply could not be restored (${errorName(err)}); it goes on with its placeholders`)
-      }
-      if (body.length > 0) this.#output.push(body)
-    }
-    this.#ending = true
-    this.#flush()
-  }
-
-  /** The decoder failed: the reply is cut off upstream and fails downstream. */
-  #fail(err: Error): void {
-    if (this.#done) return
-    this.#done = true
-    this.#decoder?.destroy()
-    this.#output = []
-    this.#chunks = []
-    this.#finish()
-    try {
-      this.#view?.abort(err)
-    } catch {
-      // the connection is gone already
-    }
-    this.#next.onResponseError?.(this.#view as Controller, err)
-  }
-
-  onResponseError(controller: Controller, err: Error): void {
-    if (this.#done) return
-    this.#done = true
-    this.#decoder?.destroy()
-    this.#output = []
-    this.#chunks = []
-    this.#finish()
-    this.#next.onResponseError?.(this.#view ?? controller, err)
-  }
-}
-
 // ---- dispatcher ----------------------------------------------------------------
 
 function tunnelName(opts: Options): string {
@@ -433,7 +165,7 @@ function tunnelName(opts: Options): string {
   return /^[\w.+-]{1,32}$/.test(u) ? u : String(opts.method).toUpperCase() === 'CONNECT' ? 'CONNECT' : 'upgraded'
 }
 
-function isClosed(d: Dispatcher): boolean {
+export function isClosed(d: Dispatcher): boolean {
   const s = d as unknown as { closed?: boolean; destroyed?: boolean }
   return s.closed === true || s.destroyed === true
 }
@@ -442,7 +174,7 @@ function isClosed(d: Dispatcher): boolean {
  * A connection layer that carries requests right now, for the global slot when
  * every dispatcher it could inherit is closed (docs/adr/0012).
  */
-function freshDispatcher(): Dispatcher {
+export function freshDispatcher(): Dispatcher {
   return new Agent()
 }
 
@@ -495,6 +227,8 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #egress: EgressInterceptor | undefined
   readonly #outbound: OutboundTracker | undefined
   readonly #delegated: (() => boolean) | undefined
+  readonly #maxBodyBytes: number
+  readonly #maxReplyBytes: number
   readonly #logger: GatewayLogger | undefined
   /** Whether the outbound list has already said it failed: one line, not one per request (docs/adr/0043). */
   #outboundWarned = false
@@ -526,6 +260,8 @@ export class MaskingDispatcher extends Dispatcher {
     this.#skip = options.skip
     this.#outbound = options.outbound
     this.#delegated = options.delegated
+    this.#maxBodyBytes = options.maxBodyBytes ?? MAX_MODEL_BODY_BYTES
+    this.#maxReplyBytes = options.maxReplyBytes ?? MAX_REPLY_BYTES
     this.#announceExcluded = options.announceExcluded
     // a logger that throws must not keep a failed request from failing
     this.#logger = options.logger && quiet(options.logger)
@@ -881,6 +617,25 @@ export class MaskingDispatcher extends Dispatcher {
    * reject, and nothing it reports quotes the body.
    */
   async #intercept(opts: Options, handler: Handler, out: OutboundEntry | undefined): Promise<void> {
+    // Nothing below may leave a request hanging: this is called with `void`, so a
+    // rejection here would be an unhandled one and the caller would wait for a
+    // reply that never comes (docs/adr/0005). A request already handed to the
+    // layer below is not failed a second time, though: a handler answered twice
+    // is worse than one left alone, and the dispatch itself is wrapped below.
+    const state = { handed: false }
+    try {
+      await this.#interceptOne(opts, handler, out, state)
+    } catch (err) {
+      out?.verdict('refused')
+      if (state.handed) {
+        try { this.#logger?.warn(`dsh-privacy-gateway: the masking path failed after the request was handed on (${errorName(err)})`) } catch {}
+        return
+      }
+      failRequest(handler, err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  async #interceptOne(opts: Options, handler: Handler, out: OutboundEntry | undefined, state: { handed: boolean }): Promise<void> {
     const buffered = new BufferedRequest(handler, opts.body)
     handler = buffered.handler
     let exchange: Exchange | null = null
@@ -900,13 +655,21 @@ export class MaskingDispatcher extends Dispatcher {
     try {
       let raw: Buffer
       try {
-        raw = await buffered.read()
+        raw = await buffered.read(this.#maxBodyBytes)
         if (buffered.controller.aborted) {
           // the caller took the request back before it was read: nothing went out
           out?.verdict('refused')
           return
         }
       } catch (err) {
+        if (err instanceof BodyTooLarge) {
+          // A body past the size this process holds is not sent: the cap is part
+          // of the same rule as a body it cannot read (docs/adr/0005, 0044).
+          this.#logger?.warn(`dsh-privacy-gateway: request body is past the ${err.limit}-byte limit, request not sent`)
+          out?.verdict('refused')
+          failRequest(handler, new PrivacyGatewayError('the request body is past the size this gateway holds, request not sent'))
+          return
+        }
         // the caller's own body stream failed: its error goes back to it, and nothing is sent
         out?.verdict('refused')
         failRequest(handler, err instanceof Error ? err : new Error(String(err)))
@@ -917,8 +680,14 @@ export class MaskingDispatcher extends Dispatcher {
       let plain = raw
       if (codings.length > 0) {
         try {
-          plain = decodeBody(raw, codings)
+          plain = decodeBody(raw, codings, this.#maxBodyBytes)
         } catch (err) {
+          if (err instanceof BodyTooLarge) {
+            this.#logger?.warn(`dsh-privacy-gateway: request body decodes past the ${err.limit}-byte limit, request not sent`)
+            out?.verdict('refused')
+            failRequest(handler, new PrivacyGatewayError('the request body is past the size this gateway holds, request not sent'))
+            return
+          }
           const what = err instanceof UnknownCoding ? err.message : `a body that is not ${codings.join(', ')}-encoded as it says`
           this.#logger?.warn(`dsh-privacy-gateway: ${what}, request not sent`)
           out?.verdict('refused')
@@ -974,7 +743,8 @@ export class MaskingDispatcher extends Dispatcher {
       failRequest(handler, new PrivacyGatewayError('masking failed, request not sent'))
       return
     }
-    const h = exchange === null ? handler : new RestoringHandler(handler, exchange, this.#logger, buffered.controller, finish)
+    const h = exchange === null ? handler : new RestoringHandler(handler, exchange, this.#logger, buffered.controller, finish, this.#maxReplyBytes)
+    state.handed = true
     if (exchange === null) buffered.controller.onAbort = (err) => h.onResponseError?.(buffered.controller, err)
     try {
       to.dispatch(next, buffered.bridge(h))
@@ -988,88 +758,5 @@ export class MaskingDispatcher extends Dispatcher {
       out?.verdict('refused')
       failRequest(handler, err instanceof Error ? err : new Error(String(err)))
     }
-  }
-}
-
-// ---- install -------------------------------------------------------------------
-
-/** Where undici 8 keeps the legacy (v1 handler API) global dispatcher, which Node's built-in fetch reads. */
-const LEGACY_GLOBAL = Symbol.for('undici.globalDispatcher.1')
-
-export interface GatewayInstallOptions extends MaskingDispatcherOptions {
-  /** How often to check the gateway is still the global dispatcher; 0 turns the timer off. Default 1 s. */
-  checkIntervalMs?: number
-}
-
-export interface InstalledGateway {
-  readonly dispatcher: MaskingDispatcher
-  /** Puts the gateway back on top if another dispatcher replaced it; true when it had to. */
-  check(): boolean
-  /** Takes the gateway out: it passes everything through from then on, and, where it is global, its `handback()` is global again. */
-  dispose(): void
-}
-
-/**
- * Chains the gateway in front of the current global dispatcher (docs/adr/0001).
- * A dispatcher installed after it (dsh-http-proxy's, for one) is noticed by
- * `check` and put downstream, so the user's proxy policy still applies.
- */
-export function installGateway(engine: RedactionEngine, options: GatewayInstallOptions = {}): InstalledGateway {
-  let downstream = unwrapDisposed(getGlobalDispatcher())
-  if (isClosed(downstream)) {
-    // A closed layer serves nothing, and the one a reload hands back is exactly
-    // that: building the new gateway on it would keep every request failing
-    // instead of restoring service (docs/adr/0012).
-    options.logger?.warn('dsh-privacy-gateway: the global dispatcher was closed; installing on a fresh dispatcher instead')
-    downstream = freshDispatcher()
-  }
-  const gateway = new MaskingDispatcher(downstream, engine, options)
-  const slots = globalThis as unknown as Record<symbol, unknown>
-  let legacy: unknown
-  let disposed = false
-  const put = (): void => {
-    setGlobalDispatcher(gateway)
-    legacy = slots[LEGACY_GLOBAL]
-  }
-  put()
-
-  const check = (): boolean => {
-    if (disposed) return false
-    const current = getGlobalDispatcher()
-    const legacyNow = slots[LEGACY_GLOBAL]
-    if (current === gateway && legacyNow === legacy) return false
-    if (current !== gateway) gateway.adopt(unwrapDisposed(current))
-    // set through an older undici: only the legacy slot moved
-    else if (legacyNow instanceof Dispatcher || typeof (legacyNow as Dispatcher | undefined)?.dispatch === 'function') {
-      gateway.adopt(unwrapDisposed(legacyNow as Dispatcher))
-    }
-    put()
-    options.logger?.warn('dsh-privacy-gateway: another dispatcher replaced the gateway; chained it downstream and reinstalled')
-    return true
-  }
-
-  // a request through the gateway checks first; the timer covers a gateway replaced
-  // by one that sends it nothing, whose requests go unmasked until it runs
-  gateway.heal = () => {
-    if (getGlobalDispatcher() !== gateway) check()
-  }
-
-  const interval = options.checkIntervalMs ?? 1_000
-  const timer = interval > 0 ? setInterval(check, interval) : undefined
-  timer?.unref()
-
-  return {
-    dispatcher: gateway,
-    check,
-    dispose() {
-      if (disposed) return
-      // Restore the global slot before disabling protection. A failed handback remains retryable.
-      if (getGlobalDispatcher() === gateway) setGlobalDispatcher(gateway.handback())
-      disposed = true
-      if (timer) clearInterval(timer)
-      gateway.heal = undefined
-      // A layer may still hold the gateway as its own previous dispatcher.
-      gateway.bypass = true
-    },
   }
 }

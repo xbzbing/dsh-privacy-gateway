@@ -8,8 +8,9 @@ name: release
 # docs/releases/v<version>.md; a prerelease page starts from the fixed notice
 # in .github/PRERELEASE_BODY.md. Neither uses --generate-notes.
 #
-# While package.json has `"private": true` the workflow does nothing: the
-# package is not released yet, and a stray manifest edit must not publish it.
+# A `"private": true` manifest skips the whole job in the state step. The
+# package releases normally; the guard stays so that a manifest marked private
+# by mistake is never published.
 #
 # Every step checks state first, so a partially completed release can be
 # re-run: an already-published npm version is skipped, an existing tag or

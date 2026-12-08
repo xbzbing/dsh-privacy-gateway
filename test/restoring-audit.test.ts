@@ -550,3 +550,22 @@ test('a blocked attempt is not the first sending coordinate', () => {
   engine.maskRequest(chat(), { ...info, session: 's' })?.finish()
   assert.deepEqual(engine.records.recent()[0]?.values[0]?.first, { turn: 1, step: 2 })
 })
+
+test('a placeholder already in the text is left whole even when its value is not in the table', () => {
+  // A row written by an earlier process, a value the table has since dropped, an
+  // egress marker (which never enters the table, docs/adr/0042): none of them is
+  // an atom this table can name, and rewriting one would nest a placeholder.
+  const engine = new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, personal: true, words: ['secretword'] }))
+  const info = { host: 'api.example.com', path: '/v1/chat/completions' }
+  engine.maskRequest(JSON.stringify({ messages: [{ role: 'user', content: 'secretword and mail rina.k@kowalczyk.pl' }] }), info)?.finish()
+  const row = engine.records.recent(1)[0]
+  assert.ok(row)
+  for (const atom of ['⟦DSH_REDACTED:SECRET_a2b3c4d5⟧', '⟦EGRESS_REDACTED:API_KEY_zzzzzzzz⟧']) {
+    const host = `key ${atom} then`
+    assert.equal(engine.detail({ ...row, host }).host, host, `the atom ${atom} is left whole`)
+  }
+  // and a known word elsewhere in the same text is still projected
+  const shown = engine.detail({ ...row, host: 'pre ⟦DSH_REDACTED:SECRET_a2b3c4d5⟧ post secretword' }).host
+  assert.ok(shown.includes('⟦DSH_REDACTED:SECRET_a2b3c4d5⟧'))
+  assert.ok(!shown.includes('secretword'))
+})

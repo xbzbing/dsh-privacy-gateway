@@ -1,17 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults, liveStrings, resolveConfig } from '../src/config.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine } from '../src/engine.ts'
-import { bypassedProvider, bypassing, currentSession, inModelCall, isExcluded, makeSkip, routeStream } from '../src/providers.ts'
+import { bypassedProvider, bypassing, currentSession, inModelCall, isExcluded, makeSkip, maskingOwner, routeStream } from '../src/providers.ts'
 import { excludeChoices, toggleExcluded } from '../src/client/providerChoice.ts'
 import { Config } from '../src/index.ts'
+import { origin } from './support.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 const PLACEHOLDER = /⟦DSH_REDACTED:API_KEY_[a-z2-7]{8}⟧/
@@ -62,21 +61,16 @@ test('a nested call to a masked provider leaves the bypass; one to an excluded p
 test('a request made inside an excluded provider goes out unmasked and its reply is not restored', async () => {
   const bodies: string[] = []
   let answer = ''
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      const body = JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer } }] })
-      res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
-      res.end(body)
-    })
+  const o = await origin((req, res) => {
+    bodies.push(req.body)
+    const body = JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer } }] })
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+    res.end(body)
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+  const url = `${o.url}/v1/chat/completions`
   const before = getGlobalDispatcher()
   // the reply comes back with its values: the log restore switch on (docs/adr/0003)
-  const gateway = installGateway(new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, restoreLog: true })), { checkIntervalMs: 0, skip: makeSkip({ enabled: () => true, sessionOff: () => false }), logger: { warn: () => {} } })
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, restoreLog: true })), { checkIntervalMs: 0, skip: makeSkip({ owner: () => 'dispatcher', sessionOff: () => false }), logger: { warn: () => {} } })
   const call = async () => {
     const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `key ${OPENAI}` }] }) })
     return ((await res.json()) as { choices: Array<{ message: { content: string } }> }).choices[0]?.message.content
@@ -106,7 +100,7 @@ test('a request made inside an excluded provider goes out unmasked and its reply
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })
 
@@ -232,4 +226,22 @@ test('the sums and the latest records can be narrowed to one session', async () 
   assert.equal(records.stats('sess-a').today.requests, 2)
   assert.equal(records.stats('sess-a').today.masked, 2)
   assert.equal(records.stats('sess-none').today.requests, 0)
+})
+
+test('one owner answer drives the skip, the outbound list and the egress switch', () => {
+  let enabled = true
+  let intercept: 'dispatcher' | 'stream' = 'dispatcher'
+  const owner = maskingOwner({ now: () => ({ enabled, intercept }) })
+  const skip = makeSkip({ owner, sessionOff: () => false })
+  // the layer that owns masking lets its own requests through the other one
+  assert.equal(owner(), 'dispatcher')
+  assert.equal(skip(), false)
+  intercept = 'stream'
+  assert.equal(owner(), 'stream')
+  assert.equal(skip(), true)
+  // masking off owns nothing, whatever the layer says
+  enabled = false
+  intercept = 'dispatcher'
+  assert.equal(owner(), 'off')
+  assert.equal(skip(), true)
 })

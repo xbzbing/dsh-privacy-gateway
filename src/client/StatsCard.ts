@@ -4,7 +4,7 @@
  * shell's own controls; the pieces are in StatsParts.ts.
  */
 import { Button, IconRefreshOutlineRegular, IconWarningOutlineRegular, SegmentedControl, SegmentedTabs, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
-import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import type { Key, T } from './locales.ts'
@@ -12,6 +12,7 @@ import { failureText, fetchOverview, type ClientCtx } from './rpc.ts'
 import { Dist, Kpis, Notices, OutboundKpis, ResetButton, SessionSwitch } from './StatsParts.ts'
 import { RecordsSection } from './RecordsSection.ts'
 import { OutboundSection } from './OutboundSection.ts'
+import { useLive } from './live.ts'
 import { afterRefresh, warnings, type CardState, type Range } from './view.ts'
 import { PrincipleDiagram } from './PrincipleDiagram.ts'
 
@@ -25,18 +26,17 @@ type LogTab = 'records' | 'outbound'
 function useOverview(ctx: ClientCtx, session?: string): [CardState, () => void, boolean] {
   const [state, setState] = useState<CardState>({ status: 'loading' })
   const [busy, setBusy] = useState(false)
-  const live = useRef<AbortController | null>(null)
+  const live = useLive()
   const load = useCallback(() => {
-    live.current?.abort()
-    const ac = new AbortController()
-    live.current = ac
+    const signal = live.next()
     setBusy(true)
-    void fetchOverview(ctx, LIMIT, ac.signal, session).then((r) => {
-      if (ac.signal.aborted) return
+    void fetchOverview(ctx, LIMIT, signal, session).then((r) => {
+      if (signal.aborted) return
       setBusy(false)
       setState((prev) => afterRefresh(prev, r))
     })
-  }, [ctx, session])
+    // `live` is one stable object: the controller it hands out is its own state
+  }, [ctx, session, live])
   useEffect(() => {
     load()
     const timer = setInterval(() => {
@@ -44,9 +44,9 @@ function useOverview(ctx: ClientCtx, session?: string): [CardState, () => void, 
     }, REFRESH_MS)
     return () => {
       clearInterval(timer)
-      live.current?.abort()
+      live.abort()
     }
-  }, [load])
+  }, [load, live])
   return [state, load, busy]
 }
 

@@ -1,11 +1,9 @@
-import type { ResolvedConfig } from './config.ts'
+import { viewsEnabled, type ResolvedConfig } from './config.ts'
 import { valuesOf, whatOf, RecordStore, type DetectionActivity, type LoadedRecord, type MaskRecord } from './records.ts'
 import { ValueTable } from './redact/known.ts'
 import { Masker, PrivateArrayTypeError, type Hit, type MaskResult, type Place } from './redact/mask.ts'
 import { maskEgressJSON } from './redact/egress.ts'
-import { jsonEscape, walkJSON } from './redact/json.ts'
-import { decodedView } from './redact/find.ts'
-import { bodies } from './redact/placeholder.ts'
+import { AuditProjection, oneShotProjection, warnedView } from './redact/audit.ts'
 import { newTally, Restorer, type StreamRestorer, type Tally, type ToolGuard } from './redact/restore.ts'
 import { knownKind } from './redact/kinds.ts'
 import { FirstSending } from './first.ts'
@@ -183,6 +181,23 @@ export class PrivacyEngine implements RedactionEngine {
   readonly #steps: ((session: string) => { turn: number; step: number } | undefined) | undefined
   /** Where each value was first sent, for the record's line about it (docs/adr/0030). */
   readonly #first = new FirstSending()
+  /**
+   * The value set and the rules as one number, bumped whenever either changes
+   * (a value remembered, a form recorded, a reconfigure). The audit projection
+   * is rebuilt from it rather than per field: at `maxValues` one build is a few
+   * milliseconds, which no record field can pay (docs/adr/0008).
+   */
+  #revision = 0
+  readonly #audit: AuditProjection
+  readonly #egressAudit: AuditProjection
+  /**
+   * Each row as it was last projected, with the revision it was projected
+   * under. The card asks for up to 200 rows every 15 seconds; rebuilding them
+   * when no rule learned anything would cost more than the requests they
+   * describe. The stored row itself is never replaced, so a later rule still
+   * sees what it hid.
+   */
+  readonly #projected = new WeakMap<object, { version: number; view: MaskRecord }>()
   /** `/privacy off` turns masking off until `/privacy on` or a restart; the config stays as it is. */
   active = true
 
@@ -194,7 +209,7 @@ export class PrivacyEngine implements RedactionEngine {
     this.#egressMasker = this.#egressMaskerFor(config)
     this.#egressAuditMasker = this.#egressAuditMaskerFor(config)
     this.#restorer = new Restorer(this.#table, config.toolGuard)
-    this.#keepViews = config.vendorView && config.intercept === 'dispatcher'
+    this.#keepViews = viewsEnabled(config)
     this.#restoreLog = config.restoreLog
     this.#protectEnvBlock = config.protectEnvBlock
     this.#protectTools = config.protectTools
@@ -204,6 +219,18 @@ export class PrivacyEngine implements RedactionEngine {
     this.#steps = options.steps
     this.views = options.views
     this.records = options.records ?? new RecordStore({ keepDays: config.keepDays, keepBytes: config.keepMegabytes * 1024 * 1024, keepRecords: config.keepRecords })
+    this.#audit = new AuditProjection(() => this.#revision, () => this.#auditMasker, () => this.#forms())
+    this.#egressAudit = new AuditProjection(() => this.#revision, () => this.#egressAuditMasker, () => this.#forms())
+  }
+
+  /** Every form a record may meet: the audit-only ones and the table's, the pair every projection reads. */
+  #forms(): Array<readonly [string, string]> {
+    return [...this.#auditForms, ...this.#table.trueforms()]
+  }
+
+  /** The value set or the rules moved: a projection built before this is stale. */
+  #touch(): void {
+    this.#revision++
   }
 
   #maskerFor(config: ResolvedConfig, audit = false): Masker {
@@ -265,11 +292,12 @@ export class PrivacyEngine implements RedactionEngine {
     this.#egressMasker = this.#egressMaskerFor(config)
     this.#egressAuditMasker = this.#egressAuditMaskerFor(config)
     this.#restorer = new Restorer(this.#table, config.toolGuard)
-    this.#keepViews = config.vendorView && config.intercept === 'dispatcher'
+    this.#keepViews = viewsEnabled(config)
     this.#restoreLog = config.restoreLog
     this.#protectEnvBlock = config.protectEnvBlock
     this.#protectTools = config.protectTools
     this.#guard = config.toolGuard
+    this.#touch()
     // off drops the bodies kept: they are not to stay in memory once it is turned off
     if (!this.#keepViews) this.views?.clear()
   }
@@ -321,17 +349,9 @@ export class PrivacyEngine implements RedactionEngine {
     const info = fields.info
     const step = fields.session ? this.#steps?.(fields.session) : undefined
     // the audit boundary of maskRequest (v0.4.0): every persisted string is projected
-    const auditMasker = this.#auditMasker
-    const known = [...this.#auditForms, ...this.#table.trueforms()]
-    const project = auditProjection(auditMasker, known)
+    const project = (text: string): string | undefined => this.#audit.project(text)
     // Failed structured masking cannot certify arbitrary display labels; retain only routing/session references.
-    const rawModel = fields.failed ? undefined : fields.model
-    const model = rawModel !== undefined ? project(rawModel) : undefined
-    const shownHost = project(info.host) ?? ''
-    const shownSession = fields.session !== undefined ? project(fields.session) : undefined
-    const names = !fields.failed && fields.session !== undefined ? this.#names?.(fields.session) : undefined
-    const title = names?.title !== undefined ? project(names.title) : undefined
-    const workspace = names?.workspace !== undefined ? project(names.workspace) : undefined
+    const identity = this.#recordIdentity({ time: new Date().toISOString(), path: fields.what, host: info.host, labels: !fields.failed, layer: info.layer, session: fields.session, step, model: fields.failed ? undefined : fields.model }, project)
     const hits = fields.hits.map((hit) => auditHit(hit, project))
     const values = valuesOf(hits)
     if (fields.session !== undefined && step !== undefined) {
@@ -341,24 +361,7 @@ export class PrivacyEngine implements RedactionEngine {
         if (first && (first.turn !== step.turn || first.step !== step.step)) v.first = first
       }
     }
-    const record: Omit<MaskRecord, 'key'> = {
-      time: new Date().toISOString(),
-      what: whatOf(fields.what),
-      host: shownHost,
-      ...(isLoopback(info.host) ? { relay: true as const } : {}),
-      ...(shownSession !== undefined ? { session: shownSession } : {}),
-      ...(info.layer !== undefined ? { layer: info.layer } : {}),
-      ...(title !== undefined ? { title } : {}),
-      ...(workspace !== undefined ? { workspace } : {}),
-      ...(fields.session ? { ...step } : {}),
-      ...(model !== undefined ? { model } : {}),
-      tookMs: elapsed(started),
-      n: fields.n,
-      ...(fields.warned > 0 ? { warned: fields.warned } : {}),
-      values,
-      restored: 0,
-      unmapped: 0,
-    }
+    const record: Omit<MaskRecord, 'key'> = { ...identity, tookMs: elapsed(started), n: fields.n, ...(fields.warned > 0 ? { warned: fields.warned } : {}), values, restored: 0, unmapped: 0 }
     const restorer = this.#restorer
     const tally = newTally()
     if (fields.failed) {
@@ -388,37 +391,109 @@ export class PrivacyEngine implements RedactionEngine {
       finish: (partial = false) => {
         if (done) return
         done = true
-        let restored = 0
-        for (const n of tally.restored.values()) restored += n
-        if (record.n === 0 && (record.warned ?? 0) === 0 && restored === 0 && tally.unmapped === 0 && tally.exfil === 0) return
-        const hosts = [...tally.exfilHosts].map(project).filter((host): host is string => host !== undefined)
-        if (tally.exfil > 0) {
-          const left = tally.exfilBlocked > 0 ? `; ${tally.exfilBlocked} placeholders were left in them` : ''
-          this.#logger?.warn(`dsh-privacy-gateway: ${tally.exfil} tool calls had a value put back in arguments that name ${hosts.join(', ')}${left}`)
-        }
-        this.records.add({
-          ...record,
-          restored,
-          ...(tally.inTools > 0 ? { restoredInTools: tally.inTools } : {}),
-          unmapped: tally.unmapped,
-          ...(tally.exfil > 0 ? { exfil: tally.exfil, exfilHosts: hosts } : {}),
-          ...(tally.exfilBlocked > 0 ? { exfilBlocked: tally.exfilBlocked } : {}),
-          detection: {
-            settings: { restoreLog, toolGuard: guard },
-            unknown: this.#activity(restoreLog, tally, partial, 'unknown'),
-            exfil: this.#activity(restoreLog, tally, partial, 'exfil'),
-          },
-          ...(tally.unknown.length > 0
-            ? { unknown: tally.unknown.map((u, i) => ({ id: `unknown-${i + 1}`, kind: u.kind, n: u.n, ...(u.tool ? { tool: true as const } : {}) })) }
-            : {}),
-        }, fields.session)
+        this.#finishExchange({ record, tally, restoreLog, guard, project, ...(fields.session !== undefined ? { session: fields.session } : {}) }, partial)
       },
     }
   }
 
+  /**
+   * What both halves keep about a request whatever becomes of it (docs/adr/0008):
+   * when it went, where, which layer masked it, the session and its labels, and
+   * the model it named. Every persisted string is projected here, so a record
+   * written by one half cannot be the one path that shows a value.
+   *
+   * `labels` is false where the request could not be read well enough to
+   * certify a title or a workspace (docs/adr/0020): a name that cannot be
+   * masked is not kept.
+   */
+  #recordIdentity(
+    init: {
+      time: string
+      path: string
+      host: string
+      labels: boolean
+      layer?: Layer | undefined
+      session?: string | undefined
+      step?: { turn: number; step: number } | undefined
+      model?: string | undefined
+    },
+    project: (text: string) => string | undefined,
+  ): Pick<MaskRecord, 'time' | 'what' | 'host' | 'model' | 'session' | 'layer' | 'title' | 'workspace' | 'turn' | 'step'> & { relay?: true } {
+    const names = init.labels && init.session !== undefined ? this.#names?.(init.session) : undefined
+    const session = init.session !== undefined ? project(init.session) : undefined
+    const title = names?.title !== undefined ? project(names.title) : undefined
+    const workspace = names?.workspace !== undefined ? project(names.workspace) : undefined
+    const model = init.model !== undefined ? project(init.model) : undefined
+    return {
+      time: init.time,
+      what: whatOf(init.path),
+      host: project(init.host) ?? '',
+      ...(isLoopback(init.host) ? { relay: true as const } : {}),
+      ...(session !== undefined ? { session } : {}),
+      ...(init.layer !== undefined ? { layer: init.layer } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(workspace !== undefined ? { workspace } : {}),
+      ...(init.session !== undefined && init.step !== undefined ? init.step : {}),
+      ...(model !== undefined ? { model } : {}),
+    }
+  }
+
+  /**
+   * Writes the record of one request once its reply is known (docs/adr/0039).
+   *
+   * Both halves keep the same row and finish it the same way: the counts the
+   * reply added, the hosts a tool call named, and what the reply path actually
+   * did. They used to be two near-identical blocks, which is how the guard came
+   * to be read live on one side and snapshotted on the other; there is one
+   * implementation now, and it takes the guard the request went out with.
+   *
+   * A request with nothing masked and nothing put back is not recorded
+   * (docs/adr/0008): an empty row only says the gateway saw a request.
+   */
+  #finishExchange(
+    pending: {
+      record: Omit<MaskRecord, 'key'>
+      tally: Tally
+      restoreLog: boolean
+      guard: ToolGuard
+      project: (text: string) => string | undefined
+      session?: string
+      /** Called with the key the row got, for what the gateway keeps beside it (the vendor view). */
+      onRecorded?: (key: number) => void
+    },
+    partial: boolean,
+  ): void {
+    const { record, tally, restoreLog, guard, project } = pending
+    let restored = 0
+    for (const n of tally.restored.values()) restored += n
+    if (record.n === 0 && (record.warned ?? 0) === 0 && restored === 0 && tally.unmapped === 0 && tally.exfil === 0) return
+    const hosts = [...tally.exfilHosts].map(project).filter((host): host is string => host !== undefined)
+    if (tally.exfil > 0) {
+      const left = tally.exfilBlocked > 0 ? `; ${tally.exfilBlocked} placeholders were left in them` : ''
+      this.#logger?.warn(`dsh-privacy-gateway: ${tally.exfil} tool calls had a value put back in arguments that name ${hosts.join(', ')}${left}`)
+    }
+    const rec = this.records.add({
+      ...record,
+      restored,
+      ...(tally.inTools > 0 ? { restoredInTools: tally.inTools } : {}),
+      unmapped: tally.unmapped,
+      ...(tally.exfil > 0 ? { exfil: tally.exfil, exfilHosts: hosts } : {}),
+      ...(tally.exfilBlocked > 0 ? { exfilBlocked: tally.exfilBlocked } : {}),
+      detection: {
+        settings: { restoreLog, toolGuard: guard },
+        unknown: this.#activity(restoreLog, tally, partial, 'unknown'),
+        exfil: this.#activity(restoreLog, tally, partial, 'exfil'),
+      },
+      ...(tally.unknown.length > 0
+        ? { unknown: tally.unknown.map((u, i) => ({ id: `unknown-${i + 1}`, kind: u.kind, n: u.n, ...(u.tool ? { tool: true as const } : {}) })) }
+        : {}),
+    }, pending.session)
+    pending.onRecorded?.(rec.key)
+  }
+
   /** Safe display and query text for internal audit consumers; a projection failure omits the text. */
   auditText(text: string): string | undefined {
-    return auditProjection(this.#auditMasker, [...this.#auditForms, ...this.#table.trueforms()])(text)
+    return this.#audit.project(text)
   }
 
   #rememberAudit(forms: ReadonlyArray<readonly [string, string]>): void {
@@ -433,6 +508,7 @@ export class PrivacyEngine implements RedactionEngine {
         if (!oldest.done) this.#auditForms.delete(oldest.value)
       }
     }
+    if (forms.length > 0) this.#touch()
   }
 
   /**
@@ -454,9 +530,16 @@ export class PrivacyEngine implements RedactionEngine {
    * One stored row as the card may show it (docs/adr/0039): every string
    * projected again under today's rules, so a rule that came later still
    * hides what it names. A projection that fails omits the field.
+   *
+   * A row already projected under the current value set is the projection: the
+   * card's list asks for up to 200 rows every 15 seconds, and rebuilding them
+   * when nothing changed would cost more than the request that wrote them.
    */
   detail(row: LoadedRecord): MaskRecord {
-    const project = auditProjection(this.#auditMasker, [...this.#auditForms, ...this.#table.trueforms()])
+    const version = this.#revision
+    const cached = this.#projected.get(row)
+    if (cached !== undefined && cached.version === version) return cached.view
+    const project = (text: string): string | undefined => this.#audit.project(text)
     const text = (value: string | undefined): string | undefined => (value === undefined ? undefined : project(value))
     const out: MaskRecord = {
       key: row.key ?? 0,
@@ -496,6 +579,7 @@ export class PrivacyEngine implements RedactionEngine {
     if (row.detection) out.detection = row.detection
     // An unknown note's kind is one of ours or the fixed word; never the model's.
     if (row.unknown) out.unknown = row.unknown.map((u) => ({ ...u, kind: knownKind(u.kind) }))
+    this.#projected.set(row, { version, view: out })
     return out
   }
 
@@ -506,44 +590,26 @@ export class PrivacyEngine implements RedactionEngine {
     // where the session was when the request went: read once, so the record and the values it carries agree
     const step = info.session ? this.#steps?.(info.session) : undefined
     const masker = this.#masker
-    const auditMasker = this.#auditMasker
-    const known = [...this.#auditForms, ...this.#table.trueforms()]
-    let project: (text: string) => string | undefined
+    const project = (text: string): string | undefined => this.#audit.project(text)
     // Raw metadata is used only for lookups and routing; every persisted string has its own audit projection.
-    const base = (labels = true) => {
-      const names = labels && info.session ? this.#names?.(info.session) : undefined
-      const session = info.session ? project(info.session) : undefined
-      const title = names?.title !== undefined ? project(names.title) : undefined
-      const workspace = names?.workspace !== undefined ? project(names.workspace) : undefined
-      return {
-        time,
-        what: whatOf(info.path),
-        host: project(info.host) ?? '',
-        ...(isLoopback(info.host) ? { relay: true as const } : {}),
-        ...(session !== undefined ? { session } : {}),
-        ...(info.layer !== undefined ? { layer: info.layer } : {}),
-        ...(title !== undefined ? { title } : {}),
-        ...(workspace !== undefined ? { workspace } : {}),
-        ...step,
-      }
-    }
+    const identity = (labels: boolean, model: string | undefined) =>
+      this.#recordIdentity({ time, path: info.path, host: info.host, labels, layer: info.layer, session: info.session, step, model }, project)
     let r: MaskResult | null
     try {
       r = masker.maskJSON(body, info.host)
     } catch (err) {
-      project = auditProjection(auditMasker, known)
+      // a request that failed half way may still have remembered a value
+      this.#touch()
       const labels = !(err instanceof PrivateArrayTypeError)
       const rawModel = labels ? modelInPath(info.path) : undefined
-      const model = rawModel !== undefined ? project(rawModel) : undefined
-      this.records.add({ ...base(labels), ...(model ? { model } : {}), tookMs: elapsed(started), n: 0, values: [], restored: 0, unmapped: 0, failed: true }, info.session)
+      // the model is projected inside the identity, from the path this request named
+      this.records.add({ ...identity(labels, labels ? rawModel : undefined), tookMs: elapsed(started), n: 0, values: [], restored: 0, unmapped: 0, failed: true }, info.session)
       throw err
     }
     if (r === null) return null
     const tookMs = elapsed(started)
     this.#rememberAudit(r.trueforms ?? [])
-    project = auditProjection(auditMasker, [...known, ...this.#auditForms, ...this.#table.trueforms(), ...(r.trueforms ?? [])])
     const rawModel = r.model ?? modelInPath(info.path)
-    const model = rawModel !== undefined ? project(rawModel) : undefined
     const hits = r.hits.map((hit) => auditHit(hit, project))
     let warned = 0
     const blocks: Hit[] = []
@@ -560,7 +626,7 @@ export class PrivacyEngine implements RedactionEngine {
         if (first && (first.turn !== step.turn || first.step !== step.step)) v.first = first
       }
     }
-    const record: Omit<MaskRecord, 'key'> = { ...base(), ...(model ? { model } : {}), tookMs, n: r.n, ...(warned > 0 ? { warned } : {}), values, restored: 0, unmapped: 0 }
+    const record: Omit<MaskRecord, 'key'> = { ...identity(true, rawModel), tookMs, n: r.n, ...(warned > 0 ? { warned } : {}), values, restored: 0, unmapped: 0 }
     if (blocks.length > 0) {
       this.records.add({ ...record, blocked: true }, info.session)
       throw new RequestBlocked(blocks)
@@ -574,6 +640,9 @@ export class PrivacyEngine implements RedactionEngine {
     // and through the log restore switch it was sent under too: a reply on its way keeps the setting it
     // went out with, so the request header and the reply's handling never disagree (docs/adr/0003, 0021)
     const restoreLog = this.#restoreLog
+    // and the guard: a reply is read under the guard the request went out with, not
+    // one reconfigure turned on while it was in flight (docs/adr/0021, 0040)
+    const guard = this.#guard
     const sentText = r.text
     let done = false
     return {
@@ -585,32 +654,16 @@ export class PrivacyEngine implements RedactionEngine {
       finish: (partial = false) => {
         if (done) return
         done = true
-        let restored = 0
-        for (const n of tally.restored.values()) restored += n
-        // a request with nothing masked and nothing put back is not recorded (docs/adr/0008)
-        if (record.n === 0 && warned === 0 && restored === 0 && tally.unmapped === 0 && tally.exfil === 0) return
-        const hosts = [...tally.exfilHosts].map(project).filter((host): host is string => host !== undefined)
-        if (tally.exfil > 0) {
-          const left = tally.exfilBlocked > 0 ? `; ${tally.exfilBlocked} placeholders were left in them` : ''
-          this.#logger?.warn(`dsh-privacy-gateway: ${tally.exfil} tool calls had a value put back in arguments that name ${hosts.join(', ')}${left}`)
-        }
-        const rec = this.records.add({
-          ...record,
-          restored,
-          ...(tally.inTools > 0 ? { restoredInTools: tally.inTools } : {}),
-          unmapped: tally.unmapped,
-          ...(tally.exfil > 0 ? { exfil: tally.exfil, exfilHosts: hosts } : {}),
-          ...(tally.exfilBlocked > 0 ? { exfilBlocked: tally.exfilBlocked } : {}),
-          detection: {
-            settings: { restoreLog, toolGuard: this.#guard },
-            unknown: this.#activity(restoreLog, tally, partial, 'unknown'),
-            exfil: this.#activity(restoreLog, tally, partial, 'exfil'),
-          },
-          ...(tally.unknown.length > 0
-            ? { unknown: tally.unknown.map((u, i) => ({ id: `unknown-${i + 1}`, kind: u.kind, n: u.n, ...(u.tool ? { tool: true as const } : {}) })) }
-            : {}),
-        }, info.session)
-        if (this.views && this.#keepViews) this.views.put(rec.key, warnedView(sentText, r.warned, [...known, ...(r.trueforms ?? [])].map(([, placeholder]) => placeholder)))
+        this.#finishExchange({
+          record,
+          tally,
+          restoreLog,
+          guard,
+          project,
+          ...(info.session !== undefined ? { session: info.session } : {}),
+          // the vendor view keeps what went out, with every warned value as its placeholder (docs/adr/0016)
+          ...(this.views && this.#keepViews ? { onRecorded: (key: number) => this.views?.put(key, warnedView(sentText, r.warned, this.#forms().map(([, placeholder]) => placeholder))) } : {}),
+        }, partial)
       },
     }
   }
@@ -629,17 +682,15 @@ export class PrivacyEngine implements RedactionEngine {
     const started = performance.now()
     const time = new Date().toISOString()
     const masker = this.#egressMasker
-    const known = [...this.#auditForms, ...this.#table.trueforms()]
-    let project: (text: string) => string | undefined
+    const shared = (text: string): string | undefined => this.#egressAudit.project(text)
     let r: MaskResult | null
     try {
       r = maskEgressJSON(masker, body, info.host)
     } catch (err) {
-      project = auditProjection(this.#egressAuditMasker, known)
       this.records.add({
         time,
         what: 'egress',
-        host: project(info.host) ?? '',
+        host: shared(info.host) ?? '',
         tookMs: elapsed(started),
         n: 0,
         values: [],
@@ -651,7 +702,9 @@ export class PrivacyEngine implements RedactionEngine {
     }
     if (r === null) return null
     if (r.n === 0 && r.hits.length === 0) return { text: r.text, n: 0, hits: r.hits }
-    project = auditProjection(this.#egressAuditMasker, [...known, ...(r.trueforms ?? [])])
+    // An egress value is never remembered (docs/adr/0042), so this request's own
+    // forms are projected with a set built for it rather than the engine's.
+    const project = (r.trueforms?.length ?? 0) > 0 ? oneShotProjection(this.#egressAuditMasker, [...this.#forms(), ...(r.trueforms ?? [])]) : shared
     // The record keeps where each value was, never the value: the hits carry
     // head/tail hints only, projected again under today's rules (docs/adr/0008, 0019).
     const hits = r.hits.map((hit) => auditHit(hit, project))
@@ -675,11 +728,10 @@ export class PrivacyEngine implements RedactionEngine {
    * that was refused from one that never existed.
    */
   noteEgressRejected(host: string): void {
-    const project = auditProjection(this.#egressAuditMasker, [...this.#auditForms, ...this.#table.trueforms()])
     this.records.add({
       time: new Date().toISOString(),
       what: 'egress',
-      host: project(host) ?? '',
+      host: this.#egressAudit.project(host) ?? '',
       tookMs: 0,
       n: 0,
       values: [],
@@ -687,81 +739,6 @@ export class PrivacyEngine implements RedactionEngine {
       unmapped: 0,
       failed: true,
     })
-  }
-}
-
-/** Canonical stand-ins are opaque; decoded literal matches map back to the original escaped text. */
-function literalProjector(known: ReadonlyArray<readonly [string, string]>, standIns: readonly string[] = known.map(([, placeholder]) => placeholder), maxLength = Infinity): (text: string) => string {
-  const byForm = new Map<string, string>()
-  for (const [value, placeholder] of warnedForms(known)) {
-    if (value.length > maxLength) continue
-    const decoded = decodedView(value).text
-    for (const candidate of [value, decoded, decodedView(decoded).text]) {
-      if (candidate !== '') for (const form of [candidate, candidate.toLowerCase(), candidate.toUpperCase()]) byForm.set(form, placeholder)
-    }
-  }
-  const compile = (values: readonly string[]): RegExp | undefined => values.length > 0 ? new RegExp([...new Set(values)].sort((a, b) => b.length - a.length).map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g') : undefined
-  const pattern = compile([...byForm.keys()])
-  const atoms = compile(standIns.filter((value) => value !== ''))
-  return (text) => {
-    if (!pattern) return text
-    const views: Array<{ text: string; at?: Int32Array }> = [{ text }]
-    for (let n = 0; n < 2; n++) {
-      const prior = views[views.length - 1] as { text: string; at?: Int32Array }
-      if (!prior.text.includes('\\')) break
-      const view = decodedView(prior.text)
-      if (view.text === prior.text) break
-      views.push({ text: view.text, at: prior.at ? Int32Array.from(view.at, (at) => prior.at?.[at] as number) : view.at })
-    }
-    const edits: Array<{ start: number; end: number; text: string }> = []
-    for (const view of views) {
-      const opaque = [...bodies(view.text), ...(atoms ? [...view.text.matchAll(atoms)].map((match) => ({ start: match.index, end: match.index + match[0].length })) : [])]
-      for (const match of view.text.matchAll(pattern)) {
-        const start = match.index
-        const end = start + match[0].length
-        if (opaque.some((atom) => start < atom.end && end > atom.start)) continue
-        edits.push({ start: view.at?.[start] ?? start, end: view.at?.[end] ?? end, text: byForm.get(match[0]) ?? '' })
-      }
-    }
-    edits.sort((a, b) => a.start - b.start || b.end - a.end)
-    const out: string[] = []
-    let last = 0
-    for (const edit of edits) {
-      if (edit.start < last) continue
-      out.push(text.slice(last, edit.start), edit.text)
-      last = edit.end
-    }
-    out.push(text.slice(last))
-    return out.join('')
-  }
-}
-
-/** Warned literals can use noncanonical escapes without exposing decoded values or corrupting protocol atoms. */
-function warnedView(text: string, warned: MaskResult['warned'], standIns: readonly string[]): string {
-  if (!warned?.length) return text
-  try {
-    const project = literalProjector(warned, standIns)
-    const out = walkJSON(text, (_path, _shown, _key, value) => project(value), (_path, _shown, name) => {
-      const safe = project(name)
-      return safe === name ? undefined : safe
-    })
-    return out === null ? '' : project(out)
-  } catch {
-    return ''
-  }
-}
-
-/** Audit replaces known literals independently of wire exemptions, with one matcher per request. */
-function auditProjection(masker: Masker, known: ReadonlyArray<readonly [string, string]>): (text: string) => string | undefined {
-  try {
-    // Audit text is short by construction; long forms only make the projector
-    // bigger and slower without ever matching.
-    const project = literalProjector(known, undefined, 1024)
-    return (text) => {
-      try { return masker.preview(project(text)).text } catch { return undefined }
-    }
-  } catch {
-    return () => undefined
   }
 }
 
@@ -782,17 +759,6 @@ function auditHit(hit: Hit, project: (text: string) => string | undefined): Hit 
     ...(shownAfter !== undefined ? { after: shownAfter } : {}),
     ...(path !== undefined ? { at: { path, ...(role !== undefined ? { role } : {}), ...(type !== undefined ? { type } : {}) } } : {}),
   }
-}
-
-/** Each warned value in the forms a body may have it in: as it is, escaped once (a JSON string) and twice (a tool call's arguments). */
-function warnedForms(warned: ReadonlyArray<readonly [string, string]> | undefined): Array<[string, string]> {
-  const out: Array<[string, string]> = []
-  for (const [w, p] of warned ?? []) {
-    const once = jsonEscape(w)
-    out.push([w, p])
-    if (once !== w) out.push([once, p], [jsonEscape(once), p])
-  }
-  return out
 }
 
 /** The actions that leave a value unmasked. */

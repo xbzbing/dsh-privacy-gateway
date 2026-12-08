@@ -54,10 +54,6 @@ export class ViewStore {
     return this.#views.get(key)?.body
   }
 
-  has(key: number): boolean {
-    return this.#views.has(key)
-  }
-
   /** The keys kept, the oldest first. */
   keys(): number[] {
     return [...this.#views.keys()]
@@ -79,9 +75,3 @@ export class ViewStore {
   }
 }
 
-/** `text` with each warned value, as written in it, swapped for its placeholder. */
-export function hideWarned(text: string, warned: ReadonlyArray<readonly [written: string, placeholder: string]>): string {
-  let out = text
-  for (const [w, p] of [...warned].sort((a, b) => b[0].length - a[0].length)) if (w !== '') out = out.split(w).join(p)
-  return out
-}

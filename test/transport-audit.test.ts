@@ -9,10 +9,12 @@ import { Agent, Dispatcher, FormData, getGlobalDispatcher, interceptors, request
 import { defaults, resolveConfig } from '../src/config.ts'
 import { gzipSync, brotliCompressSync, constants as zlibConstants } from 'node:zlib'
 import type { Exchange, RedactionEngine } from '../src/engine.ts'
-import { installGateway, MaskingDispatcher } from '../src/dispatcher.ts'
+import { MaskingDispatcher } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { ReplyDecoder } from '../src/transport/decoder.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { RecordStore } from '../src/records.ts'
+import { closeServer } from './support.ts'
 
 const SECRET = 'sk-' + 'proj-REPROrepro0123456789abcdef'
 const chat = JSON.stringify({ messages: [{ role: 'user', content: SECRET }] })
@@ -40,7 +42,7 @@ async function localOrigin() {
     seen,
     close: async () => {
       server.closeAllConnections()
-      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await closeServer(server)
     },
   }
 }
@@ -274,7 +276,7 @@ for (const encoding of ['gzip', 'br'] as const) {
           assert.deepEqual(Buffer.concat(output), expansion, 'resume loses no bytes')
           assert.equal(ended, 1)
         } else { assert.equal(errors, 1); control?.resume(); await delay(10); assert.equal(chunks, 1) }
-      } finally { control?.abort(new Error('cleanup')); await agent.destroy(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())) }
+      } finally { control?.abort(new Error('cleanup')); await agent.destroy(); server.closeAllConnections(); await closeServer(server) }
     })
   }
 }
@@ -345,7 +347,7 @@ test('R7: real undici redirect history survives the early stable context for req
     })
     assert.equal(starts, 1, 'legacy onConnect is called once, before buffering')
     assert.deepEqual(context?.history?.map(String), [`${origin}/a`, `${origin}/b`])
-  } finally { await agent.destroy(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())) }
+  } finally { await agent.destroy(); server.closeAllConnections(); await closeServer(server) }
 })
 
 test('R7: raw null and primitive contexts remain exactly readable through the stable controller getter', async () => {

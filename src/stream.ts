@@ -151,7 +151,9 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
     const walkBlocks = (blocks: readonly WireBlock[], path: string, env: boolean): readonly WireBlock[] => {
       let touched = false
       const out = blocks.map((block, i): WireBlock => {
-        if (!isObject(block)) return block as WireBlock
+        // A block this half cannot read may hold a value where it would leave it
+        // as it is; the sibling branches throw for the same reason (docs/adr/0005).
+        if (!isObject(block)) throw new UnhandledShape(`a block that is not an object (${path}.${i})`)
         const at = `${path}.${i}`
         if (block.type === 'tool-result') {
           const content = (block as { content?: unknown }).content
@@ -222,7 +224,7 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
 
     /** One tool definition: its description, and the schema of its parameters while protectTools is off. */
     const maskTool = (tool: WireTool, path: string): WireTool => {
-      if (!isObject(tool)) return tool
+      if (!isObject(tool)) throw new UnhandledShape(`a tool that is not an object (${path})`)
       let next: Record<string, unknown> | undefined
       if (typeof tool.description === 'string' && tool.description !== '') {
         const masked = maskText(tool.description, placeOf(options, `${path}.description`), false, true)
@@ -240,7 +242,7 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
     if (Array.isArray(messages)) {
       let touched = false
       const out = messages.map((message, i): WireMessage => {
-        if (!isObject(message)) return message as WireMessage
+        if (!isObject(message)) throw new UnhandledShape(`a message that is not an object (messages.${i})`)
         const content = message.content
         const env = hostMessage(message)
         if (typeof content === 'string') {
@@ -328,6 +330,7 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
     // same, as the dispatcher masks it, because the alternative sends a value
     // this gateway exists to keep out; the listener says once that the call no
     // longer stops on that sequence (docs/adr/0040).
+    if (options.stop !== undefined && !Array.isArray(options.stop)) throw new UnhandledShape('stop that is not an array')
     if (Array.isArray(options.stop)) {
       let touched = false
       const out = options.stop.map((entry, i) => {

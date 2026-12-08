@@ -26,6 +26,7 @@ import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react'
 
 import type { QueryEvent, QuerySummary } from '../query.ts'
 import type { MaskRecord } from '../records.ts'
+import { useLive } from './live.ts'
 import type { Key, T } from './locales.ts'
 import { failureText, fetchRecords, type ClientCtx } from './rpc.ts'
 import { RecordHead, RecordRow, SummaryRow } from './StatsParts.ts'
@@ -108,7 +109,7 @@ export function RecordsSection(props: {
    */
   const sizeRef = useRef(SIZE)
   const [open, setOpen] = useState<string | null>(null)
-  const live = useRef<AbortController | null>(null)
+  const live = useLive()
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   /** The newest record a query that matched nothing has already asked again for. */
   const askedFor = useRef<number | undefined>(undefined)
@@ -207,7 +208,7 @@ export function RecordsSection(props: {
 
   // a new range, filter, session or refresh is a new query: the old one is dropped
   useEffect(() => {
-    live.current?.abort()
+    live.abort()
     if (timer.current) clearTimeout(timer.current)
     askedFor.current = undefined
     setOpen(null)
@@ -221,14 +222,13 @@ export function RecordsSection(props: {
     if (!recordOn) {
       return
     }
-    const ac = new AbortController()
-    live.current = ac
-    start(ac.signal)
+    const signal = live.next()
+    start(signal)
     return () => {
-      ac.abort()
+      live.abort()
       if (timer.current) clearTimeout(timer.current)
     }
-  }, [recordOn, range, event, props.sessionId, props.reloadKey, start])
+  }, [recordOn, range, event, props.sessionId, props.reloadKey, start, live])
 
   /**
    * A range that matched nothing is the one case where a new record can be
@@ -241,26 +241,23 @@ export function RecordsSection(props: {
     const top = recent[0]?.key
     if (top === undefined || top === askedFor.current) return
     askedFor.current = top
-    live.current?.abort()
-    const ac = new AbortController()
-    live.current = ac
-    start(ac.signal)
-  }, [recordOn, state, recent, start])
+    const signal = live.next()
+    start(signal)
+  }, [recordOn, state, recent, start, live])
 
   /** A scan that ran out of its slice goes on; the page shows what it has once it answers. */
   const resume = (queryId: string): void => {
-    live.current?.abort()
+    live.abort()
     if (timer.current) clearTimeout(timer.current)
-    const ac = new AbortController()
-    live.current = ac
-    void fetchRecords(ctx, { mode: 'resume', queryId }, ac.signal).then((r) => {
-      if (ac.signal.aborted) return
+    const signal = live.next()
+    void fetchRecords(ctx, { mode: 'resume', queryId }, signal).then((r) => {
+      if (signal.aborted) return
       if (!r.ok) {
         failed(failureText(r.failure, t))
         return
       }
-      adopt(r.value, ac.signal)
-      if (r.value.status === 'building' && r.value.queryId !== undefined) poll(r.value.queryId, ac.signal)
+      adopt(r.value, signal)
+      if (r.value.status === 'building' && r.value.queryId !== undefined) poll(r.value.queryId, signal)
     })
   }
 
@@ -274,11 +271,10 @@ export function RecordsSection(props: {
 
   /** Asks again from the start: the answer to a snapshot that expired, or a read that failed. */
   const restart = (): void => {
-    live.current?.abort()
+    live.abort()
     if (timer.current) clearTimeout(timer.current)
-    const ac = new AbortController()
-    live.current = ac
-    start(ac.signal)
+    const signal = live.next()
+    start(signal)
   }
 
   const memory = recent.filter((r) => matches(r, event))
@@ -309,10 +305,8 @@ export function RecordsSection(props: {
     if (!recordOn) return
     const snapshotId = state?.snapshotId
     if (snapshotId === undefined) return
-    live.current?.abort()
-    const ac = new AbortController()
-    live.current = ac
-    load(snapshotId, first, next, ac.signal)
+    const signal = live.next()
+    load(snapshotId, first, next, signal)
   }
 
   /** One page of the snapshot the list holds: a jump asks for it, it is not walked to. */
@@ -326,16 +320,15 @@ export function RecordsSection(props: {
     }
     // A page in hand answers at once, but a request still in flight would land
     // after it and take the list back to the page it asked for.
-    live.current?.abort()
+    live.abort()
     if (pages[to] !== undefined) {
       setPage(to)
       return
     }
     const snapshotId = state?.snapshotId
     if (snapshotId === undefined) return
-    const ac = new AbortController()
-    live.current = ac
-    load(snapshotId, to, size, ac.signal)
+    const signal = live.next()
+    load(snapshotId, to, size, signal)
   }
 
   /** The page the reader typed, if it is one this list has; otherwise say why not. */

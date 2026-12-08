@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults } from '../src/config.ts'
@@ -9,7 +8,8 @@ import { PrivacyEngine, RequestBlocked } from '../src/engine.ts'
 import { Masker, type MaskOptions } from '../src/redact/mask.ts'
 import { ValueTable } from '../src/redact/known.ts'
 import { Restorer } from '../src/redact/restore.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
+import { origin } from './support.ts'
 
 const PRIVATE = '0x' + ['8d3a0bc1', 'd90f4e72', 'ab51cf23', '981ade45'].join('').repeat(2)
 const MNEMONIC = [...Array<string>(11).fill('abandon'), 'about'].join(' ')
@@ -231,15 +231,12 @@ test('generic secret rules do not learn public wallet derivatives, but known val
 test('real fetch never dispatches a verified typed private array, while quoted key strings are masked', async () => {
   const seen: string[] = []
   const warnings: unknown[][] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => { seen.push(Buffer.concat(chunks).toString('utf8')); res.end('{}') })
+  const o = await origin((req, res) => {
+    seen.push(req.body)
+    res.end('{}')
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address()
-  assert.ok(address && typeof address === 'object')
-  const url = `http://127.0.0.1:${address.port}/v1/chat/completions`
+  assert.match(o.url, /^http:\/\/127\.0\.0\.1:\d+$/, 'the origin listens on loopback')
+  const url = `${o.url}/v1/chat/completions`
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, logger: { warn: (...args: unknown[]) => warnings.push(args) } })
   const body = (keypair: unknown) => JSON.stringify({ model: 'm', messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'c', name: 'save', input: { note: 'a " quote', keypair } }] }] })
@@ -259,6 +256,6 @@ test('real fetch never dispatches a verified typed private array, while quoted k
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })

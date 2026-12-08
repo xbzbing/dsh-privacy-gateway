@@ -1,17 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply } from '../src/index.ts'
 import type { OverviewSource } from '../src/remote.ts'
+import { closeServer, tempStateHome } from './support.ts'
 
 test('a session toggle applies live rules and never logs the raw sensitive identifier', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'dpg-session-audit-'))
-  const previous = process.env.DSH_PRIVACY_GATEWAY_HOME
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { home, restore } = tempStateHome('dpg-session-audit-')
   const disposers: Array<() => void | Promise<void>> = []
   const logs: string[] = []
   let source: OverviewSource | undefined
@@ -38,17 +36,13 @@ test('a session toggle applies live rules and never logs the raw sensitive ident
     assert.ok(!JSON.stringify(source.overview(10, session)).includes(word))
   } finally {
     for (const dispose of disposers) await dispose()
-    if (previous === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = previous
     assert.ok(home.startsWith(join(tmpdir(), 'dpg-session-audit-')))
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
 })
 
 test('new rules clean an existing safe session label before it is used in a new log or query label', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'dpg-session-label-'))
-  const previous = process.env.DSH_PRIVACY_GATEWAY_HOME
-  process.env.DSH_PRIVACY_GATEWAY_HOME = home
+  const { home, restore } = tempStateHome('dpg-session-label-')
   const disposers: Array<() => void | Promise<void>> = []
   const logs: string[] = []
   let source: OverviewSource | undefined
@@ -84,14 +78,18 @@ test('new rules clean an existing safe session label before it is used in a new 
     const overview = source.overview(10, session)
     assert.ok(overview.session && !overview.session.includes(word))
     assert.equal(overview.recent.length, 1, 'raw lookup remains independent of the displayed label')
-    assert.equal(overview.recent[0]?.session, session, 'historical request records are not rewritten by a label read')
+    // The row is projected again on the way out (docs/adr/0008), so the copy the
+    // card reads names no value a rule learned later; the stored row keeps the
+    // identifier it was written with, which is why the lookup above still found it.
+    const shownSession = overview.recent[0]?.session
+    assert.ok(shownSession !== undefined && !shownSession.includes(word), 'the list is projected under the rules in force now')
+    assert.match(shownSession, /^sess-\u27E6DSH_REDACTED:TERM_/, 'the projection replaced only the value, not the whole label')
+    assert.equal(source.overview(10, session).recent.length, 1, 'the stored row is not rewritten by a read')
   } finally {
     for (const dispose of disposers) await dispose()
     server.closeAllConnections()
-    await new Promise<void>((r) => server.close(() => r()))
-    if (previous === undefined) delete process.env.DSH_PRIVACY_GATEWAY_HOME
-    else process.env.DSH_PRIVACY_GATEWAY_HOME = previous
+    await closeServer(server)
     assert.ok(home.startsWith(join(tmpdir(), 'dpg-session-label-')))
-    rmSync(home, { recursive: true, force: true })
+    restore()
   }
 })

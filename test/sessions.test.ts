@@ -2,18 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 
 import { defaults } from '../src/config.ts'
-import { installGateway } from '../src/dispatcher.ts'
+import { installGateway } from '../src/install.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { makeSkip, routeStream } from '../src/providers.ts'
 import { MAX_SESSIONS, SessionSwitches } from '../src/sessions.ts'
+import { origin } from './support.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 
@@ -59,24 +58,19 @@ test('an unreadable file masks every session; the oldest choices go past the cap
 
 test('a session turned off goes out unmasked; another session stays masked', async () => {
   const bodies: string[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      const body = JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] })
-      res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
-      res.end(body)
-    })
+  const o = await origin((req, res) => {
+    bodies.push(req.body)
+    const body = JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] })
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+    res.end(body)
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
+  const url = `${o.url}/v1/chat/completions`
   const switches = new SessionSwitches()
   switches.set('off-session', false)
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
     checkIntervalMs: 0,
-    skip: makeSkip({ enabled: () => true, sessionOff: (session) => switches.isOff(session) }),
+    skip: makeSkip({ owner: () => 'dispatcher', sessionOff: (session) => switches.isOff(session) }),
     logger: { warn: () => {} },
   })
   async function* adapter() {
@@ -98,7 +92,7 @@ test('a session turned off goes out unmasked; another session stays masked', asy
   } finally {
     gateway.dispose()
     setGlobalDispatcher(before)
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await o.close()
   }
 })
 

@@ -1,13 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { bestEffort, reportBestEffortTo } from './besteffort.ts'
 import { langOf, runPrivacyCommand, type PrivacyFace } from './command.ts'
-import { liveBool, liveMark, liveStrings, resolveConfig, type Intercept, type PrivacyGatewayConfig, type ResolvedConfig } from './config.ts'
-import { installGateway } from './dispatcher.ts'
+import { liveBool, liveMark, liveStrings, resolveConfig, viewsEnabled, type Intercept, type PrivacyGatewayConfig, type ResolvedConfig } from './config.ts'
+import { installGateway } from './install.ts'
 import { PrivacyEngine } from './engine.ts'
 import { OutboundTracker } from './outbound.ts'
 import { stateDir } from './paths.ts'
-import { bypassedProvider, currentSession, excludedAnnouncer, makeSkip, routeStream } from './providers.ts'
+import { bypassedProvider, currentSession, excludedAnnouncer, makeSkip, maskingOwner, routeStream } from './providers.ts'
 import { QueryEngine } from './query.ts'
 import { RecordStore } from './records.ts'
 import type { OverviewSource } from './remote.ts'
@@ -19,15 +20,22 @@ import { ViewStore } from './views.ts'
 import { loadKey } from './redact/key.ts'
 
 /**
- * dsh-privacy-gateway cordis plugin entry. The default is the dispatcher half:
- * a masking dispatcher chained in front of undici's global dispatcher
- * (docs/adr/0001). The volatile `intercept: stream` half masks structured
- * requests on the `llm/stream` waterfall instead (docs/adr/0040); only one of
- * the two is installed at a time. Secrets in outgoing model requests go as
- * placeholders; the placeholders in the replies come back as the values while
- * the log restore switch is on (docs/adr/0003) — off by default, so the
- * session log holds no plaintext. Disposal (plugin reload, unload, shutdown)
- * restores whatever this plugin installed.
+ * dsh-privacy-gateway cordis plugin entry.
+ *
+ * The masking dispatcher is installed once and stays installed
+ * (docs/adr/0001): it is what sees the final body the adapter sent, and it is
+ * the only path an egress body to a store can take (docs/adr/0042). What the
+ * volatile `intercept` switches is which half does the model path's masking —
+ * this dispatcher (the default) or the `llm/stream` listener, which masks the
+ * structured call before the adapter serializes it (docs/adr/0040). It never
+ * uninstalls the dispatcher; under `stream` the dispatcher's `skip()` lets
+ * every model request by and only the egress path is left in it.
+ *
+ * Either way, secrets in outgoing model requests go as placeholders; the
+ * placeholders in the replies come back as the values while the log restore
+ * switch is on (docs/adr/0003) — off by default, so the session log holds no
+ * plaintext. Disposal (plugin reload, unload, shutdown) restores whatever this
+ * plugin installed.
  */
 
 /** The subject of a `session/event`: the plugin reads the session's id and nothing else. */
@@ -89,12 +97,10 @@ export interface CommandsService {
 
 /** The user's locale preference, through dsh-settings; English when it cannot be read. */
 function localeOf(ctx: PluginContext): unknown {
-  try {
+  return bestEffort('the locale preference', () => {
     const settings = ctx.get?.('settings') as { describe?(o: { redactSecrets: boolean }): Array<{ ns: string; value?: Record<string, unknown> }> } | undefined
     return settings?.describe?.({ redactSecrets: true }).find((e) => e.ns === 'locale')?.value?.preference
-  } catch {
-    return undefined
-  }
+  }, undefined)
 }
 
 const COMMAND_TEXT = {
@@ -149,6 +155,8 @@ export { Config } from './config.ts'
 export type { ChainOptions, LayerInfo, LayerRole, MaskingDispatcher } from './dispatcher.ts'
 
 export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): void {
+  // a best-effort read that fails says so once, in the log the maintainer reads
+  reportBestEffortTo(ctx.logger)
   let cfg = resolveConfig(config)
   // enabled is volatile (docs/adr/0021): off, the gateway stays installed and lets every request by
   if (!cfg.enabled) ctx.logger.info('dsh-privacy-gateway: disabled by config')
@@ -178,6 +186,9 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   const queries = new QueryEngine({
     store: records,
     detectionOn: () => current().restoreLog,
+    // the same audit boundary as the record's own fields: a page shows a row
+    // under the rules in force now, not the ones it was written under
+    project: (text) => engine.auditText(text),
   })
   // sessions the user turned masking off for, from the session's Privacy tab (docs/adr/0023)
   const sessions = new SessionSwitches({ file: join(home, 'sessions.json'), logger: ctx.logger })
@@ -191,14 +202,10 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   // A title is written by another model call, whose reply has had the values put back: a name goes
   // into the record with every value the masker knows or finds as its placeholder, as a request
   // would have it, and a name that cannot be masked is not kept (docs/adr/0020).
-  const masked = (text: string): string | undefined => {
-    try {
-      const out = clipChars(engine.preview(text).text, NAME_CHARS)
-      return out === '' ? undefined : out
-    } catch {
-      return undefined
-    }
-  }
+  const masked = (text: string): string | undefined => bestEffort('a session label', () => {
+    const out = clipChars(engine.preview(text).text, NAME_CHARS)
+    return out === '' ? undefined : out
+  }, undefined)
   // a record says which workspace and session the call came from, by name (docs/adr/0020): read from the
   // live session and the workspace registry, both optional so the gateway runs without them
   const names = (session: string): { title?: string; workspace?: string } => {
@@ -250,33 +257,35 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   let gateway: ReturnType<typeof installGateway> | undefined
   /** The layer last announced in the log, so a mode edit says it once. */
   let announced: Intercept | undefined
+  /** Whether the stream half's one-time warning has been said. */
+  let streamWarned = false
+  /**
+   * The one answer to "which half masks a model request now, if any": `skip`,
+   * the outbound list, the egress master switch and what the card shows are all
+   * read from it, so they cannot disagree (docs/adr/0040, 0043).
+   */
+  const owner = maskingOwner({
+    now: () => {
+      // one configuration read pairs the two, as one request must be judged by one
+      const c = current()
+      return { enabled: engine.active && c.enabled, intercept: c.intercept }
+    },
+  })
   /**
    * Installs the dispatcher once and keeps it installed. Under `llm/stream`
    * `skip()` lets every model request by, so only the egress path is left in
    * it: a memory service must be masked in either layer (docs/adr/0042).
    */
-  let streamWarned = false
   const ensureGateway = (): ReturnType<typeof installGateway> => {
     if (gateway) return gateway
-    const skip = makeSkip({
-      enabled: () => {
-        const c = current()
-        return engine.active && c.enabled && c.intercept === 'dispatcher'
-      },
-      sessionOff: (session) => sessions.isOff(session),
-    })
+    const skip = makeSkip({ owner, sessionOff: (session) => sessions.isOff(session) })
     /**
-     * Whether the model path's masking is llm/stream's job right now: the layer
-     * is `stream`, masking is on, and neither the provider nor the session is
-     * one that turns it off. The outbound list reads this so a request the
-     * dispatcher lets by is not counted as one that left unmasked
-     * (docs/adr/0040, 0043).
+     * Whether the model path's masking is llm/stream's job right now: the
+     * stream half owns it, and neither the provider nor the session is one that
+     * turns it off. The outbound list reads this so a request the dispatcher
+     * lets by is not counted as one that left unmasked (docs/adr/0040, 0043).
      */
-    const delegated = (): boolean => {
-      const c = current()
-      if (!engine.active || !c.enabled || c.intercept !== 'stream') return false
-      return bypassedProvider() === undefined && !sessions.isOff(currentSession())
-    }
+    const delegated = (): boolean => owner() === 'stream' && bypassedProvider() === undefined && !sessions.isOff(currentSession())
     gateway = installGateway(engine, {
       excludeHosts: cfg.excludeHosts,
       skip,
@@ -288,7 +297,8 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
       egress: {
         snapshot: () => {
           const c = current()
-          return { active: engine.active && c.enabled, hosts: c.egressHosts, maxBytes: c.egressMaxBytes, nonJson: c.egressNonJson }
+          // the egress path has no layer: it is on whenever masking is
+          return { active: owner() !== 'off', hosts: c.egressHosts, maxBytes: c.egressMaxBytes, nonJson: c.egressNonJson }
         },
       },
       logger: ctx.logger,
@@ -321,7 +331,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   }
   const face: PrivacyFace = {
     get active() {
-      return engine.active && current().enabled
+      return owner() !== 'off'
     },
     set active(on: boolean) {
       engine.active = on
@@ -397,7 +407,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
         // Warned or blocked values may never enter the table; their request's audit snapshot is authoritative.
         const shownSession = session ? sessionLabel(session, recent) : undefined
         return {
-          active: engine.active && c.enabled,
+          active: owner() !== 'off',
           intercept: c.intercept,
           secrets: c.secrets,
           personal: c.personal,
@@ -405,10 +415,11 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
           values: engine.values,
           ...(shownSession !== undefined ? { session: shownSession } : {}),
           stats: records.stats(session),
-          recent,
-          vendorView: c.vendorView && c.intercept === 'dispatcher',
+          // a row written before a rule learned a value is projected again here (docs/adr/0008)
+          recent: recent.map((row) => engine.detail(row)),
+          vendorView: viewsEnabled(c),
           restoreLog: c.restoreLog,
-          views: c.vendorView && c.intercept === 'dispatcher' ? views.keys() : [],
+          views: viewsEnabled(c) ? views.keys() : [],
           // read now: the detail page's switch changes it without remounting the plugin
           showPanel: liveBool(config.showPanel, c.showPanel),
           excludeProviders: excludedProviders(),
@@ -469,7 +480,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
         // read now: vendorView turned off on the configuration page serves no body from then on,
         // and drops the ones kept, without waiting for the next request to apply the change
         const c = current()
-        if (!c.vendorView || c.intercept !== 'dispatcher') {
+        if (!viewsEnabled(c)) {
           views.clear()
           return null
         }
@@ -542,7 +553,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     llm: () => llm,
     excluded: excludedProviders,
     sessionOff: (session) => sessions.isOff(session),
-    enabled: () => engine.active && current().enabled,
+    enabled: () => owner() !== 'off',
     announce: announceExcluded,
     logger: ctx.logger,
   })
