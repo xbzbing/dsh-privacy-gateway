@@ -16,8 +16,8 @@ Read the [capability boundaries](#capability-boundaries) first: the plugin does 
 # Stable (npm)
 dsh plugin --profile web add dsh-privacy-gateway@latest
 
-# The same version as a GitHub Release asset (prereleases get one too)
-dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/releases/download/v0.7.1/dsh-privacy-gateway-0.7.1.tgz
+# A specific version as a GitHub Release asset (replace <latest> with the version; prereleases get one too)
+dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/releases/download/v<latest>/dsh-privacy-gateway-<latest>.tgz
 ```
 
 The first install in the default web profile works without a restart. Use the plugin page's update feature for an installed plugin; when replacing it manually, disable and remove the old version, then install and enable the new one.
