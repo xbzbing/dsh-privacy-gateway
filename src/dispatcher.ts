@@ -43,7 +43,7 @@ function quiet(logger: GatewayLogger): GatewayLogger {
 }
 
 export interface MaskingDispatcherOptions {
-  /** Lower-case `host` or `host:port` entries never rewritten. */
+  /** Canonical `host` or `host:port` entries never rewritten (see `normalizeEgressHost`). */
   excludeHosts?: readonly string[]
   /** True for a request that goes on as it is, whatever it holds: one a provider in excludeProviders sends (docs/adr/0018). */
   skip?: () => boolean
@@ -334,7 +334,19 @@ class RestoringHandler implements Handler {
       this.#chunks.push(chunk)
       return
     }
-    const out = this.#mode === 'lines' ? this.#pushLines(chunk) : (this.#stream?.push(chunk) ?? '')
+    // A restorer that throws on one event is handled as the other two modes
+    // handle it: the reply goes on with its placeholders, and the error names
+    // nothing from the body (docs/adr/0008).
+    let out = ''
+    if (this.#mode === 'lines') out = this.#pushLines(chunk)
+    else {
+      try {
+        out = this.#stream?.push(chunk) ?? ''
+      } catch (err) {
+        this.#logger?.warn(`dsh-privacy-gateway: a reply event could not be restored (${errorName(err)}); it goes on with its placeholders`)
+        out = chunk.toString('utf8')
+      }
+    }
     this.#send(out)
   }
 
@@ -405,7 +417,13 @@ class RestoringHandler implements Handler {
   #end(): void {
     if (this.#done || this.#ending) return
     if (this.#mode === 'stream') {
-      this.#send(this.#stream?.end() ?? '')
+      try {
+        this.#send(this.#stream?.end() ?? '')
+      } catch (err) {
+        // the tail is lost, the reply is not: an event that cannot be put back is
+        // left as it came rather than costing the whole reply (docs/adr/0008)
+        this.#logger?.warn(`dsh-privacy-gateway: the end of a reply could not be restored (${errorName(err)}); it goes on with its placeholders`)
+      }
     } else if (this.#mode === 'lines') {
       this.#send(this.#pushLines(undefined))
     } else if (this.#mode === 'whole') {
@@ -1062,12 +1080,15 @@ export interface InstalledGateway {
  * `check` and put downstream, so the user's proxy policy still applies.
  */
 export function installGateway(engine: RedactionEngine, options: GatewayInstallOptions = {}): InstalledGateway {
+  // The installer logs on the same rule as the gateway it installs: a log line
+  // is never worth a request, and here the throw would land in a timer.
+  const logger = options.logger === undefined ? undefined : quiet(options.logger)
   let downstream = unwrapDisposed(getGlobalDispatcher())
   if (isClosed(downstream)) {
     // A closed layer serves nothing, and the one a reload hands back is exactly
     // that: building the new gateway on it would keep every request failing
     // instead of restoring service (docs/adr/0012).
-    options.logger?.warn('dsh-privacy-gateway: the global dispatcher was closed; installing on a fresh dispatcher instead')
+    logger?.warn('dsh-privacy-gateway: the global dispatcher was closed; installing on a fresh dispatcher instead')
     downstream = freshDispatcher()
   }
   const gateway = new MaskingDispatcher(downstream, engine, options)
@@ -1091,7 +1112,7 @@ export function installGateway(engine: RedactionEngine, options: GatewayInstallO
       gateway.adopt(unwrapDisposed(legacyNow as Dispatcher))
     }
     put()
-    options.logger?.warn('dsh-privacy-gateway: another dispatcher replaced the gateway; chained it downstream and reinstalled')
+    logger?.warn('dsh-privacy-gateway: another dispatcher replaced the gateway; chained it downstream and reinstalled')
     return true
   }
 

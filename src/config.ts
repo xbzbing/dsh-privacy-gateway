@@ -337,7 +337,10 @@ export function resolveConfig(config: PrivacyGatewayConfig = {}): ResolvedConfig
     cookieKeep: strings(c.cookieKeep, defaults.cookieKeep),
     protectEnvBlock: bool(c.protectEnvBlock, defaults.protectEnvBlock),
     protectTools: bool(c.protectTools, defaults.protectTools),
-    excludeHosts: strings(c.excludeHosts).map((h) => h.toLowerCase()),
+    // the same reading of a host the request target goes through (docs/adr/0018): a
+    // pasted `https://example.com:443/` is the entry `example.com`, and a port the
+    // scheme decides is not part of the name (docs/adr/0042)
+    excludeHosts: [...new Set(strings(c.excludeHosts).map(normalizeEgressHost).filter((h) => h !== ''))],
     excludeProviders: strings(c.excludeProviders),
     maxValues: int(c.maxValues, 100, defaults.maxValues),
     record: bool(c.record, defaults.record),

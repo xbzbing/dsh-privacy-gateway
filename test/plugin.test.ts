@@ -77,7 +77,9 @@ test('Config defaults and round-trips through toJSON', () => {
 test('resolveConfig clamps what the schema cannot', () => {
   assert.equal(resolveConfig({ maxValues: 3 }).maxValues, defaults.maxValues)
   assert.equal(resolveConfig({ maxValues: 1234.9 }).maxValues, 1234)
-  assert.deepEqual(resolveConfig({ excludeHosts: [' API.Example.com:443 ', ''] }).excludeHosts, ['api.example.com:443'])
+  // the same canonical host a request target is read as: a pasted URL, a port the
+  // scheme decides and a duplicate are one entry (docs/adr/0018, 0042)
+  assert.deepEqual(resolveConfig({ excludeHosts: [' API.Example.com:443 ', 'https://api.example.com/', 'api.example.com', ''] }).excludeHosts, ['api.example.com'])
 })
 
 test('apply installs the gateway and its disposal puts the previous dispatcher back', () => {

@@ -815,3 +815,17 @@ test('a record of this half says which half masked it, and the sums count it (do
   assert.equal(record?.host, 'openai', 'and keeps the provider route where a host would go')
   assert.equal(engine.records.recent().filter((r) => r.layer === 'stream').length, 1)
 })
+
+test('a shape this half cannot read is refused in every array it walks, not passed through', () => {
+  const engine = new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, personal: true }))
+  const base = { provider: 'openai', model: 'm', messages: [{ role: 'user', content: `key ${KEY}` }] }
+  const refused = [
+    { ...base, messages: [{ role: 'user', content: [null] }] },
+    { ...base, messages: [null] },
+    { ...base, tools: [{ name: 't', description: 'd' }, null] },
+    { ...base, stop: 'END' },
+  ]
+  for (const options of refused) {
+    assert.throws(() => maskStructuredRequest(engine, options as never, 'openai', undefined, 'chat'), UnhandledShape, JSON.stringify(options))
+  }
+})
