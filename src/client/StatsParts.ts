@@ -16,11 +16,12 @@ import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createElement as h, Fragment, useEffect, useId, useState } from 'react'
 import type { ReactNode } from 'react'
 
+import type { OutboundSnapshot } from '../outbound.ts'
 import type { MaskRecord, Totals } from '../records.ts'
 import type { QuerySummary } from '../query.ts'
 import type { Key, T } from './locales.ts'
 import { failureText, fetchRecord, resetData, setSessionMasking, type ClientCtx } from './rpc.ts'
-import { bars, elsewhereText, filterValues, finderHintKey, hintOf, kindHintKey, namesOf, placeKey, placeLabel, quiet, stepLabel, stepOf, timeLabel, took, type WarningKey } from './view.ts'
+import { bars, bytesText, elsewhereText, filterValues, finderHintKey, hintOf, kindHintKey, namesOf, placeKey, placeLabel, quiet, stepLabel, stepOf, timeLabel, took, type WarningKey } from './view.ts'
 import { VendorView } from './VendorView.ts'
 
 /** The signals worth a line of their own, one tinted line each with a warning icon. */
@@ -40,6 +41,8 @@ interface Kpi {
   value: string
   sub?: string
   tone?: 'warn' | 'error'
+  /** What the number counts, on hover: a figure the card cannot explain in a label keeps its meaning here. */
+  hint?: string
 }
 
 /**
@@ -75,6 +78,40 @@ export function Kpis(props: { totals: Totals; t: T; restoreLog?: boolean }): Rea
         h('span', { className: 'pgw-kpi__label' }, k.label),
         h('span', { className: 'pgw-kpi__value' }, k.value),
         k.sub ? h('span', { className: 'pgw-kpi__sub' }, k.sub) : null,
+      ),
+    ),
+  )
+}
+
+/**
+ * What left this process, as three numbers under the masking sums
+ * (docs/adr/0043): how many requests came through, how many bytes they declared, and
+ * how many destinations they reached, those past the list's limit included.
+ * Numbers only — the list itself is one tab further down, and this row has to
+ * stay readable in a card that is usually in the background.
+ */
+export function OutboundKpis(props: { t: T; snapshot: OutboundSnapshot }): ReactNode {
+  const { t, snapshot } = props
+  const n = (v: number): string => v.toLocaleString()
+  // The totals name every request, those past the list's limit included: a
+  // figure that only summed the rows drawn below would be a lower bound
+  // pretending to be a count (docs/adr/0043).
+  const bytes = snapshot.hosts.reduce((sum, row) => sum + (Number.isFinite(row.bytes) ? row.bytes : 0), 0) + snapshot.dropped.bytes
+  const tiles: Kpi[] = [
+    { label: t('outbound.kpi.requests'), value: n(snapshot.requests), hint: t('outbound.requestsHint') },
+    { label: t('outbound.kpi.traffic'), value: bytesText(bytes), hint: t('outbound.bytesHint') },
+    // past the name cap this total is a floor: the tile says which it is
+    { label: t('outbound.kpi.hosts'), value: n(snapshot.hosts.length + snapshot.dropped.hosts), hint: snapshot.dropped.capped ? t('outbound.hostsHintCapped') : t('outbound.hostsHint') },
+  ]
+  return h(
+    'div',
+    { className: 'pgw-kpis pgw-kpis--outbound' },
+    tiles.map((k) =>
+      h(
+        'div',
+        { key: k.label, className: 'pgw-kpi', title: k.hint },
+        h('span', { className: 'pgw-kpi__label' }, k.label),
+        h('span', { className: 'pgw-kpi__value' }, k.value),
       ),
     ),
   )
@@ -207,6 +244,8 @@ export interface RecordLine {
   what?: string
   host: string
   from: string
+  /** The half that masked it, so a line from before a switch is not read as the other's (docs/adr/0040). */
+  layer?: 'dispatcher' | 'stream'
   n: number
   restored: number
   unmapped: number
@@ -226,6 +265,7 @@ export function lineOfRecord(r: MaskRecord): RecordLine {
     what: r.what,
     host: r.host,
     from: [r.workspace, r.title ?? r.session].filter((x): x is string => typeof x === 'string' && x !== '').join(' · '),
+    ...(r.layer !== undefined ? { layer: r.layer } : {}),
     n: r.n,
     restored: r.restored,
     unmapped: r.unmapped,
@@ -245,6 +285,7 @@ export function lineOfSummary(s: QuerySummary): RecordLine {
     ...(s.model === undefined ? {} : { model: s.model }),
     host: s.host,
     from: s.from,
+    ...(s.layer !== undefined ? { layer: s.layer } : {}),
     n: s.n,
     restored: s.restored,
     unmapped: s.unmapped,
@@ -273,6 +314,11 @@ function whatWords(t: T, what: string | undefined): string {
   }
 }
 
+/** The layer a line was masked by, in the card's words. */
+function layerWords(layer: 'dispatcher' | 'stream', t: T): string {
+  return layer === 'stream' ? t('layer.stream') : t('layer.dispatcher')
+}
+
 /** The row's name, read column by column with its head, as the visual heads above it say them. */
 function rowName(line: RecordLine, t: T): string {
   const at = stepOf(line)
@@ -281,6 +327,7 @@ function rowName(line: RecordLine, t: T): string {
     [t('recent.col.time'), timeLabel(line.time)],
     [t('recent.col.step'), at ? t('recent.stepAt', at) : ''],
     [t('recent.col.where'), [line.model ?? whatWords(t, line.what), line.host].filter(Boolean).join(' · ')],
+    [t('recent.col.layer'), line.layer !== undefined ? layerWords(line.layer, t) : ''],
     [t('recent.col.from'), line.from],
     [t('recent.col.places'), placesWords],
     [t('recent.col.restored'), line.unmapped > 0 ? `${line.restored.toLocaleString()} (+${line.unmapped})` : line.restored.toLocaleString()],
@@ -306,7 +353,12 @@ function rowCells(line: RecordLine, t: T): ReactNode[] {
     h(
       'span',
       { key: 'where', className: 'pgw-rec__where', title: [line.model, line.host].filter(Boolean).join(' · ') },
-      h('span', { className: 'pgw-rec__model' }, line.model ?? whatWords(t, line.what)),
+      h(
+        'span',
+        { className: 'pgw-rec__model' },
+        line.model ?? whatWords(t, line.what),
+        line.layer === undefined ? null : h('span', { className: 'pgw-rec__layer' }, ` · ${layerWords(line.layer, t)}`),
+      ),
       h('span', { className: 'pgw-rec__host' }, line.host),
     ),
     h('span', { key: 'from', className: 'pgw-rec__from', title: line.from }, line.from),

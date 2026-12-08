@@ -805,3 +805,13 @@ test('stream half warns without leaking the array into records', () => {
   assert.ok(record?.values.some((v) => v.action === 'warn'))
   assert.ok(!JSON.stringify(engine.records.recent(5)).includes(JSON.stringify(keypair)), 'the record keeps a context slice, never the value')
 })
+
+test('a record of this half says which half masked it, and the sums count it (docs/adr/0040)', () => {
+  const { engine } = setup()
+  const { outcome } = masked(engine)
+  outcome.finish()
+  const [record] = engine.records.recent()
+  assert.equal(record?.layer, 'stream', 'a record written here is never read as the dispatcher half’s')
+  assert.equal(record?.host, 'openai', 'and keeps the provider route where a host would go')
+  assert.equal(engine.records.recent().filter((r) => r.layer === 'stream').length, 1)
+})

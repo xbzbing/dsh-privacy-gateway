@@ -28,7 +28,8 @@ The first install in the default web profile works without a restart. Use the pl
 - **Two working modes**: `dispatcher` (default) handles final JSON model requests; `llm/stream` handles supported text fields before serialization, independently of the transport or body format used afterwards.
 - **Optional reply restoration**: placeholders reach the agent and session log unchanged by default. With `restoreLog` on, mapped values are restored before tool execution and logging, and both may receive real values.
 - **One-way egress masking**: per-host masking for storage or memory services (for example OpenViking) so content is replaced with non-restorable egress markers before it leaves this machine; MCP child processes and separate processes are not covered.
-- **Records and statistics**: inspect replacement locations, types and anomalies without storing the complete originals of masked values. A statistics card appears on the plugin detail page, with an optional session Privacy tab.
+- **Records and statistics**: inspect replacement locations, types and anomalies without storing the complete originals of masked values. A statistics card appears on the plugin detail page, with an optional session Privacy tab. A new record names the layer that handled it (`dispatcher` or `llm/stream`), so records from before and after a switch are never mixed up; a record written before the field existed shows no layer.
+- **Outbound inventory**: counts the requests that pass through the global dispatcher during the current run, those never sent included, per destination, with declared volume and handling (masked path / egress masked / handed to the stream layer / passed through / not sent); a session's Privacy tab shows that session's own share. Observation only, never blocking; query strings and request content are not kept, and a restart starts it over.
 
 ## Working mode
 

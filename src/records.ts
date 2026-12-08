@@ -100,6 +100,8 @@ export interface MaskRecord {
   model?: string
   /** The session the call belonged to (its id), when it is known. */
   session?: string
+  /** The half that masked it (docs/adr/0040); absent on a record written before the field existed. */
+  layer?: 'dispatcher' | 'stream'
   /** That session's title as it was when the request went. */
   title?: string
   /** The workspace that session belongs to, by name. */
@@ -407,6 +409,7 @@ export function decodeRecord(line: string): LoadedRecord | undefined {
     for (const k of counts) if (r[k] !== undefined) out[k] = r[k] as number
     if (omitted > 0) out.valuesOmitted = omitted
     stringsInto(out, r, ['model', 'session', 'title', 'workspace'])
+    if (r.layer === 'dispatcher' || r.layer === 'stream') out.layer = r.layer
     for (const k of ['relay', 'blocked', 'failed'] as const) if (r[k] === true) out[k] = true
     if (Array.isArray(r.exfilHosts)) out.exfilHosts = r.exfilHosts.filter((h): h is string => typeof h === 'string')
     const detection = detectionOf(r.detection)

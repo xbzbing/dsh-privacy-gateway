@@ -7,7 +7,7 @@ import { RequestBlocked, type RequestInfo, type StructuredExchange, type Structu
 import { placeOf, type Hit, type Place } from './redact/mask.ts'
 import { hasPlaceholder } from './redact/placeholder.ts'
 import { mergeTally, newTally, type Restorer, type Tally } from './redact/restore.ts'
-import { isExcluded } from './providers.ts'
+import { excludedAnnouncer, isExcluded } from './providers.ts'
 
 export interface WireRequest {
   provider?: unknown
@@ -109,7 +109,7 @@ function infoOf(route: string, session: string | undefined): RequestInfo {
   // A structured call has no endpoint yet: an adapter picks the host after this
   // half has run, so the record keeps the provider route where a host would go
   // (docs/adr/0040).
-  return { host: route, path: 'llm/stream', ...(session ? { session } : {}) }
+  return { host: route, path: 'llm/stream', layer: 'stream', ...(session ? { session } : {}) }
 }
 
 function hostMessage(message: { role?: unknown }): boolean {
@@ -544,6 +544,8 @@ export interface StreamGatewayOptions {
   excluded(): readonly string[]
   sessionOff(session: string | undefined): boolean
   enabled(): boolean
+  /** Whether this is the call that should say `provider` goes out unmasked; its own set when absent (docs/adr/0018). */
+  announce?(provider: string): boolean
   logger: { info(...args: unknown[]): void; warn(...args: unknown[]): void }
 }
 
@@ -575,7 +577,7 @@ function thrown(err: unknown): AsyncIterable<WireChunk> {
 
 /** The structured listener; all bypasses are explicit and re-entry is marked. */
 export function makeStreamListener(o: StreamGatewayOptions): WireListener {
-  const warnedProviders = new Set<string>()
+  const announce = o.announce ?? excludedAnnouncer()
   let warnedStop = false
   return (options, next) => {
     if (isMaskedRequest(options)) return next()
@@ -583,12 +585,7 @@ export function makeStreamListener(o: StreamGatewayOptions): WireListener {
     const provider = providerOf(options)
     if (!o.enabled() || o.sessionOff(session)) return next()
     if (isExcluded(provider, o.excluded())) {
-      const id = provider.toLowerCase()
-      if (!warnedProviders.has(id)) {
-        if (warnedProviders.size >= 32) warnedProviders.clear()
-        warnedProviders.add(id)
-        o.logger.warn(`dsh-privacy-gateway: requests of provider ${JSON.stringify(provider)} go out unmasked (excludeProviders); this is said once for that provider`)
-      }
+      if (announce(provider)) o.logger.warn(`dsh-privacy-gateway: requests of provider ${JSON.stringify(provider)} go out unmasked (excludeProviders); this is said once for that provider`)
       return next()
     }
     const llm = o.llm()

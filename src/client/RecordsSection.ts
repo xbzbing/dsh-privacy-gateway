@@ -42,7 +42,8 @@ const EVENTS = [
 
 /** The page sizes the list offers, and the one it starts at (docs/adr/0039). */
 const SIZES = [10, 20, 50] as const
-const SIZE = 20
+/** Rows a page shows until the reader picks another size: the smallest offered, so the table fits one screen. */
+const SIZE = 10
 
 /** The first day of the range, as the day files are named. */
 function firstDay(range: Range): string {

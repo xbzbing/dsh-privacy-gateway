@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import type { Context } from '@deepseek-ai/cordis'
 
 import type { MaskRecord, Stats } from './records.ts'
+import type { OutboundSnapshot } from './outbound.ts'
 import { MAX_LIMIT, type QueryEvent, type QueryMode, type QueryReply } from './query.ts'
 
 /**
@@ -104,6 +105,12 @@ export interface Overview {
   }
   /** The zone the card names its days in. */
   timeZone?: string
+  /**
+   * What this process has sent, per destination (docs/adr/0043). Counted here
+   * rather than read from the records: those only hold what masking touched,
+   * and the list is meant to show what went out unmasked too.
+   */
+  outbound?: OutboundSnapshot
 }
 
 /** One history query, as the card asks it (docs/adr/0039). */

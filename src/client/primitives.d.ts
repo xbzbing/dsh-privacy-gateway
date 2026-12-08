@@ -91,6 +91,22 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
     onChange(next: V): void
     className?: string
   }): JSX.Element
+  /** One tab of the shell's tab list: its label, the button's id and the id of the panel it names. */
+  export interface SegmentedTab<V extends string = string> {
+    value: V
+    label: ReactNode
+    id: string
+    panelId: string
+  }
+  /** The shell's tab list, without its panels: the caller owns what each tab shows. */
+  export function SegmentedTabs<V extends string>(props: {
+    items: readonly [SegmentedTab<V>, ...SegmentedTab<V>[]]
+    value: V
+    onChange(next: V): void
+    label: string
+    className?: string
+    size?: 'sm' | 'md'
+  }): JSX.Element
   /** The shell's confirmation for a risky step: an acknowledgement box gates the confirm button. */
   export function RiskConfirmation(props: {
     open: boolean

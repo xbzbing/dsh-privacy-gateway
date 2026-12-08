@@ -65,6 +65,8 @@ export interface QuerySummary {
   model?: string
   host: string
   from: string
+  /** The half that masked it (docs/adr/0040). */
+  layer?: 'dispatcher' | 'stream'
   n: number
   restored: number
   unmapped: number
@@ -271,6 +273,7 @@ function summaryOf(row: LoadedRecord, ref: string): QuerySummary {
     ...(row.model !== undefined ? { model: row.model } : {}),
     host: row.host,
     from: fromOf(row),
+    ...(row.layer !== undefined ? { layer: row.layer } : {}),
     n: row.n,
     restored: row.restored,
     unmapped: row.unmapped,
