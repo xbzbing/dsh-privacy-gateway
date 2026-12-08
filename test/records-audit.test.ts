@@ -4,6 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { randomBytes } from 'node:crypto'
+
+import { defaults, resolveConfig } from '../src/config.ts'
+import { PrivacyEngine } from '../src/engine.ts'
 import { dayOf, MAX_RECORD_PLACES, MAX_RECORD_VALUES, RecordStore } from '../src/records.ts'
 
 const NOW = new Date(2026, 9, 31, 12)
@@ -210,4 +214,21 @@ test('the allocator never repeats or emits unsafe keys at the integer endpoint',
     await s.close()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a value learned after a row was written is hidden on every read path, not only in the detail', () => {
+  // The row keeps a context the rule did not name when it was written; the word
+  // is added to the configuration afterwards. Reading it back must project it
+  // again, or the card shows what the record was written to hide (docs/adr/0008).
+  const engine = new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, personal: true }))
+  const later = 'ZuluPrivateCodename'
+  engine.maskRequest(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `mail rina.k@kowalczyk.pl about ${later}` }] }), { host: 'api.example.com', path: '/v1/chat/completions' })?.finish()
+  const written = engine.records.recent(1)[0]
+  assert.ok(written)
+  assert.ok(JSON.stringify(written).includes(later), 'the row as written did not name the word')
+  engine.reconfigure(resolveConfig({ ...defaults, personal: true, words: [later] }))
+  // the list the card reads is the projected row, and the same row object stays safe once projected
+  const shown = engine.records.recent(1).map((row) => engine.detail(row))
+  assert.ok(!JSON.stringify(shown).includes(later), 'the overview list projects the row again')
+  assert.equal(engine.records.recent(1).map((row) => engine.detail(row))[0], shown[0], 'a row under the same value set is served as it is')
 })

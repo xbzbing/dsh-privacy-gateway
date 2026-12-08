@@ -143,6 +143,13 @@ export interface QueryOptions {
   maxLive?: number
   /** Whether the reply path is on for this run (config restoreLog). */
   detectionOn?: () => boolean
+  /**
+   * The audit projection of one string (docs/adr/0008): the list a page shows
+   * is read again under the rules in force now, so a value learned after the row
+   * was written is still hidden. Applied to the page's own rows, never to the
+   * candidate the scan keeps, which is not shown.
+   */
+  project?: (text: string) => string | undefined
   /** The clock, for the tests. */
   now?: () => Date
   /** The zone the page names, as the host's own name for it. */
@@ -332,7 +339,7 @@ async function* lines(file: string, from: number, active: () => boolean): AsyncG
  * cursor keeps its meaning while a scan goes on.
  */
 export class QueryEngine {
-  readonly #o: Required<Omit<QueryOptions, 'detectionOn'>> & Pick<QueryOptions, 'detectionOn'>
+  readonly #o: Required<Omit<QueryOptions, 'detectionOn' | 'project'>> & Pick<QueryOptions, 'detectionOn' | 'project'>
   readonly #builds = new Map<string, Build>()
   readonly #snapshots = new Map<string, Snapshot>()
   /**
@@ -357,6 +364,7 @@ export class QueryEngine {
       ttlMs: atLeastOne(options.ttlMs, DEFAULT_TTL_MS),
       maxLive: atLeastOne(options.maxLive, DEFAULT_MAX_LIVE),
       detectionOn: options.detectionOn,
+      project: options.project,
       now: options.now ?? (() => new Date()),
       timeZone: options.timeZone ?? 'Asia/Shanghai',
     }
@@ -698,12 +706,29 @@ export class QueryEngine {
     // a snapshot the cap has already dropped still answers with the rows the
     // build held, cut to the size asked for rather than handed out whole
     const rows = this.#snapshots.get(id)?.rows ?? page.items
-    const items = rows.slice(0, limit)
+    const items = this.#shown(rows.slice(0, limit))
     return {
       ...page,
       items,
       ...(rows.length > items.length ? { nextCursor: this.#cursor(id, items.length) } : {}),
     }
+  }
+
+  /**
+   * The rows of one page as the card may show them (docs/adr/0008): the model,
+   * host and origin a row kept are projected again under the rules in force
+   * now, so a value learned after the row was written is still hidden. A
+   * projection that fails leaves a field it must have empty rather than raw.
+   */
+  #shown(rows: readonly QuerySummary[]): QuerySummary[] {
+    const project = this.#o.project
+    if (project === undefined) return [...rows]
+    return rows.map((row) => ({
+      ...row,
+      ...(row.model !== undefined ? { model: project(row.model) ?? '' } : {}),
+      host: project(row.host) ?? '',
+      from: project(row.from) ?? '',
+    }))
   }
 
   #cursor(id: string, index: number): string {
@@ -740,7 +765,7 @@ export class QueryEngine {
     // or a page they have not opened yet would expire under them (docs/adr/0039).
     snap.expiresAt = new Date(this.#o.now().getTime() + this.#o.ttlMs).toISOString()
     const limit = mode.limit ?? snap.limit
-    const items = snap.rows.slice(index, index + limit)
+    const items = this.#shown(snap.rows.slice(index, index + limit))
     const page: QueryPage = {
       snapshotId: snap.id,
       items,

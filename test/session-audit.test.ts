@@ -84,7 +84,12 @@ test('new rules clean an existing safe session label before it is used in a new 
     const overview = source.overview(10, session)
     assert.ok(overview.session && !overview.session.includes(word))
     assert.equal(overview.recent.length, 1, 'raw lookup remains independent of the displayed label')
-    assert.equal(overview.recent[0]?.session, session, 'historical request records are not rewritten by a label read')
+    // The row is projected again on the way out (docs/adr/0008), so the copy the
+    // card reads names no value a rule learned later; the stored row keeps the
+    // identifier it was written with, which is why the lookup above still found it.
+    const shownSession = overview.recent[0]?.session
+    assert.ok(shownSession !== undefined && !shownSession.includes(word), 'the list is projected under the rules in force now')
+    assert.equal(source.overview(10, session).recent.length, 1, 'the stored row is not rewritten by a read')
   } finally {
     for (const dispose of disposers) await dispose()
     server.closeAllConnections()

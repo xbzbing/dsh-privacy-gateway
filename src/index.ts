@@ -178,6 +178,9 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   const queries = new QueryEngine({
     store: records,
     detectionOn: () => current().restoreLog,
+    // the same audit boundary as the record's own fields: a page shows a row
+    // under the rules in force now, not the ones it was written under
+    project: (text) => engine.auditText(text),
   })
   // sessions the user turned masking off for, from the session's Privacy tab (docs/adr/0023)
   const sessions = new SessionSwitches({ file: join(home, 'sessions.json'), logger: ctx.logger })
@@ -405,7 +408,8 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
           values: engine.values,
           ...(shownSession !== undefined ? { session: shownSession } : {}),
           stats: records.stats(session),
-          recent,
+          // a row written before a rule learned a value is projected again here (docs/adr/0008)
+          recent: recent.map((row) => engine.detail(row)),
           vendorView: c.vendorView && c.intercept === 'dispatcher',
           restoreLog: c.restoreLog,
           views: c.vendorView && c.intercept === 'dispatcher' ? views.keys() : [],
