@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { bestEffort, reportBestEffortTo } from './besteffort.ts'
 import { langOf, runPrivacyCommand, type PrivacyFace } from './command.ts'
-import { liveBool, liveMark, liveStrings, resolveConfig, type Intercept, type PrivacyGatewayConfig, type ResolvedConfig } from './config.ts'
+import { liveBool, liveMark, liveStrings, resolveConfig, viewsEnabled, type Intercept, type PrivacyGatewayConfig, type ResolvedConfig } from './config.ts'
 import { installGateway } from './dispatcher.ts'
 import { PrivacyEngine } from './engine.ts'
 import { OutboundTracker } from './outbound.ts'
@@ -89,12 +90,10 @@ export interface CommandsService {
 
 /** The user's locale preference, through dsh-settings; English when it cannot be read. */
 function localeOf(ctx: PluginContext): unknown {
-  try {
+  return bestEffort('the locale preference', () => {
     const settings = ctx.get?.('settings') as { describe?(o: { redactSecrets: boolean }): Array<{ ns: string; value?: Record<string, unknown> }> } | undefined
     return settings?.describe?.({ redactSecrets: true }).find((e) => e.ns === 'locale')?.value?.preference
-  } catch {
-    return undefined
-  }
+  }, undefined)
 }
 
 const COMMAND_TEXT = {
@@ -149,6 +148,8 @@ export { Config } from './config.ts'
 export type { ChainOptions, LayerInfo, LayerRole, MaskingDispatcher } from './dispatcher.ts'
 
 export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): void {
+  // a best-effort read that fails says so once, in the log the maintainer reads
+  reportBestEffortTo(ctx.logger)
   let cfg = resolveConfig(config)
   // enabled is volatile (docs/adr/0021): off, the gateway stays installed and lets every request by
   if (!cfg.enabled) ctx.logger.info('dsh-privacy-gateway: disabled by config')
@@ -194,14 +195,10 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   // A title is written by another model call, whose reply has had the values put back: a name goes
   // into the record with every value the masker knows or finds as its placeholder, as a request
   // would have it, and a name that cannot be masked is not kept (docs/adr/0020).
-  const masked = (text: string): string | undefined => {
-    try {
-      const out = clipChars(engine.preview(text).text, NAME_CHARS)
-      return out === '' ? undefined : out
-    } catch {
-      return undefined
-    }
-  }
+  const masked = (text: string): string | undefined => bestEffort('a session label', () => {
+    const out = clipChars(engine.preview(text).text, NAME_CHARS)
+    return out === '' ? undefined : out
+  }, undefined)
   // a record says which workspace and session the call came from, by name (docs/adr/0020): read from the
   // live session and the workspace registry, both optional so the gateway runs without them
   const names = (session: string): { title?: string; workspace?: string } => {
@@ -409,9 +406,9 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
           stats: records.stats(session),
           // a row written before a rule learned a value is projected again here (docs/adr/0008)
           recent: recent.map((row) => engine.detail(row)),
-          vendorView: c.vendorView && c.intercept === 'dispatcher',
+          vendorView: viewsEnabled(c),
           restoreLog: c.restoreLog,
-          views: c.vendorView && c.intercept === 'dispatcher' ? views.keys() : [],
+          views: viewsEnabled(c) ? views.keys() : [],
           // read now: the detail page's switch changes it without remounting the plugin
           showPanel: liveBool(config.showPanel, c.showPanel),
           excludeProviders: excludedProviders(),
@@ -472,7 +469,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
         // read now: vendorView turned off on the configuration page serves no body from then on,
         // and drops the ones kept, without waiting for the next request to apply the change
         const c = current()
-        if (!c.vendorView || c.intercept !== 'dispatcher') {
+        if (!viewsEnabled(c)) {
           views.clear()
           return null
         }

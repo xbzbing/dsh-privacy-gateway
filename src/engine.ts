@@ -1,4 +1,4 @@
-import type { ResolvedConfig } from './config.ts'
+import { viewsEnabled, type ResolvedConfig } from './config.ts'
 import { valuesOf, whatOf, RecordStore, type DetectionActivity, type LoadedRecord, type MaskRecord } from './records.ts'
 import { ValueTable } from './redact/known.ts'
 import { Masker, PrivateArrayTypeError, type Hit, type MaskResult, type Place } from './redact/mask.ts'
@@ -209,7 +209,7 @@ export class PrivacyEngine implements RedactionEngine {
     this.#egressMasker = this.#egressMaskerFor(config)
     this.#egressAuditMasker = this.#egressAuditMaskerFor(config)
     this.#restorer = new Restorer(this.#table, config.toolGuard)
-    this.#keepViews = config.vendorView && config.intercept === 'dispatcher'
+    this.#keepViews = viewsEnabled(config)
     this.#restoreLog = config.restoreLog
     this.#protectEnvBlock = config.protectEnvBlock
     this.#protectTools = config.protectTools
@@ -292,7 +292,7 @@ export class PrivacyEngine implements RedactionEngine {
     this.#egressMasker = this.#egressMaskerFor(config)
     this.#egressAuditMasker = this.#egressAuditMaskerFor(config)
     this.#restorer = new Restorer(this.#table, config.toolGuard)
-    this.#keepViews = config.vendorView && config.intercept === 'dispatcher'
+    this.#keepViews = viewsEnabled(config)
     this.#restoreLog = config.restoreLog
     this.#protectEnvBlock = config.protectEnvBlock
     this.#protectTools = config.protectTools

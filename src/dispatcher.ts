@@ -15,12 +15,10 @@ import { BodyTooLarge, BufferedRequest, RequestController } from './transport/re
 import { connectTarget, isTunnel, requestInfo, targetHost } from './transport/target.ts'
 import { editHeaders, failRequest, headerValue } from './transport/wire.ts'
 
-// what the plugin and its callers have always imported from here, now that the
-// helpers live where both halves can reach them
-export { EGRESS_CODE, PrivacyGatewayError } from './errors.ts'
-export { errorName, type GatewayLogger } from './logger.ts'
+// what the tests mount and read from here; the helpers themselves live where both
+// halves can reach them, and the rest of the old pass-through is gone (nothing
+// imported it, and `package.json` exports only `.` and `./client`)
 export { decodeBody } from './transport/coding.ts'
-export { editHeaders } from './transport/wire.ts'
 export type { EgressOptions, EgressSnapshot } from './egress/intercept.ts'
 
 type Options = Dispatcher.DispatchOptions
