@@ -76,7 +76,7 @@ test('a session turned off goes out unmasked; another session stays masked', asy
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
     checkIntervalMs: 0,
-    skip: makeSkip({ enabled: () => true, sessionOff: (session) => switches.isOff(session) }),
+    skip: makeSkip({ owner: () => 'dispatcher', sessionOff: (session) => switches.isOff(session) }),
     logger: { warn: () => {} },
   })
   async function* adapter() {

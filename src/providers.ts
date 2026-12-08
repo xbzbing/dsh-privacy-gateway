@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
+import type { Intercept } from './config.ts'
+
 /**
  * Providers whose requests go on unmasked (config excludeProviders,
  * docs/adr/0018). The gateway sits on undici's global dispatcher and sees an
@@ -120,9 +122,33 @@ export function isExcluded(provider: unknown, excluded: readonly string[]): prov
   return excluded.some((e) => e.toLowerCase() === p)
 }
 
-export interface SkipSources {
+/**
+ * Which half masks a model request right now, or that nothing does (docs/adr/0040).
+ *
+ * One answer, read everywhere: `skip`, the outbound list's "the other half
+ * masked this", the egress path's master switch and `/privacy status` are the
+ * same question asked in four places, and they were written as opposite
+ * polarities of the same condition. A new bypass added to one of them and not
+ * the others is how a request goes out unmasked while every setting says it is
+ * masked (`provider: ''` was that bug once, docs/adr/0018).
+ */
+export type MaskingOwner = Intercept | 'off'
+
+export interface OwnerSources {
   /** Whether masking is on at all: config enabled and `/privacy` together. */
   enabled: () => boolean
+  /** The layer the configuration names (docs/adr/0040). */
+  intercept: () => Intercept
+}
+
+/** Read once per request, so a request cannot be judged by one layer and then the other. */
+export function maskingOwner(sources: OwnerSources): () => MaskingOwner {
+  return () => (sources.enabled() ? sources.intercept() : 'off')
+}
+
+export interface SkipSources {
+  /** Which half masks a model request now: the dispatcher lets by everything another half owns. */
+  owner: () => MaskingOwner
   /** Whether the user turned masking off for `session` (docs/adr/0023); never for an absent one. */
   sessionOff: (session: string | undefined) => boolean
 }
@@ -134,5 +160,5 @@ export interface SkipSources {
  * or session is never one of them.
  */
 export function makeSkip(sources: SkipSources): () => boolean {
-  return () => !sources.enabled() || bypassedProvider() !== undefined || sources.sessionOff(currentSession())
+  return () => sources.owner() !== 'dispatcher' || bypassedProvider() !== undefined || sources.sessionOff(currentSession())
 }

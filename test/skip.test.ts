@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { getGlobalDispatcher } from 'undici'
 
 import { apply, type PluginContext } from '../src/index.ts'
-import { makeSkip, routeStream } from '../src/providers.ts'
+import { makeSkip, routeStream, type MaskingOwner } from '../src/providers.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 
@@ -197,8 +197,8 @@ test('through the plugin’s own listener, a plugin’s WebSocket is let through
 })
 
 test('makeSkip skips only for masking off, an excluded provider’s stream, or a session turned off', async () => {
-  let enabled = true
-  const skip = makeSkip({ enabled: () => enabled, sessionOff: (s) => s === 'off' })
+  let owner: MaskingOwner = 'dispatcher'
+  const skip = makeSkip({ owner: () => owner, sessionOff: (s) => s === 'off' })
   const probe = (provider: unknown, excluded: string[], session?: string) => {
     async function* one() {
       yield skip()
@@ -214,6 +214,9 @@ test('makeSkip skips only for masking off, an excluded provider’s stream, or a
   assert.equal(await probe('openai', ['deepseek'], ''), false)
   assert.equal(await probe('deepseek', ['deepseek']), true)
   assert.equal(await probe('openai', [], 'off'), true)
-  enabled = false
+  // the stream half owns masking: this layer has nothing to mask even for a request nothing else names
+  owner = 'stream'
+  assert.equal(skip(), true)
+  owner = 'off'
   assert.equal(skip(), true)
 })

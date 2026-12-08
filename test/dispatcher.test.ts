@@ -859,7 +859,7 @@ test('a WebSocket is refused only inside a model call; an explicit bypass still 
     const warnings: unknown[][] = []
     let gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
       checkIntervalMs: 0,
-      skip: makeSkip({ enabled: () => true, sessionOff: (s) => s === 'sess-off' }),
+      skip: makeSkip({ owner: () => 'dispatcher', sessionOff: (s) => s === 'sess-off' }),
       logger: { warn: (...a: unknown[]) => warnings.push(a) },
     })
     // a WebSocket a plugin opens outside any model call (dsh-im-infoflow's inbound): let through, warned about once
@@ -891,7 +891,7 @@ test('a WebSocket is refused only inside a model call; an explicit bypass still 
     // masking off altogether opens it, in a call or not: the real skip, composed the host's way
     gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
       checkIntervalMs: 0,
-      skip: makeSkip({ enabled: () => false, sessionOff: () => false }),
+      skip: makeSkip({ owner: () => 'off', sessionOff: () => false }),
     })
     assert.equal(await openInCall('openai', []), 'open')
     assert.equal(upgrades, 5)
@@ -935,7 +935,7 @@ test('a tunnel a model call opens fails with the code the gateway promises', asy
   const before = getGlobalDispatcher()
   const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
     checkIntervalMs: 0,
-    skip: makeSkip({ enabled: () => true, sessionOff: () => false }),
+    skip: makeSkip({ owner: () => 'dispatcher', sessionOff: () => false }),
     logger: { warn: () => {} },
   })
   try {

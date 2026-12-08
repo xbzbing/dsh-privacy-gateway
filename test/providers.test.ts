@@ -9,7 +9,7 @@ import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 import { defaults, liveStrings, resolveConfig } from '../src/config.ts'
 import { installGateway } from '../src/dispatcher.ts'
 import { PrivacyEngine } from '../src/engine.ts'
-import { bypassedProvider, bypassing, currentSession, inModelCall, isExcluded, makeSkip, routeStream } from '../src/providers.ts'
+import { bypassedProvider, bypassing, currentSession, inModelCall, isExcluded, makeSkip, maskingOwner, routeStream } from '../src/providers.ts'
 import { excludeChoices, toggleExcluded } from '../src/client/providerChoice.ts'
 import { Config } from '../src/index.ts'
 
@@ -76,7 +76,7 @@ test('a request made inside an excluded provider goes out unmasked and its reply
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`
   const before = getGlobalDispatcher()
   // the reply comes back with its values: the log restore switch on (docs/adr/0003)
-  const gateway = installGateway(new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, restoreLog: true })), { checkIntervalMs: 0, skip: makeSkip({ enabled: () => true, sessionOff: () => false }), logger: { warn: () => {} } })
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, restoreLog: true })), { checkIntervalMs: 0, skip: makeSkip({ owner: () => 'dispatcher', sessionOff: () => false }), logger: { warn: () => {} } })
   const call = async () => {
     const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `key ${OPENAI}` }] }) })
     return ((await res.json()) as { choices: Array<{ message: { content: string } }> }).choices[0]?.message.content
@@ -232,4 +232,22 @@ test('the sums and the latest records can be narrowed to one session', async () 
   assert.equal(records.stats('sess-a').today.requests, 2)
   assert.equal(records.stats('sess-a').today.masked, 2)
   assert.equal(records.stats('sess-none').today.requests, 0)
+})
+
+test('one owner answer drives the skip, the outbound list and the egress switch', () => {
+  let enabled = true
+  let intercept: 'dispatcher' | 'stream' = 'dispatcher'
+  const owner = maskingOwner({ enabled: () => enabled, intercept: () => intercept })
+  const skip = makeSkip({ owner, sessionOff: () => false })
+  // the layer that owns masking lets its own requests through the other one
+  assert.equal(owner(), 'dispatcher')
+  assert.equal(skip(), false)
+  intercept = 'stream'
+  assert.equal(owner(), 'stream')
+  assert.equal(skip(), true)
+  // masking off owns nothing, whatever the layer says
+  enabled = false
+  intercept = 'dispatcher'
+  assert.equal(owner(), 'off')
+  assert.equal(skip(), true)
 })

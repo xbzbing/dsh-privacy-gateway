@@ -7,7 +7,7 @@ import { installGateway } from './dispatcher.ts'
 import { PrivacyEngine } from './engine.ts'
 import { OutboundTracker } from './outbound.ts'
 import { stateDir } from './paths.ts'
-import { bypassedProvider, currentSession, excludedAnnouncer, makeSkip, routeStream } from './providers.ts'
+import { bypassedProvider, currentSession, excludedAnnouncer, makeSkip, maskingOwner, routeStream } from './providers.ts'
 import { QueryEngine } from './query.ts'
 import { RecordStore } from './records.ts'
 import type { OverviewSource } from './remote.ts'
@@ -259,27 +259,25 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
    * it: a memory service must be masked in either layer (docs/adr/0042).
    */
   let streamWarned = false
+  /**
+   * The one answer to "which half masks a model request now, if any": `skip`,
+   * the outbound list, the egress master switch and what the card shows are all
+   * read from it, so they cannot disagree (docs/adr/0040, 0043).
+   */
+  const owner = maskingOwner({
+    enabled: () => engine.active && current().enabled,
+    intercept: () => current().intercept,
+  })
   const ensureGateway = (): ReturnType<typeof installGateway> => {
     if (gateway) return gateway
-    const skip = makeSkip({
-      enabled: () => {
-        const c = current()
-        return engine.active && c.enabled && c.intercept === 'dispatcher'
-      },
-      sessionOff: (session) => sessions.isOff(session),
-    })
+    const skip = makeSkip({ owner, sessionOff: (session) => sessions.isOff(session) })
     /**
-     * Whether the model path's masking is llm/stream's job right now: the layer
-     * is `stream`, masking is on, and neither the provider nor the session is
-     * one that turns it off. The outbound list reads this so a request the
-     * dispatcher lets by is not counted as one that left unmasked
-     * (docs/adr/0040, 0043).
+     * Whether the model path's masking is llm/stream's job right now: the
+     * stream half owns it, and neither the provider nor the session is one that
+     * turns it off. The outbound list reads this so a request the dispatcher
+     * lets by is not counted as one that left unmasked (docs/adr/0040, 0043).
      */
-    const delegated = (): boolean => {
-      const c = current()
-      if (!engine.active || !c.enabled || c.intercept !== 'stream') return false
-      return bypassedProvider() === undefined && !sessions.isOff(currentSession())
-    }
+    const delegated = (): boolean => owner() === 'stream' && bypassedProvider() === undefined && !sessions.isOff(currentSession())
     gateway = installGateway(engine, {
       excludeHosts: cfg.excludeHosts,
       skip,
@@ -291,7 +289,8 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
       egress: {
         snapshot: () => {
           const c = current()
-          return { active: engine.active && c.enabled, hosts: c.egressHosts, maxBytes: c.egressMaxBytes, nonJson: c.egressNonJson }
+          // the egress path has no layer: it is on whenever masking is
+          return { active: owner() !== 'off', hosts: c.egressHosts, maxBytes: c.egressMaxBytes, nonJson: c.egressNonJson }
         },
       },
       logger: ctx.logger,
@@ -324,7 +323,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   }
   const face: PrivacyFace = {
     get active() {
-      return engine.active && current().enabled
+      return owner() !== 'off'
     },
     set active(on: boolean) {
       engine.active = on
@@ -400,7 +399,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
         // Warned or blocked values may never enter the table; their request's audit snapshot is authoritative.
         const shownSession = session ? sessionLabel(session, recent) : undefined
         return {
-          active: engine.active && c.enabled,
+          active: owner() !== 'off',
           intercept: c.intercept,
           secrets: c.secrets,
           personal: c.personal,
@@ -546,7 +545,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     llm: () => llm,
     excluded: excludedProviders,
     sessionOff: (session) => sessions.isOff(session),
-    enabled: () => engine.active && current().enabled,
+    enabled: () => owner() !== 'off',
     announce: announceExcluded,
     logger: ctx.logger,
   })
