@@ -197,10 +197,6 @@ interface Build {
   /** Keys already met, newest first, so the first row read is the winner. */
   seen: Set<number>
   rows: Candidate[]
-  /** Rows that matched, and unknown placeholders among them. */
-  matched: number
-  unmapped: number
-  risk: number
   /** Why the scan stopped short, if it did. */
   stopped?: string
   /** Whether the last slice ended on its budget rather than on the file. */
@@ -474,9 +470,6 @@ export class QueryEngine {
       rest: '',
       seen: new Set(),
       rows: [],
-      matched: 0,
-      unmapped: 0,
-      risk: 0,
       done: files.length === 0,
       paused: false,
       stamps: new Map(),
@@ -492,9 +485,6 @@ export class QueryEngine {
       if (row.key !== undefined) build.seen.add(row.key)
       if (req.session !== undefined && row.session !== req.session) continue
       if (!matches(row, req.event)) continue
-      build.matched++
-      build.unmapped += row.unmapped
-      build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
       const ref = nextRef(build)
       build.rows.push({ day, offset: -1, print: '', ref, summary: summaryOf(row, ref), memory: row })
     }
@@ -622,14 +612,10 @@ export class QueryEngine {
     }
     if (build.req.session !== undefined && row.session !== build.req.session) return
     if (!matches(row, build.req.event)) return
-    build.matched++
-    build.unmapped += row.unmapped
-    build.risk += (row.exfil ?? 0) > 0 ? 1 : 0
     const ref = nextRef(build)
     build.rows.push({ day, offset, print: printOf(line), ref, summary: summaryOf(row, ref) })
     if (build.rows.length > this.#o.maxCandidates) {
       build.rows.pop()
-      build.matched--
       build.stopped = 'too-many-matches'
     }
   }
@@ -669,9 +655,13 @@ export class QueryEngine {
     const page: QueryPage = {
       snapshotId: id,
       items: rows.map((r) => r.summary),
+      // The three numbers describe the rows this snapshot holds, so they are
+      // read off those rows: an accumulator kept beside them drifts the moment a
+      // row is dropped (the candidate cap does exactly that), and a count that
+      // disagrees with the list it describes is worse than no count.
       matchedRequests: rows.length,
-      unmappedOccurrences: build.unmapped,
-      riskMatches: build.risk,
+      unmappedOccurrences: rows.reduce((n, r) => n + (r.summary.unmapped ?? 0), 0),
+      riskMatches: rows.reduce((n, r) => n + ((r.summary.exfil ?? 0) > 0 ? 1 : 0), 0),
       coverage: {
         storage,
         scan: reasons.length === 0 ? 'ready' : 'partial',

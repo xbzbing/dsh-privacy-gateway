@@ -610,3 +610,33 @@ test('a query that names no page size gets the list default of 20', async () => 
     await cleanup(dir)
   }
 })
+
+test('the counts a page reports are the rows it holds, even where the candidate cap drops one', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pgw-query-'))
+  try {
+    const s = store(dir, 10)
+    // three rows, the last one carrying an unknown placeholder and a tool call:
+    // the cap below keeps two, so a count kept beside the rows would report three
+    s.add(row())
+    s.add(row())
+    s.add(row({ unmapped: 3, exfil: 1, exfilHosts: ['evil.invalid'] }))
+    await s.flush()
+    const q = engine(s, { maxCandidates: 2 })
+    const stopped = await run(q, { mode: 'start', from: DAY, to: TO, event: 'all' })
+    assert.equal(stopped.status, 'paused')
+    assert.ok(stopped.status === 'paused' && stopped.reason === 'too-many-matches')
+    // the rows the scan kept are the ones a partial page shows, and the counts
+    // it reports have to describe those rows and no others
+    const reply = await run(q, { mode: 'partial', queryId: (stopped as { queryId: string }).queryId })
+    assert.ok(reply.status === 'ready' || reply.status === 'partial', JSON.stringify(reply))
+    if (reply.status === 'ready' || reply.status === 'partial') {
+      assert.equal(reply.page.items.length, 2)
+      assert.equal(reply.page.matchedRequests, reply.page.items.length)
+      assert.equal(reply.page.unmappedOccurrences, reply.page.items.reduce((n, item) => n + item.unmapped, 0))
+      assert.equal(reply.page.riskMatches, reply.page.items.filter((item) => item.exfil > 0).length)
+      assert.ok(reply.page.coverage.reasons.includes('too-many-matches'))
+    }
+  } finally {
+    await cleanup(dir)
+  }
+})
