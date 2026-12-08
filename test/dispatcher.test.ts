@@ -11,7 +11,9 @@ import { Agent, Dispatcher, Dispatcher1Wrapper, getGlobalDispatcher, request, se
 import { defaults, resolveConfig } from '../src/config.ts'
 import { installGateway, MaskingDispatcher, type InstalledGateway } from '../src/dispatcher.ts'
 import { PrivacyEngine, type Exchange, type RedactionEngine, type RequestInfo } from '../src/engine.ts'
-import { routeStream, makeSkip } from '../src/providers.ts'
+import { OutboundTracker } from '../src/outbound.ts'
+import { asModelCall, currentSession, inModelCall, routeStream, makeSkip } from '../src/providers.ts'
+import { makeStreamListener, type WireChunk, type WireRequest } from '../src/stream.ts'
 
 const OPENAI = 'sk-' + 'proj-abcdEFGH1234ijklMNOP5678qrst'
 const PLACEHOLDER = /⟦DSH_REDACTED:API_KEY_[a-z2-7]{8}⟧/
@@ -49,10 +51,10 @@ async function origin(reply: Reply) {
 }
 
 /** Installs a gateway around `run`, then puts the global dispatcher back exactly as it was. */
-async function withGateway(run: (g: InstalledGateway) => Promise<void>, engine: RedactionEngine = new PrivacyEngine(randomBytes(32), defaults), excludeHosts: string[] = []) {
+async function withGateway(run: (g: InstalledGateway) => Promise<void>, engine: RedactionEngine = new PrivacyEngine(randomBytes(32), defaults), excludeHosts: string[] = [], outbound?: OutboundTracker) {
   const before = getGlobalDispatcher()
   const warnings: unknown[][] = []
-  const gateway = installGateway(engine, { checkIntervalMs: 0, excludeHosts, logger: { warn: (...a: unknown[]) => warnings.push(a) } })
+  const gateway = installGateway(engine, { checkIntervalMs: 0, excludeHosts, ...(outbound ? { outbound } : {}), logger: { warn: (...a: unknown[]) => warnings.push(a) } })
   try {
     await run(gateway)
   } finally {
@@ -309,6 +311,301 @@ test('one message sent on its own is masked like the request that holds it (docs
     assert.ok(!s.body.includes(OPENAI))
     assert.match(s.body, PLACEHOLDER)
     assert.equal(Number(s.headers['content-length']), Buffer.byteLength(s.body))
+  } finally {
+    await o.close()
+  }
+})
+
+test('every request through the gateway is counted, whatever becomes of it (docs/adr/0043)', async () => {
+  const o = await origin((_s, res) => res.end('{}'))
+  const tracker = new OutboundTracker()
+  try {
+    await withGateway(async () => {
+      await (await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })).text()
+      await (await fetch(`${o.url}/upload`, { method: 'PUT', headers: { 'content-type': 'text/plain' }, body: 'x' })).text()
+    }, undefined, [], tracker)
+    const snap = tracker.snapshot()
+    assert.equal(snap.requests, 2)
+    const row = snap.hosts[0]
+    assert.ok(row)
+    assert.equal(snap.hosts.length, 1)
+    assert.equal(row.host, new URL(o.url).host)
+    assert.equal(row.n, 2)
+    assert.equal(row.verdicts.masked, 1, 'the model request went through masking')
+    assert.equal(row.verdicts.passed, 1, 'a body that is not a model request was counted too')
+    assert.deepEqual(row.methods, { POST: 1, PUT: 1 })
+    assert.ok(row.paths.some((p) => p.path === '/v1/chat/completions'))
+  } finally {
+    await o.close()
+  }
+})
+
+test('a record says which half masked it, and a session-less one keeps no session', async () => {
+  const o = await origin((_s, res) => res.end('{}'))
+  const engine = new PrivacyEngine(randomBytes(32), defaults)
+  try {
+    await withGateway(async () => {
+      await (await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })).text()
+    }, engine)
+    const [record] = engine.records.recent()
+    assert.ok(record)
+    assert.equal(record.layer, 'dispatcher', 'the record says which half masked it (docs/adr/0040)')
+    assert.equal(record.session, undefined)
+    // the caller-inference that was tried and withdrawn must not come back as a
+    // field: the stack it read never reached the caller (docs/adr/0043)
+    assert.equal('origin' in record, false)
+    assert.equal('originChain' in record, false)
+    // a request a session started is named by the session
+    await withGateway(async () => {
+      await (await fetch(`${o.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-session-id': 's1' },
+        body: chat(OPENAI),
+      })).text()
+    }, engine)
+    assert.equal(engine.records.recent(1, 's1')[0]?.session, 's1')
+  } finally {
+    await o.close()
+  }
+})
+
+/** Runs `body` inside the context a model call gives, which is where a request learns it is one (docs/adr/0020, 0032). */
+async function asModelRequest(body: () => Promise<void>): Promise<void> {
+  const stream = asModelCall(
+    () =>
+      (async function* () {
+        await body()
+        yield 0
+      })(),
+  )
+  for await (const _ of stream) break
+}
+
+/** Installs a gateway with `options`, runs `run`, and puts the global dispatcher back as it was. */
+async function withInstalled(run: () => Promise<void>, options: Parameters<typeof installGateway>[1]) {
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, ...options })
+  try {
+    await run()
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+  }
+}
+
+test('a model request this half hands to llm/stream is not counted as sent unmasked (docs/adr/0040, 0043)', async () => {
+  const o = await origin((_s, res) => res.end('{}'))
+  try {
+    // stream mode: the dispatcher lets every model request by, and the other
+    // half is the one masking it
+    const delegated = new OutboundTracker()
+    await withInstalled(
+      async () => {
+        await asModelRequest(async () => {
+          await (await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })).text()
+        })
+      },
+      { skip: () => true, delegated: () => true, outbound: delegated },
+    )
+    assert.deepEqual(delegated.snapshot().hosts[0]?.verdicts, { masked: 0, egress: 0, stream: 1, passed: 0, refused: 0 }, 'handed to the stream half, not let out unmasked')
+    // a plugin's own JSON POST in the same mode never passes llm/stream: calling
+    // that "handed to the stream layer" would be the same false answer the
+    // other way round
+    const plugin = new OutboundTracker()
+    await withInstalled(
+      async () => {
+        await (await fetch(`${o.url}/api/v1/events`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"event":"x"}' })).text()
+      },
+      { skip: () => true, delegated: () => true, outbound: plugin },
+    )
+    assert.equal(plugin.snapshot().hosts[0]?.verdicts.passed, 1, 'a request outside any model call went as it came')
+    assert.equal(plugin.snapshot().hosts[0]?.verdicts.stream, 0)
+    // masking off, an excluded provider, or a session with its own switch off:
+    // the bypass is not the layer's, so the body really did go as it came
+    const passed = new OutboundTracker()
+    await withInstalled(
+      async () => {
+        await asModelRequest(async () => {
+          await (await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })).text()
+        })
+      },
+      { skip: () => true, delegated: () => false, outbound: passed },
+    )
+    assert.equal(passed.snapshot().hosts[0]?.verdicts.passed, 1)
+    assert.equal(passed.snapshot().hosts[0]?.verdicts.stream, 0)
+    // a host in excludeHosts is still masked by the other half in this mode —
+    // the list does not read `excludeHosts`, which only applies to this layer
+    const excludedHost = new OutboundTracker()
+    await withInstalled(
+      async () => {
+        await asModelRequest(async () => {
+          await (await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })).text()
+        })
+      },
+      { skip: () => true, delegated: () => true, excludeHosts: [new URL(o.url).host], outbound: excludedHost },
+    )
+    assert.equal(excludedHost.snapshot().hosts[0]?.verdicts.stream, 1, 'the request left masked, at a layer this one cannot see')
+    // a predicate that throws may not fail the request, and may not answer "yes"
+    const broken = new OutboundTracker()
+    const warnings: unknown[][] = []
+    const before = getGlobalDispatcher()
+    const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+      checkIntervalMs: 0,
+      skip: () => true,
+      delegated: () => {
+        throw new Error('delegated is broken')
+      },
+      outbound: broken,
+      logger: { warn: (...args: unknown[]) => warnings.push(args) },
+    })
+    try {
+      await asModelRequest(async () => {
+        await (await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })).text()
+      })
+    } finally {
+      gateway.dispose()
+      setGlobalDispatcher(before)
+    }
+    assert.equal(broken.snapshot().hosts[0]?.verdicts.passed, 1, 'an observer that cannot answer leaves the request as it was')
+    const said = warnings.filter((w) => String(w[0]).includes('could not tell whether the other half'))
+    assert.equal(said.length, 1, 'said once, in its own words, instead of going quiet')
+  } finally {
+    await o.close()
+  }
+})
+
+test('an egress request is counted by what the egress path did with it, not by entering it (docs/adr/0043)', async () => {
+  const o = await origin((_s, res) => res.end('{}'))
+  try {
+    const host = new URL(o.url).host
+    let nonJson: 'block' | 'pass' = 'block'
+    let maxBytes = 4096
+    const tracker = new OutboundTracker()
+    await withInstalled(
+      async () => {
+        // masked one-way and sent
+        await (await fetch(`${o.url}/api/v1/sessions/dsh-1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role: 'user', parts: [{ type: 'text', text: OPENAI }] }) })).text()
+        // refused by the byte limit: it never left, so it is not "egress masked"
+        maxBytes = 8
+        await fetch(`${o.url}/api/v1/sessions/dsh-2/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role: 'user', parts: [{ type: 'text', text: 'x'.repeat(200) }] }) }).then(
+          () => assert.fail('an oversize egress body was sent'),
+          () => undefined,
+        )
+        // a body that is not JSON, let through by `egressNonJson: pass`
+        maxBytes = 4096
+        nonJson = 'pass'
+        await (await fetch(`${o.url}/api/v1/sessions/dsh-3/messages`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'role=user' })).text()
+      },
+      { egress: { snapshot: () => ({ active: true, hosts: [host], maxBytes, nonJson }) }, outbound: tracker },
+    )
+    const row = tracker.snapshot().hosts[0]
+    assert.ok(row)
+    assert.equal(row.verdicts.egress, 1, 'the body this path masked is the one it sent')
+    assert.equal(row.verdicts.refused, 1, 'a body past the limit never left, and the list says so')
+    assert.equal(row.verdicts.passed, 1, 'a non-JSON body let through went as it came')
+  } finally {
+    await o.close()
+  }
+})
+
+test('a request the layer under the gateway cannot send is counted as not sent', async () => {
+  const tracker = new OutboundTracker()
+  const failing = {
+    dispatch() {
+      throw new Error('the layer under the gateway threw')
+    },
+  } as unknown as Dispatcher
+  const gateway = new MaskingDispatcher(failing, new PrivacyEngine(randomBytes(32), defaults), { outbound: tracker })
+  let failed: Error | undefined
+  // the legacy handler shape: every callback is there, and the error is the
+  // one this test reads
+  const handler = new Proxy(
+    {},
+    {
+      get: (_target, key) =>
+        key === 'onResponseError'
+          ? (_controller: unknown, err: Error) => {
+              failed = err
+            }
+          : () => {},
+    },
+  )
+  const body = Buffer.from(chat(OPENAI))
+  const sent = gateway.dispatch(
+    { origin: 'http://127.0.0.1:1', path: '/v1/chat/completions', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(body.length) }, body },
+    handler as never,
+  )
+  assert.equal(sent, true)
+  // the interception reads the body first, so the verdict lands a turn later
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(failed instanceof Error, 'the caller is told the request did not go')
+  const row = tracker.snapshot().hosts[0]
+  assert.ok(row)
+  assert.equal(row.verdicts.refused, 1, 'a body that never reached the socket did not go out masked')
+  assert.equal(row.verdicts.masked, 0)
+})
+
+test('a request the gateway hands on is counted as not sent when the layer under it throws, and the caller still sees the error', async () => {
+  const tracker = new OutboundTracker()
+  const failing = {
+    dispatch() {
+      throw new Error('the layer under the gateway threw')
+    },
+  } as unknown as Dispatcher
+  const gateway = new MaskingDispatcher(failing, new PrivacyEngine(randomBytes(32), defaults), { outbound: tracker })
+  // a body no layer would mask: this is the path the gateway hands straight on
+  assert.throws(
+    () => gateway.dispatch({ origin: 'http://127.0.0.1:1', path: '/health', method: 'GET', headers: {} }, {} as never),
+    /the layer under the gateway threw/,
+    'the error belongs to the caller, the list only records that nothing went',
+  )
+  assert.deepEqual(tracker.snapshot().hosts[0]?.verdicts, { masked: 0, egress: 0, stream: 0, passed: 0, refused: 1 })
+  assert.equal(tracker.snapshot().requests, 1, 'a request that failed on the way out is still a request that came through')
+})
+
+test('the structured half runs in a model call, so what its adapter sends is counted as handed to it (docs/adr/0020, 0032, 0043)', async () => {
+  const o = await origin((_s, res) => res.end('{}'))
+  const tracker = new OutboundTracker()
+  const engine = new PrivacyEngine(randomBytes(32), resolveConfig({ ...defaults, intercept: 'stream' }))
+  let inside: { inCall: boolean; session: string | undefined } | undefined
+  const llm = {
+    stream: () => {
+      // what an adapter does while the call runs, which is where a request is
+      // made and where the gateway has to see a model call
+      inside = { inCall: inModelCall(), session: currentSession() }
+      return (async function* () {
+        await (await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })).text()
+        yield { type: 'text-delta', text: 'ok' } as WireChunk
+      })()
+    },
+  }
+  const listener = makeStreamListener({
+    engine,
+    llm: () => llm as never,
+    excluded: () => [],
+    sessionOff: () => false,
+    enabled: () => true,
+    logger: { info: () => {}, warn: () => {} },
+  })
+  const call = { provider: 'openai', model: 'm', sessionId: 's-e2e', messages: [{ role: 'user', content: OPENAI }] } as unknown as WireRequest
+  const unmasked = () =>
+    (async function* () {
+      yield { type: 'text-delta', text: 'unmasked' } as WireChunk
+    })()
+  try {
+    // the wiring index.ts uses for the structured half
+    await withInstalled(
+      async () => {
+        const source = routeStream(call.provider, [], () => listener(call, unmasked), call.sessionId)
+        for await (const _ of source) break
+      },
+      { skip: () => true, delegated: () => true, outbound: tracker },
+    )
+    assert.ok(inside, 'the adapter ran')
+    assert.equal(inside.inCall, true, 'a request an adapter makes is a model call, or the upgrade rule cannot tell one apart (docs/adr/0032)')
+    assert.equal(inside.session, 's-e2e', 'and the session is named, so its own tab has something to show')
+    assert.deepEqual(tracker.snapshot().hosts[0]?.verdicts, { masked: 0, egress: 0, stream: 1, passed: 0, refused: 0 }, 'masked by the other half, not let out unmasked')
+    assert.equal(tracker.snapshot('s-e2e').requests, 1, 'the session bucket is filled in this mode too')
   } finally {
     await o.close()
   }

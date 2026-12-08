@@ -3,6 +3,7 @@
  * page: no DOM, no React, so the unit tests run it as it is.
  */
 import type { Overview } from '../remote.ts'
+import type { OutboundHostRow, OutboundRecentRow, OutboundSnapshot, OutboundVerdict } from '../outbound.ts'
 import type { QueryCoverage, QueryPageRef, QuerySummary } from '../query.ts'
 import type { MaskRecord, Place, Totals, ValueRecord } from '../records.ts'
 import type { Key, T } from './locales.ts'
@@ -109,6 +110,22 @@ export function timeLabel(iso: string, now = new Date()): string {
   return sameDay ? `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}` : `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
+/** Declared bytes in a unit a reader can scan; a request that declared none stays 0 B. */
+export function bytesText(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const
+  // Rounded to the digits shown before the unit is chosen, so 1048575 reads
+  // as 1 MB rather than as 1024 KB.
+  const round = (v: number): number => (v >= 100 ? Math.round(v) : Math.round(v * 10) / 10)
+  let value = n
+  let unit = 0
+  while (unit < units.length - 1 && round(value) >= 1024) {
+    value /= 1024
+    unit++
+  }
+  return `${round(value)} ${units[unit] ?? 'B'}`
+}
+
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
@@ -141,6 +158,116 @@ export function readTotals(v: unknown): Totals | undefined {
     hosts: counts(v.hosts),
     models: counts(v.models),
   }
+}
+
+/** A count the card can draw: a whole one, never below zero. */
+const tally = (v: unknown): number | undefined => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined)
+
+/** One request outcome, when it is one the card draws; a word from another version is left out. */
+function isOutboundVerdict(v: unknown): v is OutboundVerdict {
+  return v === 'masked' || v === 'egress' || v === 'stream' || v === 'passed' || v === 'refused'
+}
+
+/** The methods of a destination, the entries that are not counts dropped. */
+function readMethods(v: unknown): Record<string, number> | undefined {
+  if (!isObject(v)) return undefined
+  const out: Record<string, number> = {}
+  for (const [method, n] of Object.entries(v)) {
+    const counted = tally(n)
+    if (counted !== undefined) out[method] = counted
+  }
+  return out
+}
+
+/** The outcomes of a destination, each a whole count; a missing or odd one leaves the row out. */
+function readVerdicts(v: unknown, n: number): Record<OutboundVerdict, number> | undefined {
+  if (!isObject(v)) return undefined
+  const masked = tally(v.masked)
+  const stream = tally(v.stream)
+  const egress = tally(v.egress)
+  const passed = tally(v.passed)
+  const refused = tally(v.refused)
+  if (masked === undefined || stream === undefined || egress === undefined || passed === undefined || refused === undefined) return undefined
+  // One request has exactly one outcome, so the outcomes add up to the count of
+  // requests: a row that says otherwise is a row the card cannot vouch for.
+  if (masked + stream + egress + passed + refused !== n) return undefined
+  return { masked, egress, stream, passed, refused }
+}
+
+/** One hottest path, when it names a method, a path and a whole count. */
+function readOutboundPath(v: unknown): { method: string; path: string; n: number } | undefined {
+  if (!isObject(v)) return undefined
+  if (typeof v.method !== 'string' || v.method === '') return undefined
+  if (typeof v.path !== 'string' || v.path === '') return undefined
+  const n = tally(v.n)
+  return n === undefined ? undefined : { method: v.method, path: v.path, n }
+}
+
+/**
+ * One destination the card can draw: every field it names is checked, so an
+ * answer from another host version cannot put an object where a name or a
+ * count goes. A row that fails a check is left out rather than drawn with a
+ * made-up field.
+ */
+function readOutboundHost(v: unknown): OutboundHostRow | undefined {
+  if (!isObject(v)) return undefined
+  if (typeof v.host !== 'string' || v.host === '') return undefined
+  const n = tally(v.n)
+  const bytes = tally(v.bytes)
+  const methodsOther = tally(v.methodsOther)
+  if (typeof v.firstAt !== 'string' || v.firstAt === '') return undefined
+  if (typeof v.lastAt !== 'string' || v.lastAt === '') return undefined
+  if (n === undefined || bytes === undefined || methodsOther === undefined) return undefined
+  const methods = readMethods(v.methods)
+  const verdicts = readVerdicts(v.verdicts, n)
+  if (methods === undefined || verdicts === undefined || !Array.isArray(v.paths)) return undefined
+  const paths = v.paths.map(readOutboundPath).filter((p): p is { method: string; path: string; n: number } => p !== undefined)
+  return {
+    host: v.host,
+    n,
+    bytes,
+    firstAt: v.firstAt,
+    lastAt: v.lastAt,
+    methods,
+    methodsOther,
+    verdicts,
+    paths,
+  }
+}
+
+/** One request the card can draw: its time, destination, method, path and outcome are all there. */
+function readOutboundRecent(v: unknown): OutboundRecentRow | undefined {
+  if (!isObject(v)) return undefined
+  if (typeof v.at !== 'string' || v.at === '') return undefined
+  if (typeof v.host !== 'string' || v.host === '') return undefined
+  if (typeof v.method !== 'string' || v.method === '') return undefined
+  if (typeof v.path !== 'string' || v.path === '') return undefined
+  if (!isOutboundVerdict(v.verdict)) return undefined
+  return { at: v.at, host: v.host, method: v.method, path: v.path, verdict: v.verdict }
+}
+
+/**
+ * The outbound list an overview carries, with each field checked before it
+ * reaches the card. The list is optional: a host of another version does not
+ * send one, and a malformed one is treated as absent rather than drawn half
+ * known.
+ */
+export function readOutbound(v: unknown): OutboundSnapshot | undefined {
+  if (!isObject(v)) return undefined
+  if (typeof v.since !== 'string' || v.since === '' || Number.isNaN(Date.parse(v.since))) return undefined
+  const requests = tally(v.requests)
+  const rawHosts = v.hosts
+  const rawRecent = v.recent
+  const dropped = v.dropped
+  if (requests === undefined || !Array.isArray(rawHosts) || !Array.isArray(rawRecent) || !isObject(dropped)) return undefined
+  const droppedHosts = tally(dropped.hosts)
+  const droppedRequests = tally(dropped.requests)
+  const droppedBytes = tally(dropped.bytes)
+  if (droppedHosts === undefined || droppedRequests === undefined || droppedBytes === undefined) return undefined
+  if (typeof dropped.capped !== 'boolean') return undefined
+  const hosts = rawHosts.map(readOutboundHost).filter((row): row is OutboundHostRow => row !== undefined)
+  const recent = rawRecent.map(readOutboundRecent).filter((row): row is OutboundRecentRow => row !== undefined)
+  return { since: v.since, requests, hosts, recent, dropped: { hosts: droppedHosts, requests: droppedRequests, bytes: droppedBytes, capped: dropped.capped } }
 }
 
 /** A record the list can draw: it has a key, a time and its values; the rest is optional or counted. */
@@ -249,6 +376,7 @@ function readRecord(r: MaskRecord): MaskRecord {
     title: rawTitle,
     workspace: rawWorkspace,
     session: rawSession,
+    layer: rawLayer,
     exfil: rawExfil,
     exfilHosts: rawExfilHosts,
     restoredInTools: rawInTools,
@@ -284,6 +412,7 @@ function readRecord(r: MaskRecord): MaskRecord {
     ...(title !== undefined ? { title } : {}),
     ...(workspace !== undefined ? { workspace } : {}),
     ...(session !== undefined ? { session } : {}),
+    ...(rawLayer === 'dispatcher' || rawLayer === 'stream' ? { layer: rawLayer } : {}),
     ...(exfil > 0 ? { exfil } : {}),
     ...(hosts !== undefined && hosts.length > 0 ? { exfilHosts: hosts } : {}),
     ...(inTools > 0 ? { restoredInTools: inTools } : {}),
@@ -307,13 +436,16 @@ export function readOverview(o: unknown): Overview | undefined {
   const week = readTotals(o.stats.week)
   const month = readTotals(o.stats.month)
   if (!today || !week || !month) return undefined
-  const { restoreLog: rawRestoreLog, intercept: rawIntercept, ...rest } = o
+  const { restoreLog: rawRestoreLog, intercept: rawIntercept, outbound: rawOutbound, ...rest } = o
+  const outbound = readOutbound(rawOutbound)
   return {
     ...(rest as unknown as Overview),
     // a host of this version says; an older one has no such field, and the card shows the count as it is
     ...(typeof rawRestoreLog === 'boolean' ? { restoreLog: rawRestoreLog } : {}),
     // a host of this version says where it intercepts (docs/adr/0040); an older one leaves the card without a layer
     ...(rawIntercept === 'stream' || rawIntercept === 'dispatcher' ? { intercept: rawIntercept } : {}),
+    // the outbound list is optional and read field by field: a malformed one is absent, never drawn as it came
+    ...(outbound !== undefined ? { outbound } : {}),
     values: count(o.values),
     stats: { today, week, month, failStreak: count(o.stats.failStreak) },
     recent: o.recent.filter(isRecord).map(readRecord),
@@ -549,6 +681,9 @@ function querySummaryOf(v: unknown): QuerySummary | undefined {
     ...(typeof s.model === 'string' ? { model: s.model } : {}),
     host: s.host,
     from: typeof s.from === 'string' ? s.from : '',
+    // the half that masked it, on a row read back from disk as well as one
+    // still in memory (docs/adr/0040)
+    ...(s.layer === 'dispatcher' || s.layer === 'stream' ? { layer: s.layer } : {}),
     n: num(s.n),
     restored: num(s.restored),
     unmapped: num(s.unmapped),

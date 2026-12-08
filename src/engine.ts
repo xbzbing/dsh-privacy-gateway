@@ -12,6 +12,14 @@ import { FirstSending } from './first.ts'
 import type { ViewStore } from './views.ts'
 import { envBlockRanges } from './protect.ts'
 
+/**
+ * Where a request was masked: the final JSON body on the global dispatcher, or
+ * the structured call before adapter serialization (docs/adr/0040). Kept on
+ * every record so a log written under one layer is never read as the other's
+ * after a switch.
+ */
+export type Layer = 'dispatcher' | 'stream'
+
 /** Where a request goes, as the record keeps it. */
 export interface RequestInfo {
   /** host or host:port. */
@@ -19,6 +27,8 @@ export interface RequestInfo {
   /** Path and query. */
   path: string
   session?: string
+  /** The half that masked this request (docs/adr/0040). */
+  layer?: Layer
 }
 
 /** One masked request on its way: its body, and how to put its reply back. */
@@ -337,6 +347,7 @@ export class PrivacyEngine implements RedactionEngine {
       host: shownHost,
       ...(isLoopback(info.host) ? { relay: true as const } : {}),
       ...(shownSession !== undefined ? { session: shownSession } : {}),
+      ...(info.layer !== undefined ? { layer: info.layer } : {}),
       ...(title !== undefined ? { title } : {}),
       ...(workspace !== undefined ? { workspace } : {}),
       ...(fields.session ? { ...step } : {}),
@@ -510,6 +521,7 @@ export class PrivacyEngine implements RedactionEngine {
         host: project(info.host) ?? '',
         ...(isLoopback(info.host) ? { relay: true as const } : {}),
         ...(session !== undefined ? { session } : {}),
+        ...(info.layer !== undefined ? { layer: info.layer } : {}),
         ...(title !== undefined ? { title } : {}),
         ...(workspace !== undefined ? { workspace } : {}),
         ...step,

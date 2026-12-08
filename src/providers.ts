@@ -96,6 +96,23 @@ function within<T>(run: <R>(f: () => R) => R, open: () => AsyncIterable<T>): Asy
   }
 }
 
+/**
+ * The one place that decides whether an excluded provider is reported now: both
+ * halves ask the same announcer, so a provider is named once for the process
+ * even when the request passes one half's listener and the other half's
+ * dispatcher (docs/adr/0018). A set of the last 32 keeps it from growing.
+ */
+export function excludedAnnouncer(): (provider: string) => boolean {
+  const said = new Set<string>()
+  return (provider: string): boolean => {
+    const id = provider.toLowerCase()
+    if (said.has(id)) return false
+    if (said.size >= 32) said.clear()
+    said.add(id)
+    return true
+  }
+}
+
 /** Whether `provider` (an id such as deepseek) is one of `excluded`: by id, in any case. */
 export function isExcluded(provider: unknown, excluded: readonly string[]): provider is string {
   if (typeof provider !== 'string' || provider === '' || excluded.length === 0) return false

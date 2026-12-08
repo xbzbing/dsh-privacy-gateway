@@ -6,11 +6,12 @@ import { EgressInterceptor, type EgressOptions } from './egress/intercept.ts'
 import { RequestBlocked, type Exchange, type RedactionEngine } from './engine.ts'
 import { EGRESS_CODE, PrivacyGatewayError } from './errors.ts'
 import { errorName, type GatewayLogger } from './logger.ts'
+import type { OutboundEntry, OutboundTracker } from './outbound.ts'
 import { bypassedProvider, inModelCall } from './providers.ts'
 import { codingsOf, decodeBody, UnknownCoding } from './transport/coding.ts'
 import { ReplyDecoder } from './transport/decoder.ts'
 import { BufferedRequest, RequestController } from './transport/request.ts'
-import { isTunnel, requestInfo, targetHost } from './transport/target.ts'
+import { connectTarget, isTunnel, requestInfo, targetHost } from './transport/target.ts'
 import { editHeaders, failRequest, headerValue } from './transport/wire.ts'
 
 // what the plugin and its callers have always imported from here, now that the
@@ -47,6 +48,23 @@ export interface MaskingDispatcherOptions {
   skip?: () => boolean
   /** The one-way egress path, when configured (docs/adr/0042). */
   egress?: EgressOptions
+  /**
+   * Where every request this process dispatches is counted (docs/adr/0043).
+   * Observation only: a request's handling never depends on it.
+   */
+  outbound?: OutboundTracker
+  /**
+   * Whether this is the request that should say `provider` goes out unmasked:
+   * the gateway is given the one both halves share, so a provider is named once
+   * even when it passed the other half's listener too (docs/adr/0018).
+   */
+  announceExcluded?: (provider: string) => boolean
+  /**
+   * Whether the model path's masking is done by the other half right now
+   * (docs/adr/0040): a request this layer lets by then left masked, just not
+   * here, and the outbound list must not call it "sent as it came".
+   */
+  delegated?: () => boolean
   logger?: GatewayLogger
 }
 
@@ -475,7 +493,13 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #excludeHosts: readonly string[]
   readonly #skip: (() => boolean) | undefined
   readonly #egress: EgressInterceptor | undefined
+  readonly #outbound: OutboundTracker | undefined
+  readonly #delegated: (() => boolean) | undefined
   readonly #logger: GatewayLogger | undefined
+  /** Whether the outbound list has already said it failed: one line, not one per request (docs/adr/0043). */
+  #outboundWarned = false
+  /** Whether the layer question has already been reported broken: a different failure, said once on its own. */
+  #delegatedWarned = false
   #layers: Layer[]
   readonly #fallback: Dispatcher
   /** The fresh layer `handback()` made because the fallback was closed, so repeated handbacks share one. */
@@ -486,6 +510,7 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #warnedTunnels = new Set<string>()
   /** Providers whose unmasked requests were reported: once each, however many requests (docs/adr/0034). */
   readonly #warnedProviders = new Set<string>()
+  readonly #announceExcluded: ((provider: string) => boolean) | undefined
   /** Set once the gateway is disposed: every request that still reaches it (through a layer that holds it) passes through. */
   bypass = false
   readonly [kGateway] = true
@@ -499,6 +524,9 @@ export class MaskingDispatcher extends Dispatcher {
     this.#engine = engine
     this.#excludeHosts = options.excludeHosts ?? []
     this.#skip = options.skip
+    this.#outbound = options.outbound
+    this.#delegated = options.delegated
+    this.#announceExcluded = options.announceExcluded
     // a logger that throws must not keep a failed request from failing
     this.#logger = options.logger && quiet(options.logger)
     // built after the logger: the egress path reports what it lets through
@@ -624,6 +652,9 @@ export class MaskingDispatcher extends Dispatcher {
       return next.dispatch({ ...opts, [kHop]: next } as Options, handler)
     }
     if (!this.bypass) this.heal?.()
+    // Noted before any path decides what happens to it: the outbound list is
+    // there to show the requests masking never touched as well (docs/adr/0043).
+    const out = this.#noteOutbound(opts)
     // A one-way request to a store is decided before any model bypass: a
     // session or provider switch must never hand a memory service content the
     // user asked this gateway to mask (docs/adr/0042).
@@ -634,14 +665,21 @@ export class MaskingDispatcher extends Dispatcher {
         // not a transport this gateway may leave a body to unmasked
         this.#logger?.warn(`dsh-privacy-gateway: a ${tunnelName(opts)} connection to egress host ${egress.host} was refused: its messages cannot be masked`)
         failRequest(wrapHandler(handler), new PrivacyGatewayError('a WebSocket or other upgraded connection to an egress host cannot be masked, it was not opened', undefined, EGRESS_CODE))
+        out?.verdict('refused')
         return true
       }
       if (this.#egress?.carries(opts) === true) {
         // the interceptor fails its own request on every path it knows; this
-        // catches the one it does not, so a caller is never left waiting
-        void this.#egress.intercept(opts, wrapHandler(handler), egress).catch((err: unknown) => {
-          failRequest(wrapHandler(handler), err instanceof Error ? err : new Error(String(err)))
-        })
+        // catches the one it does not, so a caller is never left waiting. The
+        // verdict comes back from the path that decided it: a body it refused
+        // never left, and the list must not say it did (docs/adr/0043).
+        void this.#egress.intercept(opts, wrapHandler(handler), egress).then(
+          (verdict) => out?.verdict(verdict),
+          (err: unknown) => {
+            out?.verdict('refused')
+            failRequest(wrapHandler(handler), err instanceof Error ? err : new Error(String(err)))
+          },
+        )
         return true
       }
     }
@@ -655,6 +693,7 @@ export class MaskingDispatcher extends Dispatcher {
         // the dispatcher, where they cannot be masked: it is not opened (docs/adr/0025); Codex falls back to SSE
         this.#logger?.warn(`dsh-privacy-gateway: a ${tunnelName(opts)} connection to ${host} was refused: its messages cannot be masked`)
         failRequest(wrapHandler(handler), new PrivacyGatewayError('a WebSocket or other upgraded connection cannot be masked, it was not opened', undefined, 'DSH_PRIVACY_GATEWAY_UPGRADE_REFUSED'))
+        out?.verdict('refused')
         return true
       }
       // an upgrade outside any model call is some plugin's own connection (dsh-im-infoflow's
@@ -667,16 +706,66 @@ export class MaskingDispatcher extends Dispatcher {
       }
     }
     const next = this.downstream()
-    if (this.bypass || !this.#maskable(opts)) return next.dispatch({ ...opts, [kHop]: next } as Options, handler)
+    if (this.bypass || !this.#maskable(opts)) return this.#handOn(next, opts, handler, out)
     if (this.#passes(opts)) {
       // A request an excluded provider sends goes out as it is (docs/adr/0018), and no record
       // shows it: said once for that provider, so the user learns this one is not masked
       // (docs/adr/0034). Masking off and a session's own switch are told where they are turned off.
       this.#noteUnmasked()
-      return next.dispatch({ ...opts, [kHop]: next } as Options, handler)
+      // Not "sent as it came" when the other half is the one masking this
+      // process: the body left masked, at a layer this one cannot see
+      // (docs/adr/0040, 0043).
+      const handedElsewhere = this.#maskedElsewhere()
+      const sent = this.#handOn(next, opts, handler, out)
+      if (handedElsewhere) out?.verdict('stream')
+      return sent
     }
-    void this.#intercept(opts, wrapHandler(handler))
+    void this.#intercept(opts, wrapHandler(handler), out)
     return true
+  }
+
+  /**
+   * Hands one request to the layer under the gateway and says it did not go
+   * when that layer throws: a layer closed under the gateway is a real case
+   * (docs/adr/0012), and the outbound list must not report a request it never
+   * carried (docs/adr/0043).
+   */
+  #handOn(next: Dispatcher, opts: Options, handler: Handler, out: OutboundEntry | undefined): boolean {
+    try {
+      return next.dispatch({ ...opts, [kHop]: next } as Options, handler)
+    } catch (err) {
+      out?.verdict('refused')
+      throw err
+    }
+  }
+
+  /**
+   * Whether the model path's masking is the other half's job for this request.
+   * It has to be a model call: a plugin's own JSON POST goes by this layer
+   * without ever passing `llm/stream`, and calling that "handed to the stream
+   * layer" would be the same false answer in the other direction
+   * (docs/adr/0032, 0043). A callback that throws counts as "not this layer's
+   * job", because observation may not fail a request.
+   */
+  #maskedElsewhere(): boolean {
+    if (!inModelCall()) return false
+    try {
+      return this.#delegated?.() === true
+    } catch (err) {
+      // not this layer's job is the safe answer, but going quiet would turn
+      // "the card says everything was passed through" into an unexplained
+      // state (docs/adr/0043). Said as its own fault: the list is fine, the
+      // answer to who masks this process is not.
+      if (!this.#delegatedWarned) {
+        this.#delegatedWarned = true
+        try {
+          this.#logger?.warn(`dsh-privacy-gateway: could not tell whether the other half masks this process (${errorName(err)}); requests are not affected`)
+        } catch {
+          // a logger that throws must not keep a request from going
+        }
+      }
+      return false
+    }
   }
 
   override close(): Promise<void>
@@ -703,22 +792,31 @@ export class MaskingDispatcher extends Dispatcher {
     return Promise.resolve()
   }
 
-  /** Whether `opts` goes on as it is whatever it holds: skip says so (enabled off, an excluded provider, a session with masking off), or its host is in excludeHosts. */
-  #passes(opts: Options): boolean {
-    if (this.#skip?.() === true) return true
+  /** Whether `opts` names a host `excludeHosts` lets by (docs/adr/0018). */
+  #excluded(opts: Options): boolean {
     if (this.#excludeHosts.length === 0) return false
     const t = targetHost(opts)
     return t !== undefined && (this.#excludeHosts.includes(t.host) || this.#excludeHosts.includes(t.hostname))
   }
 
+  /** Whether `opts` goes on as it is whatever it holds: skip says so (enabled off, an excluded provider, a session with masking off), or its host is in excludeHosts. */
+  #passes(opts: Options): boolean {
+    return this.#skip?.() === true || this.#excluded(opts)
+  }
+
   /** Says once per provider that requests of it go out unmasked, for a provider excludeProviders lets by (docs/adr/0034). */
   #noteUnmasked(): void {
     const provider = bypassedProvider()
+    if (provider === undefined) return
     // by id, in any case: the exclusion itself ignores case, so two spellings of one id are one provider
-    const id = provider?.toLowerCase()
-    if (id === undefined || this.#warnedProviders.has(id)) return
-    if (this.#warnedProviders.size >= 32) this.#warnedProviders.clear()
-    this.#warnedProviders.add(id)
+    const id = provider.toLowerCase()
+    if (this.#announceExcluded !== undefined) {
+      if (!this.#announceExcluded(provider)) return
+    } else {
+      if (this.#warnedProviders.has(id)) return
+      if (this.#warnedProviders.size >= 32) this.#warnedProviders.clear()
+      this.#warnedProviders.add(id)
+    }
     // quoted: the id comes from the configuration, and a line break in it would forge a log line
     this.#logger?.warn(`dsh-privacy-gateway: requests of provider ${JSON.stringify(provider)} go out unmasked (excludeProviders); this is said once for that provider`)
   }
@@ -732,11 +830,57 @@ export class MaskingDispatcher extends Dispatcher {
   }
 
   /**
+   * Counts one request on its way out for the card's outbound list
+   * (docs/adr/0043). Nothing here may change what the request does: one that
+   * cannot be noted still goes.
+   */
+  #noteOutbound(opts: Options): OutboundEntry | undefined {
+    const tracker = this.#outbound
+    if (tracker === undefined) return undefined
+    try {
+      const target = connectTarget(opts) ?? targetHost(opts)
+      if (target === undefined) return undefined
+      const declared = Number.parseInt(headerValue(opts.headers, 'content-length') ?? '', 10)
+      const entry = tracker.begin({
+        host: target.host,
+        method: String(opts.method ?? ''),
+        path: String(opts.path ?? ''),
+        bytes: Number.isSafeInteger(declared) && declared > 0 ? declared : 0,
+      })
+      // The list is an observer: a failure inside it may neither keep a request
+      // from going nor reach the caller as an error (docs/adr/0043).
+      return {
+        verdict: (value) => {
+          try {
+            entry.verdict(value)
+          } catch (err) {
+            this.#noteOutboundFailed(err)
+          }
+        },
+      }
+    } catch (err) {
+      this.#noteOutboundFailed(err)
+      return undefined
+    }
+  }
+
+  /** Says once that the outbound list is not working, so a broken observation is not a silent one. */
+  #noteOutboundFailed(err: unknown): void {
+    if (this.#outboundWarned) return
+    this.#outboundWarned = true
+    try {
+      this.#logger?.warn(`dsh-privacy-gateway: the outbound list failed (${errorName(err)}); requests are not affected`)
+    } catch {
+      // a logger that throws must not keep a request from going either
+    }
+  }
+
+  /**
    * Reads, masks and sends one candidate request. Whatever fails before the
    * request is handed on fails it instead (docs/adr/0005): nothing here may
    * reject, and nothing it reports quotes the body.
    */
-  async #intercept(opts: Options, handler: Handler): Promise<void> {
+  async #intercept(opts: Options, handler: Handler, out: OutboundEntry | undefined): Promise<void> {
     const buffered = new BufferedRequest(handler, opts.body)
     handler = buffered.handler
     let exchange: Exchange | null = null
@@ -757,9 +901,14 @@ export class MaskingDispatcher extends Dispatcher {
       let raw: Buffer
       try {
         raw = await buffered.read()
-        if (buffered.controller.aborted) return
+        if (buffered.controller.aborted) {
+          // the caller took the request back before it was read: nothing went out
+          out?.verdict('refused')
+          return
+        }
       } catch (err) {
         // the caller's own body stream failed: its error goes back to it, and nothing is sent
+        out?.verdict('refused')
         failRequest(handler, err instanceof Error ? err : new Error(String(err)))
         return
       }
@@ -772,6 +921,7 @@ export class MaskingDispatcher extends Dispatcher {
         } catch (err) {
           const what = err instanceof UnknownCoding ? err.message : `a body that is not ${codings.join(', ')}-encoded as it says`
           this.#logger?.warn(`dsh-privacy-gateway: ${what}, request not sent`)
+          out?.verdict('refused')
           failRequest(handler, new PrivacyGatewayError(`${what}, request not sent`))
           return
         }
@@ -786,16 +936,18 @@ export class MaskingDispatcher extends Dispatcher {
         // a candidate's content type is JSON, and JSON is UTF-8 (RFC 8259): one that is not cannot
         // be read, so it is not sent unread; with no content type it is no model request
         this.#logger?.warn('dsh-privacy-gateway: a JSON request body is not UTF-8, request not sent')
+        out?.verdict('refused')
         failRequest(handler, new PrivacyGatewayError('the JSON request body is not UTF-8, request not sent'))
         return
       }
       if (text !== undefined) {
         try {
-          exchange = this.#engine.maskRequest(text, requestInfo(opts))
+          exchange = this.#engine.maskRequest(text, { ...requestInfo(opts), layer: 'dispatcher' })
         } catch (err) {
           if (err instanceof RequestBlocked) {
             // the message names each value by its kind, head and length only (docs/adr/0019)
             this.#logger?.warn(`dsh-privacy-gateway: ${err.message}`)
+            out?.verdict('refused')
             failRequest(handler, new PrivacyGatewayError(err.message, undefined, 'DSH_PRIVACY_GATEWAY_BLOCKED'))
             return
           }
@@ -818,6 +970,7 @@ export class MaskingDispatcher extends Dispatcher {
     } catch (err) {
       finish()
       this.#logger?.warn(`dsh-privacy-gateway: masking failed (${errorName(err)}), request not sent`)
+      out?.verdict('refused')
       failRequest(handler, new PrivacyGatewayError('masking failed, request not sent'))
       return
     }
@@ -825,8 +978,14 @@ export class MaskingDispatcher extends Dispatcher {
     if (exchange === null) buffered.controller.onAbort = (err) => h.onResponseError?.(buffered.controller, err)
     try {
       to.dispatch(next, buffered.bridge(h))
+      // An exchange means this body was read as one this gateway masks; none
+      // leaves it a body nothing here recognises. Said after the hand-off, so a
+      // dispatch that throws is never reported as having gone out masked
+      // (docs/adr/0043).
+      if (exchange !== null) out?.verdict('masked')
     } catch (err) {
       finish()
+      out?.verdict('refused')
       failRequest(handler, err instanceof Error ? err : new Error(String(err)))
     }
   }

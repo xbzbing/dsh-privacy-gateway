@@ -2,6 +2,7 @@ import type { Dispatcher } from 'undici'
 
 import type { RedactionEngine } from '../engine.ts'
 import { EGRESS_CODE, PrivacyGatewayError } from '../errors.ts'
+import type { OutboundVerdict } from '../outbound.ts'
 import { errorName, type GatewayLogger } from '../logger.ts'
 import { codingsOf, decodeBody, isCodingFailure } from '../transport/coding.ts'
 import { BodyTooLarge, BufferedRequest } from '../transport/request.ts'
@@ -94,9 +95,11 @@ export class EgressInterceptor {
    * the configured size, and the reply is passed on as it comes: nothing here
    * is ever restored, because what went out is a marker the restorer does not
    * know. Whatever fails before dispatch fails the request instead, and no
-   * error or log line quotes the body.
+   * error or log line quotes the body. The outcome comes back for the outbound
+   * list, which must not report a body this path refused as one it masked
+   * (docs/adr/0043).
    */
-  async intercept(opts: Options, handler: Handler, hit: EgressTargetHit): Promise<void> {
+  async intercept(opts: Options, handler: Handler, hit: EgressTargetHit): Promise<OutboundVerdict> {
     const { host, rules } = hit
     const limit = Math.max(1, Math.floor(rules.maxBytes))
     const buffered = new BufferedRequest(handler, opts.body)
@@ -106,7 +109,7 @@ export class EgressInterceptor {
     let plain: Buffer
     try {
       raw = await buffered.read(limit)
-      if (buffered.controller.aborted) return
+      if (buffered.controller.aborted) return 'refused'
       plain = codings.length > 0 ? decodeBody(raw, codings, limit) : raw
     } catch (err) {
       if (err instanceof BodyTooLarge) this.#reject(handler, host, `past the ${limit}-byte limit`)
@@ -114,19 +117,17 @@ export class EgressInterceptor {
       else if (err instanceof TypeError) this.#reject(handler, host, 'in a body this gateway cannot read')
       // the caller's own body stream failed: its error goes back to it, and nothing is sent
       else failRequest(handler, err instanceof Error ? err : new Error(String(err)))
-      return
+      return 'refused'
     }
     // nothing to mask and nothing that could leak
     if (plain.length === 0) {
-      this.#send(opts, buffered, handler, raw, false)
-      return
+      return this.#send(opts, buffered, handler, raw, false, 'passed')
     }
     let text: string
     try {
       text = utf8.decode(plain)
     } catch {
-      this.#unreadable(opts, buffered, host, 'not UTF-8', raw, rules)
-      return
+      return this.#unreadable(opts, buffered, host, 'not UTF-8', raw, rules)
     }
     const mask = this.#ctx.engine.maskEgress
     if (mask === undefined) {
@@ -134,24 +135,23 @@ export class EgressInterceptor {
       // outcome the path does not have, whatever egressNonJson says
       this.#ctx.logger?.warn(`dsh-privacy-gateway: egress masking is unavailable to ${host}, request not sent`)
       failRequest(buffered.handler, new PrivacyGatewayError('egress masking is unavailable, request not sent', undefined, EGRESS_CODE))
-      return
+      return 'refused'
     }
     let result
     try {
-      result = mask.call(this.#ctx.engine, text, requestInfo(opts))
+      result = mask.call(this.#ctx.engine, text, { ...requestInfo(opts), layer: 'dispatcher' })
     } catch (err) {
       this.#ctx.logger?.warn(`dsh-privacy-gateway: egress masking failed (${errorName(err)}), request not sent`)
       failRequest(handler, new PrivacyGatewayError('egress masking failed, request not sent', undefined, EGRESS_CODE))
-      return
+      return 'refused'
     }
     if (result === null) {
-      this.#unreadable(opts, buffered, host, 'not JSON', raw, rules)
-      return
+      return this.#unreadable(opts, buffered, host, 'not JSON', raw, rules)
     }
     const changed = result.text !== text
     // a body this gateway decoded goes on as the text it holds, as on the model path
     const body = changed || codings.length > 0 ? Buffer.from(result.text, 'utf8') : (raw as Buffer)
-    this.#send(opts, buffered, handler, body, codings.length > 0)
+    return this.#send(opts, buffered, handler, body, codings.length > 0, 'egress')
   }
 
   /**
@@ -159,10 +159,11 @@ export class EgressInterceptor {
    * the code this path fails by, and the record says a body was kept here. The
    * message names the reason only, never the body (docs/adr/0008, 0042).
    */
-  #reject(handler: Handler, host: string, why: string): void {
+  #reject(handler: Handler, host: string, why: string): OutboundVerdict {
     this.#ctx.logger?.warn(`dsh-privacy-gateway: an egress body to ${host} is ${why}, request not sent`)
     this.#ctx.engine.noteEgressRejected?.(host)
     failRequest(handler, new PrivacyGatewayError(`an egress body that is ${why} is not sent`, undefined, EGRESS_CODE))
+    return 'refused'
   }
 
   /**
@@ -170,7 +171,7 @@ export class EgressInterceptor {
    * when what is being sent is the decoded text. A dispatcher that throws here
    * fails the request rather than leaving its caller waiting.
    */
-  #send(opts: Options, buffered: BufferedRequest, handler: Handler, body: Buffer, dropEncoding: boolean): void {
+  #send(opts: Options, buffered: BufferedRequest, handler: Handler, body: Buffer, dropEncoding: boolean, outcome: OutboundVerdict): OutboundVerdict {
     const set: Record<string, string | null> = { 'content-length': String(body.length) }
     if (dropEncoding) set['content-encoding'] = null
     const next = this.#ctx.downstream()
@@ -178,8 +179,10 @@ export class EgressInterceptor {
       // bridged: the original handler already saw this request start on the
       // buffering controller, and a second start would confuse its client
       next.dispatch({ ...opts, body, headers: editHeaders(opts.headers, set), [this.#ctx.hop]: next } as Options, buffered.bridge(handler))
+      return outcome
     } catch (err) {
       failRequest(handler, err instanceof Error ? err : new Error(String(err)))
+      return 'refused'
     }
   }
 
@@ -189,11 +192,8 @@ export class EgressInterceptor {
    * host. Masking nothing and sending it unmasked silently is the one outcome
    * this path does not have.
    */
-  #unreadable(opts: Options, buffered: BufferedRequest, host: string, why: string, raw: Buffer, rules: EgressSnapshot): void {
-    if (rules.nonJson !== 'pass') {
-      this.#reject(buffered.handler, host, why)
-      return
-    }
+  #unreadable(opts: Options, buffered: BufferedRequest, host: string, why: string, raw: Buffer, rules: EgressSnapshot): OutboundVerdict {
+    if (rules.nonJson !== 'pass') return this.#reject(buffered.handler, host, why)
     if (!this.#warned.has(host)) {
       if (this.#warned.size >= 32) this.#warned.clear()
       this.#warned.add(host)
@@ -201,7 +201,7 @@ export class EgressInterceptor {
     }
     // the bytes as they arrived, coding and all: what a store receives is
     // exactly what the caller wrote
-    this.#send(opts, buffered, buffered.handler, raw, false)
+    return this.#send(opts, buffered, buffered.handler, raw, false, 'passed')
   }
 }
 

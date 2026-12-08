@@ -5,8 +5,9 @@ import { langOf, runPrivacyCommand, type PrivacyFace } from './command.ts'
 import { liveBool, liveMark, liveStrings, resolveConfig, type Intercept, type PrivacyGatewayConfig, type ResolvedConfig } from './config.ts'
 import { installGateway } from './dispatcher.ts'
 import { PrivacyEngine } from './engine.ts'
+import { OutboundTracker } from './outbound.ts'
 import { stateDir } from './paths.ts'
-import { makeSkip, routeStream } from './providers.ts'
+import { bypassedProvider, currentSession, excludedAnnouncer, makeSkip, routeStream } from './providers.ts'
 import { QueryEngine } from './query.ts'
 import { RecordStore } from './records.ts'
 import type { OverviewSource } from './remote.ts'
@@ -227,6 +228,9 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   }
   const excludedProviders = (): string[] => liveStrings(config.excludeProviders)
   const engine = new PrivacyEngine(key, cfg, { records, logger: ctx.logger, views, names, steps: (session) => stepBook.at(session) })
+  // what this process sends, per destination: kept in memory, counted for the
+  // card, never blocking a request (docs/adr/0043)
+  const outbound = new OutboundTracker()
   // the config as it is now: a change the configuration page made is applied here, before the
   // request that first sees it (docs/adr/0021); reading it is cheap, rebuilding happens on a change only
   let mark = liveMark(cfg)
@@ -261,9 +265,24 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
       },
       sessionOff: (session) => sessions.isOff(session),
     })
+    /**
+     * Whether the model path's masking is llm/stream's job right now: the layer
+     * is `stream`, masking is on, and neither the provider nor the session is
+     * one that turns it off. The outbound list reads this so a request the
+     * dispatcher lets by is not counted as one that left unmasked
+     * (docs/adr/0040, 0043).
+     */
+    const delegated = (): boolean => {
+      const c = current()
+      if (!engine.active || !c.enabled || c.intercept !== 'stream') return false
+      return bypassedProvider() === undefined && !sessions.isOff(currentSession())
+    }
     gateway = installGateway(engine, {
       excludeHosts: cfg.excludeHosts,
       skip,
+      outbound,
+      delegated,
+      announceExcluded,
       // one read of the configuration per request: the fields are live, and
       // reading them one at a time would let a body be judged by two settings
       egress: {
@@ -279,17 +298,26 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   const ensureMode = (mode: Intercept): void => {
     ensureGateway()
     if (announced === mode) return
+    const from = announced
     announced = mode
+    // Every log line and record names the half that handled it (docs/adr/0040),
+    // so a switch is visible in the record file itself, not only where it was
+    // made: a request from before the switch is never read as the other half's.
+    const moved = from === undefined ? '' : `intercept changed from ${from} to ${mode}; `
     if (mode === 'stream') {
+      // A kept final body belongs to the half that kept it, and nothing will
+      // read it again here: dropped at the switch rather than served as if it
+      // still matched what goes out (docs/adr/0040).
+      views.clear()
       // The half cannot see the final body and has to call llm.stream again (docs/adr/0040): say so once, in the log the maintainer reads.
       if (!streamWarned) {
         streamWarned = true
         ctx.logger.warn('dsh-privacy-gateway: intercept=stream: supported structured text in DSH llm/stream calls is masked before adapter serialization, independently of later transport or body format; content added after interception is outside this layer, and a masked request walks the waterfall again (the provider still gets one request); the final-body features maskKeys and vendorView do not apply, but text masking remains active; set intercept back to dispatcher to mask the final JSON body')
       }
-      ctx.logger.info('dsh-privacy-gateway: masking on llm/stream; the dispatcher stays installed for egress hosts only')
+      ctx.logger.info(`dsh-privacy-gateway: ${moved}masking on llm/stream; the dispatcher stays installed for egress hosts only; records from here on carry layer=stream`)
       return
     }
-    ctx.logger.info('dsh-privacy-gateway: masking on the global dispatcher')
+    ctx.logger.info(`dsh-privacy-gateway: ${moved}masking on the global dispatcher; records from here on carry layer=dispatcher`)
   }
   const face: PrivacyFace = {
     get active() {
@@ -392,6 +420,9 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
           // the history query is missing instead of calling its list complete
           capabilities: { historyQuery: true, recordDetail: true, evidence: true },
           timeZone: zone,
+          // what left this process, whether or not masking touched it (docs/adr/0043);
+          // a session's tab reads that session's own share of it, never the process's
+          outbound: outbound.snapshot(session),
         }
       },
       records: (mode) => queries.run(mode),
@@ -502,12 +533,17 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   // call, and this feed hands each entry over, so a record can name the turn and step it went in (docs/adr/0030).
   // An unscoped listener is admitted for every scope, so a subagent's sessions are read too.
   ctx.on?.('session/event', (session, event) => stepBook.observe(session, event))
+  // One announcer for both halves: a provider the listener reports as going out
+  // unmasked must not be reported again by the dispatcher the same request
+  // passes through (docs/adr/0018).
+  const announceExcluded = excludedAnnouncer()
   const structured = makeStreamListener({
     engine,
     llm: () => llm,
     excluded: excludedProviders,
     sessionOff: (session) => sessions.isOff(session),
     enabled: () => engine.active && current().enabled,
+    announce: announceExcluded,
     logger: ctx.logger,
   })
   // One stable multiplexer reads volatile intercept for every call. A marked
@@ -517,7 +553,12 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     const c = current()
     ensureMode(c.intercept)
     if (c.intercept === 'dispatcher') return routeStream(call?.provider, excludedProviders(), next, call?.sessionId)
-    return structured(call as WireRequest, next as () => AsyncIterable<WireChunk>)
+    // The structured half runs inside the same call context the dispatcher
+    // half would give it: an adapter's request happens while the call is
+    // being read, and without the context it is neither a model call (the
+    // upgrade rule, docs/adr/0032) nor one this session can be named in
+    // (docs/adr/0020, 0043). The half's own bypasses still decide masking.
+    return routeStream(call?.provider, excludedProviders(), () => structured(call as WireRequest, next as () => AsyncIterable<WireChunk>), call?.sessionId)
   })
   ctx.effect(() => {
     ensureMode(current().intercept)
