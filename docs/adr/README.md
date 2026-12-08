@@ -55,3 +55,4 @@
 | [ADR-0040](0040-llm-stream-and-intercept-modes.md) | llm/stream 结构化脱敏半与 intercept 双模式互斥，默认 dispatcher | Accepted | 架构 |
 | [ADR-0041](0041-deterministic-detection-scope.md) | 确定性检测的格式与语境边界 | Accepted | 脱敏 |
 | [ADR-0042](0042-egress-to-stores.md) | 存储类出口的单向脱敏，不覆盖 MCP 子进程 | Accepted | 架构 |
+| [ADR-0043](0043-outbound-inventory.md) | 出站连接清单只观测不拦截，内存态不落盘 | Accepted | 界面 |

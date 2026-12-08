@@ -87,3 +87,15 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - **隧道**：`stream` 下模型调用开的升级连接仍由 `llm/stream` 半负责，dispatcher 不拒绝；打到 `egressHosts` 的升级连接一律拒绝，因为升级后的字节不过网关，无法脱敏。
 - **代价**：`stream` 模式下请求多经过一层 dispatcher（每请求一次配置快照、一次 host 比较与直接放行），换来出口覆盖不随拦截层消失。ADR-0040 上文「模式互斥」「切到 stream 时调用 disposer」的描述以本更新为准，其余结论不变。
 - **失败域变了**：`stream` 模式原来完全不碰全局 dispatcher，现在 `apply()` 必须装配成功；装配失败会让插件整体不加载，而不是「只是没有出口脱敏」。`installGateway` 抛错的概率很低（它只设置全局 dispatcher 并做一次自检），接受这一点，换成「出口静默失效」不值得。
+
+## 更新（2026-12-07）：记录与日志带上拦截层
+
+两种模式的覆盖范围不同，切一次之后同一份记录文件里就有两种来源的行，事后翻记录分不出哪条是哪层写的——尤其 stream 的 `host` 记的是 provider 路由（如 `baidu-oneapi`），看起来像一个真实主机。
+
+- **每条记录带 `layer`**：`dispatcher` 或 `stream`，由各自那半在构造 `RequestInfo` 时写入；早期记录没有这个字段，记录行就不显示层名，不猜也不写「未知」占位。
+- **统计不按层拆分**：曾有一张「按拦截层」分布卡，但它和其余三张挤在一起反而看不清重点，2026-12-08 去掉；层名留在每条记录与记录行上，需要时看行或看日志，不在统计里单独成表。
+- **记录行显示**：行内模型那一格追加层名（`chat · dispatcher`／`chat · llm/stream`），无障碍名称同样带上；翻页行从查询摘要里读同一个字段。
+- **切换本身写日志**：`intercept changed from dispatcher to llm/stream; …; records from here on carry layer=stream`，首次装配仍说 `masking on …`。日志里因此能直接定位「异常是从哪次切换之后开始的」。
+- **切换时清掉不适用状态**：进入 `stream` 时丢弃 `vendorView` 保留的最终 body——那是 dispatcher 半的副本，stream 下既不再产生也不会有人读，留着等于让人以为它还对应真正发出去的内容。值表不清：两种模式共用，清了会让后续回复无法还原。
+
+不变的部分：切换仍是 volatile、即时生效，不需要重启；`stream` 下 dispatcher 常驻，出口路径不受影响。
