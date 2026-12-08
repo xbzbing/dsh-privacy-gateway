@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { bestEffort, reportBestEffortTo } from './besteffort.ts'
 import { langOf, runPrivacyCommand, type PrivacyFace } from './command.ts'
 import { liveBool, liveMark, liveStrings, resolveConfig, viewsEnabled, type Intercept, type PrivacyGatewayConfig, type ResolvedConfig } from './config.ts'
-import { installGateway } from './dispatcher.ts'
+import { installGateway } from './install.ts'
 import { PrivacyEngine } from './engine.ts'
 import { OutboundTracker } from './outbound.ts'
 import { stateDir } from './paths.ts'
@@ -20,15 +20,22 @@ import { ViewStore } from './views.ts'
 import { loadKey } from './redact/key.ts'
 
 /**
- * dsh-privacy-gateway cordis plugin entry. The default is the dispatcher half:
- * a masking dispatcher chained in front of undici's global dispatcher
- * (docs/adr/0001). The volatile `intercept: stream` half masks structured
- * requests on the `llm/stream` waterfall instead (docs/adr/0040); only one of
- * the two is installed at a time. Secrets in outgoing model requests go as
- * placeholders; the placeholders in the replies come back as the values while
- * the log restore switch is on (docs/adr/0003) — off by default, so the
- * session log holds no plaintext. Disposal (plugin reload, unload, shutdown)
- * restores whatever this plugin installed.
+ * dsh-privacy-gateway cordis plugin entry.
+ *
+ * The masking dispatcher is installed once and stays installed
+ * (docs/adr/0001): it is what sees the final body the adapter sent, and it is
+ * the only path an egress body to a store can take (docs/adr/0042). What the
+ * volatile `intercept` switches is which half does the model path's masking —
+ * this dispatcher (the default) or the `llm/stream` listener, which masks the
+ * structured call before the adapter serializes it (docs/adr/0040). It never
+ * uninstalls the dispatcher; under `stream` the dispatcher's `skip()` lets
+ * every model request by and only the egress path is left in it.
+ *
+ * Either way, secrets in outgoing model requests go as placeholders; the
+ * placeholders in the replies come back as the values while the log restore
+ * switch is on (docs/adr/0003) — off by default, so the session log holds no
+ * plaintext. Disposal (plugin reload, unload, shutdown) restores whatever this
+ * plugin installed.
  */
 
 /** The subject of a `session/event`: the plugin reads the session's id and nothing else. */
@@ -250,11 +257,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   let gateway: ReturnType<typeof installGateway> | undefined
   /** The layer last announced in the log, so a mode edit says it once. */
   let announced: Intercept | undefined
-  /**
-   * Installs the dispatcher once and keeps it installed. Under `llm/stream`
-   * `skip()` lets every model request by, so only the egress path is left in
-   * it: a memory service must be masked in either layer (docs/adr/0042).
-   */
+  /** Whether the stream half's one-time warning has been said. */
   let streamWarned = false
   /**
    * The one answer to "which half masks a model request now, if any": `skip`,
@@ -265,6 +268,11 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     enabled: () => engine.active && current().enabled,
     intercept: () => current().intercept,
   })
+  /**
+   * Installs the dispatcher once and keeps it installed. Under `llm/stream`
+   * `skip()` lets every model request by, so only the egress path is left in
+   * it: a memory service must be masked in either layer (docs/adr/0042).
+   */
   const ensureGateway = (): ReturnType<typeof installGateway> => {
     if (gateway) return gateway
     const skip = makeSkip({ owner, sessionOff: (session) => sessions.isOff(session) })

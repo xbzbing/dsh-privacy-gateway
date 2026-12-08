@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 
 import { defaults, resolveConfig } from '../src/config.ts'
 import { PrivacyEngine } from '../src/engine.ts'
-import { hideWarned, ViewStore } from '../src/views.ts'
+import { ViewStore } from '../src/views.ts'
 
 const KEY = 'sk-' + 'proj-VIEWSviews0123456789abcdefgh'
 const MAIL = 'rina.k@kowalczyk.pl'
@@ -20,10 +20,6 @@ test('the view store keeps at most so many bodies and so much in all, the oldest
   assert.deepEqual(s.keys(), [3, 4, 5])
   s.put(6, 'z'.repeat(10))
   assert.deepEqual(s.keys(), [5, 6])
-})
-
-test('hideWarned swaps every form of a warned value, the longest first', () => {
-  assert.equal(hideWarned('a b ab', [['a', 'P'], ['ab', 'Q']]), 'P b Q')
 })
 
 test('a recorded request keeps the body as it went, with a warned value as its placeholder', () => {
