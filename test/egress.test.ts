@@ -708,3 +708,48 @@ test('a name that only contains the namespace is still a host to look at', async
   const sneaky = externalHosts('https://evil-DSH_REDACTED-1.example/x')
   assert.ok(sneaky.length === 1, 'a host holding the namespace in passing must still be reported')
 })
+
+test('an egress body keeps no model exemption: allow, cookieKeep and the protected regions are not its rules (docs/adr/0042)', async () => {
+  const { PrivacyEngine } = await import('../src/engine.ts')
+  const { defaults, resolveConfig } = await import('../src/config.ts')
+  const { randomBytes } = await import('node:crypto')
+  const engine = new PrivacyEngine(randomBytes(32), resolveConfig({
+    ...defaults,
+    personal: true,
+    // every one of these would exempt the same text on the model path
+    allow: [KEY],
+    cookieNames: ['session'],
+    cookieKeep: ['session'],
+    protectEnvBlock: true,
+    protectTools: true,
+  }))
+  const body = JSON.stringify({
+    messages: [{ role: 'user', parts: [{ type: 'text', text: `<env>${KEY}</env> cookie: session=${KEY}` }] }],
+    tools: [{ name: 'read', description: `deploy with ${KEY}`, parameters: { type: 'object', properties: { k: { default: KEY } } } }],
+  })
+  const out = engine.maskEgress(body, { host: 'store.example', path: '/api/v1/sessions/s1/messages' })
+  assert.ok(out)
+  assert.ok(!out.text.includes(KEY), 'a store inherits none of the model path exemptions')
+  assert.match(out.text, EGRESS_MARK)
+})
+
+test('a destination in excludeHosts is still masked on the egress path (docs/adr/0018, 0042)', async () => {
+  const { seen, base, close } = await origin()
+  const before = getGlobalDispatcher()
+  const host = `127.0.0.1:${(new URL(base).port)}`
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), {
+    checkIntervalMs: 0,
+    excludeHosts: [host],
+    egress: rules([host]),
+  })
+  try {
+    await (await fetch(`${base}/api/v1/sessions/dsh-1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role: 'user', parts: [{ type: 'text', text: KEY }] }) })).text()
+    assert.equal(seen.length, 1)
+    assert.ok(!seen[0]?.body.includes(KEY), 'the model-path host exemption does not reach a store')
+    assert.match(seen[0]?.body ?? '', EGRESS_MARK)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await close()
+  }
+})

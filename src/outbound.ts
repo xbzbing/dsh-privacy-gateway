@@ -114,6 +114,17 @@ const MAX_DROPPED = 1024
 const MAX_TARGET = 1024
 /** The longest path the list keeps, an ellipsis included. */
 const MAX_PATH = 96
+/**
+ * The longest destination name kept, and the longest method. A DNS name stops at
+ * 253 characters and a method at a word; anything past these is not a name this
+ * list can group by, and keeping it whole would let a sender decide how much of
+ * the card's memory one row takes (docs/adr/0043).
+ */
+const MAX_HOST = 253
+const MAX_METHOD = 16
+/** What a name past those limits is counted as: still a request, never a name of its own. */
+const OTHER_HOST = '!other'
+const OTHER_METHOD = 'OTHER'
 
 /**
  * A path segment the list keeps as it is: a lower-case word the request path
@@ -194,10 +205,12 @@ export class OutboundTracker {
    */
   begin(request: OutboundRequest): OutboundEntry {
     const session = currentSession()
+    const host = request.host.toLowerCase()
+    const method = request.method.toUpperCase()
     const noted: Noted = {
       at: new Date().toISOString(),
-      host: request.host.toLowerCase(),
-      method: request.method.toUpperCase(),
+      host: host.length <= MAX_HOST ? host : OTHER_HOST,
+      method: method.length <= MAX_METHOD ? method : OTHER_METHOD,
       path: pathOf(request.path),
       bytes: Number.isSafeInteger(request.bytes) && request.bytes > 0 ? request.bytes : 0,
     }

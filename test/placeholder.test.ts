@@ -159,3 +159,14 @@ test('a nested JSON text with escaped brackets is put back too (review of PR #3)
   assert.ok(out.includes(OPENAI), out)
   assert.deepEqual(JSON.parse(out), { cmd: `curl -H ${OPENAI} x` })
 })
+
+test('one placeholder that would stand for two values fails closed instead of restoring either (docs/adr/0002)', async () => {
+  const { ValueTable } = await import('../src/redact/known.ts')
+  const table = new ValueTable(10)
+  const placeholder = '⟦DSH_REDACTED:API_KEY_abcdefgh⟧'
+  table.put(placeholder, 'API_KEY', 'sk-' + 'first0123456789abcdef')
+  // the same tag for another value is a 40-bit collision: restoring either would
+  // send the other's value, so the masker stops the request instead
+  assert.throws(() => table.put(placeholder, 'API_KEY', 'sk-' + 'second0123456789abcde'), /placeholder collision/)
+  assert.equal(table.get(placeholder), 'sk-' + 'first0123456789abcdef', 'the value already there is kept')
+})

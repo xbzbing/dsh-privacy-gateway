@@ -932,6 +932,18 @@ export class MaskingDispatcher extends Dispatcher {
    * reject, and nothing it reports quotes the body.
    */
   async #intercept(opts: Options, handler: Handler, out: OutboundEntry | undefined): Promise<void> {
+    // Nothing below may leave a request hanging: this is called with `void`, so a
+    // rejection here would be an unhandled one and the caller would wait for a
+    // reply that never comes (docs/adr/0005).
+    try {
+      await this.#interceptOne(opts, handler, out)
+    } catch (err) {
+      out?.verdict('refused')
+      failRequest(handler, err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  async #interceptOne(opts: Options, handler: Handler, out: OutboundEntry | undefined): Promise<void> {
     const buffered = new BufferedRequest(handler, opts.body)
     handler = buffered.handler
     let exchange: Exchange | null = null

@@ -1486,3 +1486,46 @@ test('a reply past the size this process holds fails the reply rather than growi
     await o.close()
   }
 })
+
+test('an outbound list that throws neither holds a request nor keeps quiet about it (docs/adr/0043)', async () => {
+  const o = await origin((_s, res) => res.end('{}'))
+  const before = getGlobalDispatcher()
+  const warnings: unknown[][] = []
+  // one list that cannot note a request, one that cannot record its outcome
+  const broken = {
+    begin: () => { throw new Error('begin is broken') },
+    snapshot: () => ({ since: '', requests: 0, hosts: [], recent: [], dropped: { hosts: 0, requests: 0, bytes: 0, capped: false } }),
+  } as unknown as OutboundTracker
+  let gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, outbound: broken, logger: { warn: (...a: unknown[]) => warnings.push(a) } })
+  try {
+    for (let i = 0; i < 3; i++) {
+      const res = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })
+      assert.equal(res.status, 200, 'the request went')
+      await res.text()
+    }
+    assert.equal(o.seen.length, 3)
+    const said = warnings.filter((w) => String(w[0]).includes('the outbound list failed'))
+    assert.equal(said.length, 1, 'said once, not once per request')
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+  }
+  // the outcome side: a verdict that throws is swallowed the same way
+  const tracker = new OutboundTracker()
+  const brokenVerdict = {
+    begin: () => ({ verdict: () => { throw new Error('verdict is broken') } }),
+    snapshot: () => tracker.snapshot(),
+  } as unknown as OutboundTracker
+  warnings.length = 0
+  gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, outbound: brokenVerdict, logger: { warn: (...a: unknown[]) => warnings.push(a) } })
+  try {
+    const res = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })
+    assert.equal(res.status, 200)
+    await res.text()
+    assert.equal(warnings.filter((w) => String(w[0]).includes('the outbound list failed')).length, 1)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await o.close()
+  }
+})
