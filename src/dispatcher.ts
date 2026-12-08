@@ -10,7 +10,8 @@ import type { OutboundEntry, OutboundTracker } from './outbound.ts'
 import { bypassedProvider, inModelCall } from './providers.ts'
 import { codingsOf, decodeBody, UnknownCoding } from './transport/coding.ts'
 import { ReplyDecoder } from './transport/decoder.ts'
-import { BufferedRequest, RequestController } from './transport/request.ts'
+import { MAX_MODEL_BODY_BYTES, MAX_REPLY_BYTES, ReplyTooLarge } from './transport/limits.ts'
+import { BodyTooLarge, BufferedRequest, RequestController } from './transport/request.ts'
 import { connectTarget, isTunnel, requestInfo, targetHost } from './transport/target.ts'
 import { editHeaders, failRequest, headerValue } from './transport/wire.ts'
 
@@ -65,6 +66,10 @@ export interface MaskingDispatcherOptions {
    * here, and the outbound list must not call it "sent as it came".
    */
   delegated?: () => boolean
+  /** The most bytes one model request body may hold (docs/adr/0044); the tests need it small. */
+  maxBodyBytes?: number
+  /** The most bytes one reply may hold while it is restored (docs/adr/0044). */
+  maxReplyBytes?: number
   logger?: GatewayLogger
 }
 
@@ -212,10 +217,14 @@ class RestoringHandler implements Handler {
   readonly #exchange: Exchange
   readonly #finish: () => void
   readonly #logger: GatewayLogger | undefined
+  /** The most bytes this reply may hold while it is kept (docs/adr/0044). */
+  readonly #limit: number
   #mode: ReplyMode = 'pass'
   #stream: ReturnType<Exchange['streamRestorer']> | undefined
   #lines: { decoder: InstanceType<typeof TextDecoder>; buf: string } | undefined
   #chunks: Buffer[] = []
+  /** The bytes those chunks hold, so the reply can stop at the size this process holds (docs/adr/0044). */
+  #held = 0
   #view: Controller | undefined
   #decoder: ReplyDecoder | undefined
   #trailers: IncomingHeaders | undefined
@@ -227,11 +236,12 @@ class RestoringHandler implements Handler {
   /** The reply ended or failed, as the downstream handler was told: nothing more goes to it. */
   #done = false
 
-  constructor(next: Handler, exchange: Exchange, logger: GatewayLogger | undefined, controller: RequestController, finish: () => void) {
+  constructor(next: Handler, exchange: Exchange, logger: GatewayLogger | undefined, controller: RequestController, finish: () => void, limit = MAX_REPLY_BYTES) {
     this.#next = next
     this.#exchange = exchange
     this.#finish = finish
     this.#logger = logger
+    this.#limit = limit
     this.#controller = controller
     controller.onAbort = (err) => this.#fail(err)
     controller.onResume = () => {
@@ -274,9 +284,10 @@ class RestoringHandler implements Handler {
           codings,
           (b) => this.#plain(b),
           () => this.#end(),
-          () => this.#fail(new PrivacyGatewayError('the reply is not in the content-encoding it names')),
+          (err: Error) => this.#fail(err instanceof ReplyTooLarge ? err : new PrivacyGatewayError('the reply is not in the content-encoding it names')),
           () => this.#controller.paused || this.#done || this.#controller.aborted,
           () => this.#resumeInput(),
+          MAX_REPLY_BYTES,
         )
         if (this.#decoder === undefined) this.#logger?.warn(`dsh-privacy-gateway: reply is ${codings.join(', ')}-encoded, placeholders in it are not restored`)
       }
@@ -312,6 +323,14 @@ class RestoringHandler implements Handler {
   #plain(chunk: Buffer): void {
     if (this.#done) return
     if (this.#mode === 'whole') {
+      // A reply held to be restored is held whole: a vendor that sends more
+      // than this fails its own reply rather than sizing this process
+      // (docs/adr/0044).
+      this.#held += chunk.length
+      if (this.#held > this.#limit) {
+        this.#fail(new ReplyTooLarge(this.#limit))
+        return
+      }
       this.#chunks.push(chunk)
       return
     }
@@ -346,6 +365,12 @@ class RestoringHandler implements Handler {
     const l = this.#lines
     if (!l) return ''
     l.buf += chunk === undefined ? l.decoder.decode() : l.decoder.decode(chunk, { stream: true })
+    // One line is one JSON document; a reply that never ends a line must not
+    // grow this buffer without bound (docs/adr/0044).
+    if (l.buf.length > this.#limit) {
+      this.#fail(new ReplyTooLarge(this.#limit))
+      return ''
+    }
     const cut = chunk === undefined ? l.buf.length : l.buf.lastIndexOf('\n') + 1
     if (cut === 0) return ''
     const ready = l.buf.slice(0, cut)
@@ -386,6 +411,7 @@ class RestoringHandler implements Handler {
     } else if (this.#mode === 'whole') {
       const raw = Buffer.concat(this.#chunks)
       this.#chunks = []
+      this.#held = 0
       let body: Buffer = raw
       try {
         body = Buffer.from(this.#exchange.restoreBody(utf8.decode(raw)), 'utf8')
@@ -402,10 +428,12 @@ class RestoringHandler implements Handler {
   /** The decoder failed: the reply is cut off upstream and fails downstream. */
   #fail(err: Error): void {
     if (this.#done) return
+    if (err instanceof ReplyTooLarge) this.#logger?.warn(`dsh-privacy-gateway: ${err.message}; the reply is not restored and fails downstream`)
     this.#done = true
     this.#decoder?.destroy()
     this.#output = []
     this.#chunks = []
+    this.#held = 0
     this.#finish()
     try {
       this.#view?.abort(err)
@@ -421,6 +449,7 @@ class RestoringHandler implements Handler {
     this.#decoder?.destroy()
     this.#output = []
     this.#chunks = []
+    this.#held = 0
     this.#finish()
     this.#next.onResponseError?.(this.#view ?? controller, err)
   }
@@ -495,6 +524,8 @@ export class MaskingDispatcher extends Dispatcher {
   readonly #egress: EgressInterceptor | undefined
   readonly #outbound: OutboundTracker | undefined
   readonly #delegated: (() => boolean) | undefined
+  readonly #maxBodyBytes: number
+  readonly #maxReplyBytes: number
   readonly #logger: GatewayLogger | undefined
   /** Whether the outbound list has already said it failed: one line, not one per request (docs/adr/0043). */
   #outboundWarned = false
@@ -526,6 +557,8 @@ export class MaskingDispatcher extends Dispatcher {
     this.#skip = options.skip
     this.#outbound = options.outbound
     this.#delegated = options.delegated
+    this.#maxBodyBytes = options.maxBodyBytes ?? MAX_MODEL_BODY_BYTES
+    this.#maxReplyBytes = options.maxReplyBytes ?? MAX_REPLY_BYTES
     this.#announceExcluded = options.announceExcluded
     // a logger that throws must not keep a failed request from failing
     this.#logger = options.logger && quiet(options.logger)
@@ -900,13 +933,21 @@ export class MaskingDispatcher extends Dispatcher {
     try {
       let raw: Buffer
       try {
-        raw = await buffered.read()
+        raw = await buffered.read(this.#maxBodyBytes)
         if (buffered.controller.aborted) {
           // the caller took the request back before it was read: nothing went out
           out?.verdict('refused')
           return
         }
       } catch (err) {
+        if (err instanceof BodyTooLarge) {
+          // A body past the size this process holds is not sent: the cap is part
+          // of the same rule as a body it cannot read (docs/adr/0005, 0044).
+          this.#logger?.warn(`dsh-privacy-gateway: request body is past the ${err.limit}-byte limit, request not sent`)
+          out?.verdict('refused')
+          failRequest(handler, new PrivacyGatewayError('the request body is past the size this gateway holds, request not sent'))
+          return
+        }
         // the caller's own body stream failed: its error goes back to it, and nothing is sent
         out?.verdict('refused')
         failRequest(handler, err instanceof Error ? err : new Error(String(err)))
@@ -917,8 +958,14 @@ export class MaskingDispatcher extends Dispatcher {
       let plain = raw
       if (codings.length > 0) {
         try {
-          plain = decodeBody(raw, codings)
+          plain = decodeBody(raw, codings, this.#maxBodyBytes)
         } catch (err) {
+          if (err instanceof BodyTooLarge) {
+            this.#logger?.warn(`dsh-privacy-gateway: request body decodes past the ${err.limit}-byte limit, request not sent`)
+            out?.verdict('refused')
+            failRequest(handler, new PrivacyGatewayError('the request body is past the size this gateway holds, request not sent'))
+            return
+          }
           const what = err instanceof UnknownCoding ? err.message : `a body that is not ${codings.join(', ')}-encoded as it says`
           this.#logger?.warn(`dsh-privacy-gateway: ${what}, request not sent`)
           out?.verdict('refused')
@@ -974,7 +1021,7 @@ export class MaskingDispatcher extends Dispatcher {
       failRequest(handler, new PrivacyGatewayError('masking failed, request not sent'))
       return
     }
-    const h = exchange === null ? handler : new RestoringHandler(handler, exchange, this.#logger, buffered.controller, finish)
+    const h = exchange === null ? handler : new RestoringHandler(handler, exchange, this.#logger, buffered.controller, finish, this.#maxReplyBytes)
     if (exchange === null) buffered.controller.onAbort = (err) => h.onResponseError?.(buffered.controller, err)
     try {
       to.dispatch(next, buffered.bridge(h))

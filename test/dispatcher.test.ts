@@ -1432,3 +1432,57 @@ test('check() does not adopt a closed dispatcher that took the slot', async () =
     g.dispose()
   }
 })
+
+test('a model body past the size this process holds is refused, before and after its coding (docs/adr/0044)', async () => {
+  const o = await origin((s, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, echo: s.body.length }))
+  })
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(new PrivacyEngine(randomBytes(32), defaults), { checkIntervalMs: 0, maxBodyBytes: 4096 })
+  try {
+    // the body as it stands is past the cap: it is not read to the end, so the fetch fails
+    await assert.rejects(
+      fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat('x'.repeat(8192)) }),
+      /fetch failed/,
+    )
+    assert.equal(o.seen.length, 0, 'nothing reached the origin')
+    // a small body that decodes past it: the same cap, taken off after the coding
+    const bomb = zlib.gzipSync(Buffer.from(chat('y'.repeat(65536)), 'utf8'))
+    assert.ok(bomb.length < 4096, 'the compressed body itself is small')
+    await assert.rejects(
+      fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: bomb }),
+      /fetch failed/,
+    )
+    assert.equal(o.seen.length, 0, 'a body that decodes past the cap is not sent either')
+    // a request under it still goes, so the cap is a cap and not a switch
+    const ok = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat('short') })
+    assert.equal(ok.status, 200)
+    assert.equal(o.seen.length, 1)
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await o.close()
+  }
+})
+
+test('a reply past the size this process holds fails the reply rather than growing here (docs/adr/0044)', async () => {
+  const big = JSON.stringify({ messages: [{ role: 'assistant', content: 'z'.repeat(8192) }] })
+  const o = await origin((_s, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(big) })
+    res.end(big)
+  })
+  const before = getGlobalDispatcher()
+  const gateway = installGateway(restoring(), { checkIntervalMs: 0, maxReplyBytes: 4096 })
+  try {
+    await assert.rejects(async () => {
+      const res = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: chat(OPENAI) })
+      await res.text()
+    })
+    assert.equal(o.seen.length, 1, 'the reply was read from the origin and stopped at the cap')
+  } finally {
+    gateway.dispose()
+    setGlobalDispatcher(before)
+    await o.close()
+  }
+})
