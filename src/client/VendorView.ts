@@ -4,6 +4,7 @@ import { createElement as h, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import type { MaskRecord, ValueRecord } from '../records.ts'
+import { useLive } from './live.ts'
 import type { T } from './locales.ts'
 import { failureText, fetchVendorView, type ClientCtx, type Failure } from './rpc.ts'
 import { bodyLines, hintOf, valuesKey, viewLines, type ViewLine } from './view.ts'
@@ -30,15 +31,15 @@ export function VendorView(props: { ctx: ClientCtx; t: T; record: MaskRecord; on
   const { ctx, t, record } = props
   const [state, setState] = useState<State>({ status: 'loading' })
   const [onlyChanged, setOnlyChanged] = useState(true)
+  const live = useLive()
   useEffect(() => {
-    const ac = new AbortController()
+    const signal = live.next()
     setState({ status: 'loading' })
-    void fetchVendorView(ctx, record.key, ac.signal).then((r) => {
-      if (ac.signal.aborted) return
+    void fetchVendorView(ctx, record.key, signal).then((r) => {
+      if (signal.aborted) return
       setState(!r.ok ? { status: 'error', failure: r.failure } : r.value === null ? { status: 'gone' } : { status: 'ready', body: r.value })
     })
-    return () => ac.abort()
-  }, [ctx, record.key])
+  }, [ctx, record.key, live])
   // the card refreshes every 15 s and hands over a new record object each time; a body of up to 4 MiB is
   // worked over again only when the record or its placeholders are different
   const values = valuesKey(record.values)

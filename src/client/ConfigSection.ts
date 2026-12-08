@@ -21,6 +21,7 @@ import type { ReactNode } from 'react'
 
 import { CountField, Fold, ListEditor, Row, Select, SwitchControl } from './configControls.ts'
 import { choiceValue, countValue, FIELDS, GROUPS, groupSummary, inline, listValue, pickedSummary, riskOf, switchValue, type FieldSpec, type GroupId, type RiskyChange } from './fields.ts'
+import { useLive } from './live.ts'
 import type { Key, T } from './locales.ts'
 import { configForms, findNamespace } from './panelConfig.ts'
 import { excludeChoices, toggleExcluded } from './providerChoice.ts'
@@ -155,15 +156,15 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
   const saved = state?.value ?? {}
   // what each field shows and the next change starts from: the saved value, or the one still on its way
   const value = (k: FieldSpec['key']): unknown => queue.latest(k, saved[k])
+  const live = useLive()
   useEffect(() => {
-    const abort = new AbortController()
-    void fetchProviders(ctx, abort.signal).then((r) => {
-      if (abort.signal.aborted) return
+    const signal = live.next()
+    void fetchProviders(ctx, signal).then((r) => {
+      if (signal.aborted) return
       setUnavailable(!r.ok)
       setProviders(r.ok ? r.value : [])
     })
-    return () => abort.abort()
-  }, [ctx, tries])
+  }, [ctx, tries, live])
   if (!form) return h('div', { className: 'pgw-empty' }, t('cfg.unavailable'))
   // a form that is there but not ready (the settings service refused the value)
   // shows defaults that are not the saved ones: say it is still being read
