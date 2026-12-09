@@ -69,6 +69,20 @@ test('a code sample building a cookie leaves its fields and the JSON after it', 
   assert.equal(masker.maskText(text).n, 0)
 })
 
+test('an unclosed cookie object masks nothing: a diff’s brace is no cookie dict', () => {
+  // a patch hunk opens COOKIE_FAILURE_CODES and shows no `}`; its 4 KB window
+  // ran through the code after it, and a pair there once became a cookie value
+  // that the value table then masked wherever it appeared (docs/adr/0010)
+  let text = 'const COOKIE_FAILURE_CODES = {\n'
+  while (text.length < 4200) text += `  'code${text.length}': 'value${text.length}',\n`
+  text += "\n... next hunk ...\nsetSource(kind === 'panel' ? 'panel' : 'deploy')\n"
+  const { masker, table } = setup()
+  const out = masker.maskText(text)
+  assert.equal(out.n, 0)
+  assert.equal(table.size, 0)
+  assert.ok(out.text.includes("'panel' : 'deploy'"), out.text.slice(-120))
+})
+
 test('a dict of cookies masks a value with a brace in it', () => {
   const v = 'ab}cd8f9g0h1'
   check(`cookies={"sess": "${v}"}`, [v])

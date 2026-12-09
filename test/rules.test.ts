@@ -116,6 +116,21 @@ test('CJK names for a password or a key mask what follows them', () => {
   for (const [text, v] of cases) assert.deepEqual(masked(text), [v], text)
   assert.deepEqual(masked('密钥为 2048 位'), [])
   assert.deepEqual(masked('token 是 expired'), [])
+  // a file's name after the name is the file's, not a value (docs/adr/0026)
+  for (const f of ['styles.css', ['design', 'system', 'v2'].join('-') + '.css', ['model', 'int8'].join('.') + '.onnx', ['main', 'v2'].join('-') + '.ts']) {
+    for (const text of [`令牌：${f}`, `密码：${f}`, `密钥为 ${f}`]) assert.deepEqual(masked(text), [], text)
+  }
+})
+
+test('a name in code after a KEY field is no key (docs/adr/0038)', () => {
+  // a localStorage key and a CSS custom property: lower-case words joined by - _ or .
+  const app = ['my', 'app'].join('.')
+  for (const k of [`${app}.panel.grouping`, `${app}.panel.workline.view`, `${app}.theme.dark`]) assert.deepEqual(masked(`const VIEW_KEY = '${k}'`), [], k)
+  // a key keeps a capital, a digit blob or one run of 16 characters or more
+  const value = 'xk2f' + '9d8s' + '7a6q5w'
+  assert.deepEqual(masked(`const API_KEY = '${value}'`), [value])
+  const oneRun = ['correct', 'horse', 'battery', 'staple'].join('')
+  assert.deepEqual(masked(`const SOME_KEY = '${oneRun}'`), [oneRun])
 })
 
 test('a secret shorter than 8 characters is no value: it is guessed in no time, and masking it promises what is not there', () => {

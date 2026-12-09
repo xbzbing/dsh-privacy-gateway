@@ -144,9 +144,15 @@ function quotedEnd(c: Ctx, i: number, quote: string): number {
 }
 
 /**
- * The end of the object whose `{` is s[i]: the `}` that matches it, or the cap
- * where it is not closed. A `}` inside a quoted value is no end, and a quote
- * may be written escaped (\"…\", a JSON string holding JSON).
+ * The end of the object whose `{` is s[i]: the `}` that matches it, or -1 where
+ * it is not closed within the cap. A `}` inside a quoted value is no end, and a
+ * quote may be written escaped (\"…\", a JSON string holding JSON).
+ *
+ * A slice cut at the cap is no object: a diff's hunk often opens a `{` whose
+ * `}` is not in the text, and the slice then runs through the code after it.
+ * Reading that code's `'name' : 'value'` pairs as cookies put its strings in
+ * the value table, which masked them as cookie values in every request after
+ * (docs/adr/0010).
  */
 function objectEnd(c: Ctx, i: number): number {
   const s = c.s
@@ -164,7 +170,7 @@ function objectEnd(c: Ctx, i: number): number {
     else if (ch === '}' && --depth === 0) return k
     k++
   }
-  return cap
+  return -1
 }
 
 /**
@@ -187,6 +193,12 @@ function namedFields(c: Ctx): void {
     let i = m.index + m[0].length
     if (s[i] === '{') {
       const end = objectEnd(c, i)
+      // not an object this can read: its `}` is outside the window, so any
+      // pair after it is another field's or another line's, not a cookie's
+      if (end < 0) {
+        read = i + 1
+        continue
+      }
       const body = s.slice(i, end)
       // a cookie written as an object: only its value is a cookie's (docs/adr/0010)
       if (isCookieObject(body)) cookieObject(c, body, i, true)

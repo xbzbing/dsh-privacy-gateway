@@ -50,13 +50,13 @@ test('named relative file paths survive text, JSON, YAML and TOML without learni
   }
 })
 
-test('the English file exemption does not extend to CJK wordings or backslash paths', () => {
+test('the file exemption reaches CJK wordings too; backslash paths stay out', () => {
   for (const content of [`密钥为 ${TOKENS}`, `密码：${TOKENS}`, `api_key 为 ${TOKENS}`]) {
     for (const escaped of [false, true]) {
       const { masker } = setup()
       const result = masker.maskText(escaped ? JSON.stringify({ command: content }) : content, escaped)
-      assert.equal(result.n, 1)
-      assert.ok(!result.text.includes(TOKENS))
+      assert.equal(result.n, 0)
+      assert.equal(result.text, escaped ? JSON.stringify({ command: content }) : content)
     }
   }
   const backslash = String.fromCharCode(92)

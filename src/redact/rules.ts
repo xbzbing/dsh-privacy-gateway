@@ -4,7 +4,10 @@
  * host's display mask knows added (design §5.1). A rule's value is its
  * pattern's group 1 when it has one, else all of what it matches.
  */
-import { ALNUM, TOKEN_CH, basicValue, bearerValue, fieldAt, keyAt, namedAt, namedValue, notASlug, notAVariable, pemBody, secretValue } from './checks.ts'
+import {
+  ALNUM, TOKEN_CH, basicValue, bearerValue, dottedSlugValue, fieldAt, fileNameValue, keyAt, namedAt, namedValue, notASlug, notAVariable,
+  pemBody, secretValue,
+} from './checks.ts'
 import { chineseID, emailAt, hiddenInURL, luhn, phoneAt, realEmail } from './personal.ts'
 import { tunnelValue, upperCredentialAt } from './credentials.ts'
 import { phoneContextAllowed } from './phones.ts'
@@ -176,7 +179,9 @@ export const rules: readonly Rule[] = [
   s({
     kind: 'SECRET',
     re: new RegExp(`[A-Za-z0-9_.-]{1,128}_(?:KEY|PASS)${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_CH}{8,${MAX_SECRET}})(?!${SECRET_CH})`, 'yd'),
-    fold: ['_key', '_pass'], anchor: envField, ok: namedValue, at: upperCredentialAt,
+    // a localStorage key or a CSS custom property named GROUPING_KEY = 'dsh-…'
+    // is a name: lower-case words joined by - _ or . (docs/adr/0038)
+    fold: ['_key', '_pass'], anchor: envField, ok: (v) => namedValue(v) && !dottedSlugValue(v), at: upperCredentialAt,
   }),
   s({
     kind: 'SECRET',
@@ -199,7 +204,8 @@ export const rules: readonly Rule[] = [
     at: fieldAt,
   }),
   // a password after its name in Chinese, Japanese or Korean: 密码：786kih, 密碼是 hunter2
-  s({ kind: 'PASSWORD', re: cjkNamed(CJK_PASSWORD_NAMES), fold: lower(CJK_PASSWORD_NAMES), anchor: at, ok: notAVariable }),
+  // a file's name is no password either: 密码：tokens.txt (docs/adr/0026)
+  s({ kind: 'PASSWORD', re: cjkNamed(CJK_PASSWORD_NAMES), fold: lower(CJK_PASSWORD_NAMES), anchor: at, ok: (v) => notAVariable(v) && !fileNameValue(v) }),
   // a key, a secret or a token after its name the same way: 密钥为 …, 令牌是 …
   s({ kind: 'SECRET', re: cjkNamed(CJK_KEY_NAMES), fold: lower(CJK_KEY_NAMES), anchor: at, at: keyAt }),
   // A bare key must not be the suffix of projectKey; explicit credential names keep their optional key suffix.

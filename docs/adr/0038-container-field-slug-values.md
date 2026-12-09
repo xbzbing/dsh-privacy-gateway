@@ -28,3 +28,12 @@ issue #4：`export const GATEWAY_CREDENTIAL_HEADER = 'x-dsh-auth-gateway-…'` �
 英文名称与中文分隔符组合中的裸 `key` 增加字段左边界：前一字符不得是 ASCII 字母、数字、下划线、点或连字符，与已有冒号/等号裸 `key` 规则一致。避免把 `projectKey：`、`lookup_key是` 的后缀当成密语词；`SECRET_NAMES` 中的明确密语名称仍可带以 `key` 结尾的字段扩展（中间最多 64 个 ASCII 字段字符，或一个空格），保留 `secretKey`、`tokenSigningKey`、`passwordDerivedKey`、`credentialKey` 等原有识别，不泛化任意字段后缀。`keyAt` 值判定不变，不引入容器词或 URL 豁免；厂商密钥、URL 内密码、已知值和自定义敏感词仍独立脱敏。
 
 误报值已经进入进程级值表时，只改配置不会清除映射。本修复不自动回溯删除：同一值也可能曾作为真实凭据出现，自动删除会失去 `known` 保护并影响在途回复还原。安装修复版并重新加载插件后，新引擎清除旧内存；这也会失去只靠 `known` 识别的真实值，旧占位符在重新遇到原值前可能无法还原，沿用 ADR-0009 的边界。已有会话日志与脱敏记录不重写。
+
+## 补充（2026-12-09）：`*_KEY =` 的点分 slug 是名字
+
+会话里 `const GROUPING_KEY = 'dsh-my-superagent.panel.tasks.grouping.wv'`、`const VIEW_KEY = 'dsh-my-superagent.panel.workline-view.wv'` 被判成 SECRET（263 / 234 次请求）：末位词 `KEY` 是密语词，值 32 / 35 字符、全小写，`namedValue` 的「≥16 字符」把它当密钥。它们其实是 localStorage 键名，`shape` 打开时模型看到同形假名，写回代码会让面板读不到设置。
+
+- `_KEY` / `_PASS` 环境字段规则（`upperCredentialAt`，`ok: namedValue`）加一条：值是 `dottedSlugValue`（全小写，按 `-` `_` `.` 分段，每段短于 16 字符）时不脱敏。localStorage 键名与 CSS 自定义属性都是这个形状；随机密钥不会长成「字典词用点连起来」。
+- 不动 `slugValue` 与容器词表：`GATEWAY_CREDENTIAL_HEADER` 那条决策保持不变；本次只处理末位是密语词、值却是名字的 `*_KEY` / `*_PASS` 字段。
+- 仍然脱敏：单段 ≥16 字符（`correcthorsebatterystaple`）、含大写或数字块、`API_KEY = 'xk2f9d8s7a6q5w'` 这类随机值；`_KEY` / `_PASS` 之外的字段名与中文路径不变。
+- 残余误伤：恰好是点分小写 slug 的真口令（`my-app.secret-v2`）会放行，用 `allow` 兜底；与 ADR-0036 的取舍一致。

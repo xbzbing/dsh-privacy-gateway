@@ -89,7 +89,9 @@ const QUANTITY_UNITS = ['位', '比特', '字节', '字節', '个', '個', '次'
  */
 export function keyAt(s: string, a: number, b: number): boolean {
   const v = s.slice(a, b)
-  if (pathValue(v) || versionValue(v)) return false
+  // a file's name is a name in every wording: 令牌：styles.css is a design
+  // token's file, not a token (docs/adr/0026)
+  if (pathValue(v) || versionValue(v) || fileNameValue(v)) return false
   if (keyValue(v)) return true
   if (v.length < 6 || !onlyOf(v, DIGITS)) return false
   const before = trimEnd(s.slice(0, a), ' \t"\'“「\\')
@@ -136,6 +138,18 @@ export function slugValue(v: string): boolean {
   if (!/^[a-z][a-z_-]*$/.test(v)) return false
   const parts = v.split(/[-_]/)
   return parts.length >= 2 && parts.every((w) => w.length > 0 && w.length < 16)
+}
+
+/**
+ * A name written as lower-case words joined by - _ or . and nothing else (a
+ * localStorage key, a CSS custom property): the same test as `slugValue` for
+ * the wordings that dots join, `dsh-my-superagent.panel.tasks.grouping`. A key
+ * keeps a capital, a digit run or one segment of 16 characters or more, so a
+ * dotted slug found after `*_KEY =` is a name and not a key (docs/adr/0038).
+ */
+export function dottedSlugValue(v: string): boolean {
+  if (!/^[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+$/.test(v)) return false
+  return v.split(/[-_.]/).every((w) => w.length > 0 && w.length < 16)
 }
 
 /**
@@ -252,6 +266,14 @@ const FILE_EXT = new Set(
 )
 
 /**
+ * The extensions a file's name may have and be no secret: `FILE_EXT`, and the
+ * source files a tree keeps by the thousand, whose names a document writes
+ * after a word like 令牌 (a design token's stylesheet) without meaning a value
+ * (docs/adr/0026).
+ */
+const FILE_NAME_EXT = new Set([...FILE_EXT, ...SOURCE_EXT])
+
+/**
  * A file's name, not a value: a field called key or password holding a model's
  * file name (ComfyUI's PowerShell dump of a workflow has one after $key for
  * every node it loads, issue #1) names a model a run loads, and no secret is
@@ -262,7 +284,7 @@ const FILE_EXT = new Set(
 export function fileNameValue(v: string): boolean {
   if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(v)) return false
   const dot = v.lastIndexOf('.')
-  return dot > v.lastIndexOf('/') + 1 && dot < v.length - 1 && FILE_EXT.has(v.slice(dot + 1).toLowerCase())
+  return dot > v.lastIndexOf('/') + 1 && dot < v.length - 1 && FILE_NAME_EXT.has(v.slice(dot + 1).toLowerCase())
 }
 
 /**
