@@ -49,6 +49,16 @@ export const MAX_PLACEHOLDER = OPEN.length + NAMESPACE.length + 1 + MAX_KIND + 1
 /** A body's pattern, as the masker writes it and as a model may write it back in another case. */
 const BODY_SOURCE = `(${NAMESPACE}|${EGRESS_NAMESPACE})[ \\t]*:[ \\t]*([A-Za-z][A-Za-z0-9_]{0,${MAX_KIND - 1}})[ \\t]*_[ \\t]*([A-Za-z2-7]{8})`
 
+/**
+ * The colon shape: a body of exactly one kind and one hash. The brackets may be
+ * gone, as they may in `bodies`: a JSON text writes them as `\u27e6`, and the
+ * masker reads such a string without a decoded view when it is no tool argument.
+ */
+const STALE = new RegExp(
+  `(?:${OPEN}[ \\t]*)?(${NAMESPACE}|${EGRESS_NAMESPACE})[ \\t]*:[ \\t]*([A-Za-z][A-Za-z0-9_]{0,${MAX_KIND - 1}})[ \\t]*:[ \\t]*([A-Za-z2-7]{8})(?:[ \\t]*${CLOSE})?`,
+  'gi',
+)
+
 /** A body of one text: no `g`, so reading one leaves no place for the next read to start. */
 const BODY_ONE = new RegExp(BODY_SOURCE, 'i')
 
@@ -134,6 +144,33 @@ export function hasPlaceholder(s: string): boolean {
   // a plain test rather than an upper-cased copy: this runs on every string of
   // every request, and long tool output would be copied whole for it
   return ANY_NAMESPACE.test(s)
+}
+
+/** A placeholder in the colon shape ADR-0037 rejected, as a text written before it may quote one. */
+export interface Stale {
+  start: number
+  end: number
+  kind: string
+}
+
+/**
+ * `⟦DSH_REDACTED:KIND:hash⟧`, the shape this decision weighed and turned down.
+ * A memory or a document written before the `_` form may quote one, and a model
+ * may write one from the same text: the masker must not read `KIND:` as a name
+ * and mask the hash again, which puts a placeholder inside a placeholder and
+ * loses what the text said (docs/adr/0037).
+ *
+ * Protection only: the gateway never writes one, never restores a value from
+ * it, and never counts it as a placeholder. The hash is exactly the eight
+ * base32 characters `bodies` reads, so wrapping a value between the brackets is
+ * no way past the rules.
+ */
+export function stalePlaceholders(s: string): Stale[] {
+  if (!s.includes(NAMESPACE) && !s.includes(EGRESS_NAMESPACE)) return []
+  STALE.lastIndex = 0
+  const out: Stale[] = []
+  for (const m of s.matchAll(STALE)) out.push({ start: m.index, end: m.index + m[0].length, kind: (m[2] as string).toUpperCase() })
+  return out
 }
 
 /**

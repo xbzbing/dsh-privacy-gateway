@@ -99,6 +99,36 @@ test('a placeholder does not mask itself, whatever case or escape it came back i
   assert.equal(out.text, body)
 })
 
+test('a placeholder quoted in the colon form is not masked again (docs/adr/0037)', () => {
+  const hash = 'h4vg' + '72kd'
+  // a memory written before the `_` form quotes one; `SECRET:` used to read as a
+  // name, and the hash went as a new placeholder inside the brackets
+  for (const kind of ['SECRET', 'API_KEY', 'PASSWORD']) {
+    const s = `例如 ⟦DSH_REDACTED:${kind}:${hash}⟧、后续`
+    const out = setup().masker.maskText(s)
+    assert.equal(out.n, 0, s)
+    assert.equal(out.text, s, s)
+  }
+  // the brackets may go as JSON escapes: the decoded view is what is read
+  const escaped = `\\u27e6DSH_REDACTED:SECRET:${hash}\\u27e7`
+  const body = JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `见 ${escaped}` }] })
+  const out = setup().masker.maskJSON(body)
+  assert.ok(out)
+  assert.equal(out.n, 0)
+  assert.equal(out.text, body)
+  // a body that is no eight-character hash is no placeholder: a value wrapped in
+  // the brackets is still found, so this is no way past the rules
+  const wrapped = `例如 ⟦DSH_REDACTED:SECRET:${OPENAI}⟧`
+  const masked = setup().masker.maskText(wrapped)
+  assert.equal(masked.n, 1)
+  assert.ok(!masked.text.includes(OPENAI))
+  // the colon form is never put back and never counted: the gateway writes none
+  const p = `⟦DSH_REDACTED:SECRET:${hash}⟧`
+  const tally = newTally()
+  assert.equal(setup().restorer.restoreText(`见 ${p}`, false, tally), `见 ${p}`)
+  assert.equal(tally.unmapped, 0)
+})
+
 test('a reply keeps a template’s own braces as they are, and counts no unmapped placeholder', () => {
   const { masker, restorer } = setup()
   const p = masker.placeholder('API_KEY', OPENAI)

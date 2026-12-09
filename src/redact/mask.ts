@@ -4,7 +4,7 @@ import { noIDs, noNumbers, PERSONAL_KINDS, type Finder, type Found } from './ids
 import { multilineSpans } from './multiline.ts'
 import { egressTagFrom, egressTagOf, tagOf } from './key.ts'
 import type { KnownSpan, ValueTable } from './known.ts'
-import { bodies, hasPlaceholder, NAMESPACE } from './placeholder.ts'
+import { bodies, hasPlaceholder, NAMESPACE, stalePlaceholders } from './placeholder.ts'
 import { KNOWN_KIND_SET } from './kinds.ts'
 import { rules } from './rules.ts'
 import { CRYPTO_BUDGET, MAX_KEYPAIR_TEXT, cryptoSpans, publicWalletHex, type CryptoBudget } from './crypto.ts'
@@ -555,7 +555,15 @@ export class Masker {
     if (view !== undefined) {
       const seen = bodies(view.text)
       if (seen.length > 0) fixed.push(...inRaw(raw, view, seen.filter((b) => ours(b.kind)).map((b) => ({ ...b, by: 'known' as const }))))
-    } else if (hasPlaceholder(raw)) fixed.push(...bodies(raw).filter((b) => ours(b.kind)))
+      // the colon shape a text written before the `_` form quotes: masking its
+      // hash again would nest a placeholder in a placeholder (ADR-0037)
+      const stale = stalePlaceholders(view.text).filter((s) => KNOWN_KIND_SET.has(s.kind))
+      if (stale.length > 0) fixed.push(...inRaw(raw, view, stale.map((s) => ({ ...s, by: 'known' as const }))))
+    } else {
+      if (hasPlaceholder(raw)) fixed.push(...bodies(raw).filter((b) => ours(b.kind)))
+      const stale = stalePlaceholders(raw).filter((s) => KNOWN_KIND_SET.has(s.kind))
+      if (stale.length > 0) fixed.push(...stale.map((s) => ({ ...s, by: 'known' as const })))
+    }
     // Nor inside a made-up key already there: one that came back unrestored is
     // not a key of its own. An egress body may not carry one either — the value
     // table would put the real value back from it, and the model path's shape
