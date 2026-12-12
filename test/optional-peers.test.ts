@@ -79,26 +79,37 @@ test('the host-shared packages are optional peers, so pnpm nests no private copy
  * `evaluatePluginCompatibility`), and only falls back to `@deepseek-ai/dsh*`
  * peers when the field is absent — this plugin has no such peer, so without the
  * field nothing stops it loading onto a host it was never tested on. The host
- * evaluates the range with `includePrerelease`, which makes `<0.3.0` admit
- * `0.3.0-alpha.1`: the `-0` in `<0.3.0-0` is what keeps the next line out.
+ * evaluates the range with `includePrerelease`. The range is deliberately open
+ * above the floor: the 0.3 prereleases, 0.3 final and later lines all pass the
+ * gate. The cost is that an untested host loads and can fail at run time; the
+ * floor is the only bound the host enforces before loading.
  */
 test('the manifest gates the hosts this plugin supports', () => {
-  assert.equal(pkg.engines?.node, '>=24.9.0', 'the Node floor is the one DSH 0.2.2 declares for itself')
+  assert.equal(pkg.engines?.node, '>=24.22.3', 'the Node floor is the one DSH 0.3.0 declares for itself')
   const dsh = pkg.engines?.dsh
   assert.ok(dsh !== undefined, 'engines.dsh is the only gate the host reads')
-  assert.match(dsh, /^>=0\.2\.2-rc\.1 /, 'the floor is the release line the devDependencies pair with')
-  assert.match(dsh, / <0\.3\.0-0$/, '`<0.3.0` would admit 0.3.0-alpha.1 under includePrerelease')
+  assert.equal(dsh, '>=0.2.2-rc.1', 'the floor is the release line the devDependencies pair with, and the range is open above it')
 })
 
 /**
- * The @deepseek-ai packages ship with DSH itself, one set per DSH release. An
- * alpha build is the development line and is replaced by the next publish, so a
- * devDependency pinned to one ties the tests to a combination that will not
- * exist; the release-candidate line is the combination a host actually runs.
+ * The @deepseek-ai packages ship with DSH itself, one batch per DSH release.
+ * The host this plugin pairs with is 0.3.0-alpha.1, whose optional packages are
+ * the batch below; pinning the exact versions keeps the test copy identical to
+ * the host's. Changing any line is a deliberate move to another host batch and
+ * goes together with `engines.dsh`.
  */
-test('the @deepseek-ai devDependencies sit on the release-candidate line', () => {
-  for (const [name, version] of Object.entries(pkg.devDependencies ?? {})) {
+const HOST_BATCH = {
+  '@deepseek-ai/cordis': '4.2.0-alpha.4',
+  '@deepseek-ai/schemastery': '3.20.0-alpha.4',
+  '@deepseek-ai/dsh-typert-protocol': '0.3.0-alpha.1',
+} as const
+
+test('the @deepseek-ai devDependencies pin the host batch', () => {
+  for (const [name, version] of Object.entries(HOST_BATCH)) {
+    assert.equal(pkg.devDependencies?.[name], version, `${name} must be the version DSH 0.3.0-alpha.1 ships`)
+  }
+  for (const name of Object.keys(pkg.devDependencies ?? {})) {
     if (!name.startsWith('@deepseek-ai/')) continue
-    assert.doesNotMatch(String(version), /-alpha/, `${name} must pair with a published rc line, not an alpha development build`)
+    assert.ok(name in HOST_BATCH, `${name} is not part of the pinned host batch`)
   }
 })

@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # package.json engines: >=24.9.0, the floor DSH 0.2.2 declares
+        # package.json engines: >=24.22.3, the floor DSH 0.3.0 declares
         node: ['24.x']
     steps:
       - uses: actions/checkout@v7
