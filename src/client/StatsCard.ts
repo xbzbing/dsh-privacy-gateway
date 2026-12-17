@@ -11,7 +11,7 @@ import type { Key, T } from './locales.ts'
 import { failureText, fetchOverview, type ClientCtx } from './rpc.ts'
 import { Dist, Kpis, Notices, OutboundKpis, ResetButton, SessionSwitch } from './StatsParts.ts'
 import { RecordsSection } from './RecordsSection.ts'
-import { OutboundSection } from './OutboundSection.ts'
+import { OutboundSection, OutboundTargets } from './OutboundSection.ts'
 import { useLive } from './live.ts'
 import { afterRefresh, warnings, type CardState, type Range } from './view.ts'
 import { PrincipleDiagram } from './PrincipleDiagram.ts'
@@ -221,6 +221,10 @@ function Card(props: CardProps): ReactNode {
       h(Dist, { t, title: t('dist.finder'), data: totals.finders, others: t('dist.others.finder'), empty: t('dist.empty'), field: 'finder' }),
       h(Dist, { t, title: t('dist.host'), data: totals.hosts, others: t('dist.others.host'), empty: t('dist.empty') }),
     ),
+    // the figure in the outbound row says how many destinations there were:
+    // this says which ones, without sending the reader down to the tab below
+    // (docs/adr/0043)
+    o.outbound !== undefined ? h(OutboundTargets, { t, snapshot: o.outbound, scoped: props.sessionId !== undefined }) : null,
     // one list at a time: the records table needs the width for its columns,
     // and the outbound list for its targets
     o.outbound === undefined

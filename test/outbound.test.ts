@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { OutboundTracker, pathOf } from '../src/outbound.ts'
-import { bytesText, readOutbound, readQuery } from '../src/client/view.ts'
+import { bytesText, readOutbound, readQuery, targetList, TARGETS_SHOWN } from '../src/client/view.ts'
 import { rowKey } from '../src/client/OutboundSection.ts'
 import { asModelCall } from '../src/providers.ts'
 
@@ -332,4 +332,37 @@ test('a destination name or method past its limit is counted, never kept (docs/a
   const other = snap.hosts.find((h) => h.host === '!other')
   assert.ok(other, 'the long name is grouped under the fixed one')
   assert.deepEqual(other?.methods, { OTHER: 1 })
+})
+
+test('the destination list under the sums shows 8 at a time and counts the ones the cap kept away', () => {
+  const tracker = new OutboundTracker()
+  for (let i = 0; i < 10; i++) tracker.begin({ host: `h${i}.example`, method: 'GET', path: '/', bytes: 0 })
+  const snap = tracker.snapshot()
+  assert.equal(TARGETS_SHOWN, 8)
+  const first = targetList(snap, false)
+  assert.deepEqual(first.shown.map((r) => r.host), snap.hosts.slice(0, 8).map((r) => r.host), 'busiest first, as the snapshot holds them')
+  assert.equal(first.hidden, 2)
+  assert.equal(first.listed, 10)
+  assert.equal(first.total, 10)
+  // the toggle shows every host the tracker kept, with nothing left to offer
+  const all = targetList(snap, true)
+  assert.equal(all.shown.length, 10)
+  assert.equal(all.hidden, 0)
+  // an empty list is still a list: the card draws its empty line, not a button
+  const empty = targetList(new OutboundTracker().snapshot(), false)
+  assert.deepEqual(empty.shown, [])
+  assert.equal(empty.hidden, 0)
+  assert.equal(empty.total, 0)
+  // the total agrees with the figure above it: kept hosts plus the ones the cap dropped
+  const over = new OutboundTracker()
+  for (let i = 0; i < 70; i++) over.begin({ host: `n${i}.example`, method: 'GET', path: '/', bytes: 0 })
+  const overSnap = over.snapshot()
+  assert.equal(overSnap.hosts.length, 64)
+  assert.equal(overSnap.dropped.hosts, 6)
+  const limited = targetList(overSnap, true)
+  assert.equal(limited.total, 70)
+  assert.equal(limited.hidden, 0, 'every host the tracker kept is shown once expanded')
+  assert.equal(limited.capped, false)
+  // when even the dropped names hit their cap the total is a floor, not a count
+  assert.equal(targetList({ ...overSnap, dropped: { ...overSnap.dropped, capped: true } }, false).capped, true)
 })
