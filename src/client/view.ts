@@ -270,6 +270,26 @@ export function readOutbound(v: unknown): OutboundSnapshot | undefined {
   return { since: v.since, requests, hosts, recent, dropped: { hosts: droppedHosts, requests: droppedRequests, bytes: droppedBytes, capped: dropped.capped } }
 }
 
+/** The destinations the outbound figures speak of: the hosts the tracker kept, plus the ones its cap left out. */
+export function outboundHostTotal(snapshot: OutboundSnapshot): number {
+  return snapshot.hosts.length + snapshot.dropped.hosts
+}
+
+/** How many destinations the short list under the masking sums shows before it offers the rest (docs/adr/0043). */
+export const TARGETS_SHOWN = 8
+
+/**
+ * The rows the short list draws and how many the button still hides, worked out
+ * from the snapshot without React. `all` is the reader's toggle: false shows
+ * the first TARGETS_SHOWN rows, true shows every host the tracker kept.
+ * `total` counts the hosts the tracker capped away as well, so the summary
+ * says the same number the tile above it does.
+ */
+export function targetList(snapshot: OutboundSnapshot, all: boolean): { shown: OutboundHostRow[]; hidden: number; total: number } {
+  const shown = all ? snapshot.hosts : snapshot.hosts.slice(0, TARGETS_SHOWN)
+  return { shown, hidden: snapshot.hosts.length - shown.length, total: outboundHostTotal(snapshot) }
+}
+
 /** A record the list can draw: it has a key, a time and its values; the rest is optional or counted. */
 function isRecord(v: unknown): v is MaskRecord {
   return isObject(v) && typeof v.key === 'number' && typeof v.time === 'string' && Array.isArray(v.values) && v.values.every(isObject)

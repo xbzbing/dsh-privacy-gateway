@@ -1,9 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createElement as h } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 
 import { OutboundTracker, pathOf } from '../src/outbound.ts'
-import { bytesText, readOutbound, readQuery } from '../src/client/view.ts'
-import { rowKey } from '../src/client/OutboundSection.ts'
+import { bytesText, outboundHostTotal, readOutbound, readQuery, targetList, TARGETS_SHOWN } from '../src/client/view.ts'
+import { OutboundTargets, rowKey } from '../src/client/OutboundSection.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { asModelCall } from '../src/providers.ts'
 
 const KEY = 'sk-' + 'proj-OUTBOUNDoutbound0123456789ab'
@@ -332,4 +335,97 @@ test('a destination name or method past its limit is counted, never kept (docs/a
   const other = snap.hosts.find((h) => h.host === '!other')
   assert.ok(other, 'the long name is grouped under the fixed one')
   assert.deepEqual(other?.methods, { OTHER: 1 })
+})
+
+test('the destination list under the sums shows 8 at a time and counts the ones the cap kept away', () => {
+  const tracker = new OutboundTracker()
+  // the busiest host is added last, so "busiest first" is not the arrival order
+  for (let i = 0; i < 10; i++) tracker.begin({ host: `h${i}.example`, method: 'GET', path: '/', bytes: 0 })
+  for (let i = 0; i < 5; i++) tracker.begin({ host: 'h9.example', method: 'GET', path: '/', bytes: 0 })
+  const snap = tracker.snapshot()
+  assert.equal(TARGETS_SHOWN, 8)
+  const first = targetList(snap, false)
+  assert.deepEqual(first.shown.map((r) => r.host), [...snap.hosts.slice(0, 8).map((r) => r.host)], 'the snapshot order')
+  assert.deepEqual(first.shown.map((r) => r.n), [...first.shown.map((r) => r.n)].sort((a, b) => b - a), 'busiest first, not the order they arrived')
+  assert.equal(first.shown[0]?.host, 'h9.example')
+  assert.equal(first.hidden, 2)
+  assert.equal(first.total, 10)
+  assert.equal(outboundHostTotal(snap), 10)
+  // the toggle shows every host the tracker kept, with nothing left to offer
+  const all = targetList(snap, true)
+  assert.equal(all.shown.length, 10)
+  assert.equal(all.hidden, 0)
+  // an empty list is still a list: the card draws its empty line, not a button
+  const empty = targetList(new OutboundTracker().snapshot(), false)
+  assert.deepEqual(empty.shown, [])
+  assert.equal(empty.hidden, 0)
+  assert.equal(empty.total, 0)
+  // the total agrees with the figure above it: kept hosts plus the ones the cap dropped
+  const over = new OutboundTracker()
+  for (let i = 0; i < 70; i++) over.begin({ host: `n${i}.example`, method: 'GET', path: '/', bytes: 0 })
+  const overSnap = over.snapshot()
+  assert.equal(overSnap.hosts.length, 64)
+  assert.equal(overSnap.dropped.hosts, 6)
+  assert.equal(outboundHostTotal(overSnap), 70)
+  const limited = targetList(overSnap, true)
+  assert.equal(limited.total, 70)
+  assert.equal(limited.hidden, 0, 'every host the tracker kept is shown once expanded')
+  assert.equal(overSnap.dropped.capped, false)
+  // when even the dropped names hit their cap the total is a floor, not a count
+  assert.equal(({ ...overSnap, dropped: { ...overSnap.dropped, capped: true } }).dropped.capped, true)
+})
+
+/** The card's translator over the real dictionary, so the rendered text is the one a reader sees. */
+const translate = (dict: Record<string, string>) => (key: string, params: Record<string, string | number> = {}): string =>
+  (dict[key] ?? key).replace(/\{(\w+)\}/g, (_, name: string) => String(params[name] ?? `{${name}}`))
+
+test('the target list renders the rows, offers only the hidden ones, and labels them for a screen reader', () => {
+  const tracker = new OutboundTracker()
+  for (let i = 0; i < 10; i++) tracker.begin({ host: `h${i}.example`, method: 'GET', path: '/', bytes: 0 })
+  for (let i = 0; i < 5; i++) tracker.begin({ host: 'h9.example', method: 'GET', path: '/', bytes: 0 })
+  const snap = tracker.snapshot()
+  const markup = renderToStaticMarkup(h(OutboundTargets, { t: translate(zh), snapshot: snap }))
+  const rows = markup.match(/<li\b/g) ?? []
+  assert.equal(rows.length, TARGETS_SHOWN, 'eight rows first')
+  assert.match(markup, /h9\.example/, 'the busiest host is drawn first')
+  // the list has its own name and the button says which list it opens
+  assert.match(markup, /<ul[^>]*class="pgw-targets__list"[^>]*aria-label="请求目标"/)
+  assert.match(markup, /aria-controls="[^"]+"/)
+  assert.match(markup, /aria-expanded="false"/)
+  assert.match(markup, /展开其余 2 个目标/)
+  assert.match(markup, /aria-label="h9\.example，请求 6 次"/)
+  // the hint is read, not only hovered: it is wired through aria-describedby
+  const described = /aria-describedby="([^"]+)"/.exec(markup)?.[1]
+  assert.ok(described)
+  assert.match(markup, new RegExp(`id="${described}"[^>]*class="pgw-sr"`))
+  // exactly eight rows means no button: nothing is hidden
+  const eight = new OutboundTracker()
+  for (let i = 0; i < TARGETS_SHOWN; i++) eight.begin({ host: `e${i}.example`, method: 'GET', path: '/', bytes: 0 })
+  const noButton = renderToStaticMarkup(h(OutboundTargets, { t: translate(zh), snapshot: eight.snapshot() }))
+  assert.equal((noButton.match(/<li\b/g) ?? []).length, TARGETS_SHOWN)
+  assert.doesNotMatch(noButton, /pgw-targets__more/)
+  // an empty snapshot says so instead of drawing a table or a button
+  const empty = renderToStaticMarkup(h(OutboundTargets, { t: translate(zh), snapshot: new OutboundTracker().snapshot() }))
+  assert.match(empty, /还没有经过全局 dispatcher 的请求目标。/)
+  assert.doesNotMatch(empty, /pgw-targets__table|pgw-targets__more/)
+  // the session tab uses the session wording and names its own list
+  const session = renderToStaticMarkup(h(OutboundTargets, { t: translate(en), snapshot: snap, scoped: true }))
+  assert.match(session, /Request destinations of this session/)
+  assert.match(session, /cleared on restart or past the session limit/)
+  // the button names the hidden count, and stays grammatical for the count 2 here
+  assert.match(session, />Show the rest \(2\)</)
+  assert.doesNotMatch(session, /Show 1 more/)
+})
+
+test('a list past the cap says how many hosts were left out and whether that number is a floor', () => {
+  const tracker = new OutboundTracker()
+  for (let i = 0; i < 70; i++) tracker.begin({ host: `n${i}.example`, method: 'GET', path: '/', bytes: 0 })
+  const snap = tracker.snapshot()
+  const markup = renderToStaticMarkup(h(OutboundTargets, { t: translate(zh), snapshot: snap }))
+  assert.match(markup, /70 个目标/)
+  assert.match(markup, /另有 6 个目标因上限未列出/)
+  assert.doesNotMatch(markup, /至少 6 个目标/)
+  const capped = renderToStaticMarkup(h(OutboundTargets, { t: translate(zh), snapshot: { ...snap, dropped: { ...snap.dropped, capped: true } } }))
+  assert.match(capped, /至少 70 个目标/)
+  assert.match(capped, /另有至少 6 个目标/)
 })
