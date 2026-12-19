@@ -224,6 +224,7 @@ const CSS = `
 .pgw-targets__more{align-self:flex-start;padding:0;border:none;background:none;font:inherit;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);cursor:pointer}
 @media (hover:hover){.pgw-targets__more:hover{color:var(--dsw-alias-label-primary)}}
 .pgw-targets__more:focus-visible{outline:2px solid var(--dsw-alias-border-focus,currentColor);outline-offset:2px}
+.pgw-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}
 `
 
 const ID = 'dsh-privacy-gateway-styles'

@@ -21,7 +21,7 @@ import type { MaskRecord, Totals } from '../records.ts'
 import type { QuerySummary } from '../query.ts'
 import type { Key, T } from './locales.ts'
 import { failureText, fetchRecord, resetData, setSessionMasking, type ClientCtx } from './rpc.ts'
-import { bars, bytesText, elsewhereText, filterValues, finderHintKey, hintOf, kindHintKey, namesOf, placeKey, placeLabel, quiet, stepLabel, stepOf, timeLabel, took, type WarningKey } from './view.ts'
+import { bars, bytesText, elsewhereText, filterValues, finderHintKey, hintOf, kindHintKey, namesOf, outboundHostTotal, placeKey, placeLabel, quiet, stepLabel, stepOf, timeLabel, took, type WarningKey } from './view.ts'
 import { VendorView } from './VendorView.ts'
 
 /** The signals worth a line of their own, one tinted line each with a warning icon. */
@@ -101,7 +101,7 @@ export function OutboundKpis(props: { t: T; snapshot: OutboundSnapshot }): React
     { label: t('outbound.kpi.requests'), value: n(snapshot.requests), hint: t('outbound.requestsHint') },
     { label: t('outbound.kpi.traffic'), value: bytesText(bytes), hint: t('outbound.bytesHint') },
     // past the name cap this total is a floor: the tile says which it is
-    { label: t('outbound.kpi.hosts'), value: n(snapshot.hosts.length + snapshot.dropped.hosts), hint: snapshot.dropped.capped ? t('outbound.hostsHintCapped') : t('outbound.hostsHint') },
+    { label: t('outbound.kpi.hosts'), value: n(outboundHostTotal(snapshot)), hint: snapshot.dropped.capped ? t('outbound.hostsHintCapped') : t('outbound.hostsHint') },
   ]
   return h(
     'div',

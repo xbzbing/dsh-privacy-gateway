@@ -4,12 +4,12 @@
  * gate: nothing here can block a request, and the list belongs to this process,
  * so a restart starts it over.
  */
-import { createElement as h, Fragment, useState } from 'react'
+import { createElement as h, Fragment, useId, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import type { OutboundHostRow, OutboundRecentRow, OutboundSnapshot, OutboundVerdict } from '../outbound.ts'
 import type { Key, T } from './locales.ts'
-import { bytesText, targetList, TARGETS_SHOWN } from './view.ts'
+import { bytesText, outboundHostTotal, targetList, TARGETS_SHOWN } from './view.ts'
 
 /** What a verdict means, on hover where the word alone could be read as "held secrets" (path, not hits). */
 function verdictHint(t: T, verdict: OutboundVerdict): string | undefined {
@@ -95,26 +95,32 @@ export function OutboundTargets(props: { t: T; snapshot: OutboundSnapshot; scope
   // card refreshes its snapshot every 15s and the open state must survive it
   const [all, setAll] = useState(false)
   const { shown, hidden, total } = targetList(snapshot, all)
+  const listId = useId()
+  const hintId = useId()
+  const hint = t(scoped ? 'targets.hintSession' : 'targets.hint')
+  const title = t(scoped ? 'targets.titleSession' : 'targets.title')
   const rows = shown.map((row) =>
     h(
       'li',
-      { className: 'pgw-targets__item', key: row.host },
+      { className: 'pgw-targets__item', key: row.host, 'aria-label': t('targets.rowAria', { host: row.host, n: row.n.toLocaleString() }) },
       h('span', { className: 'pgw-targets__host pgw-mono', title: row.host }, row.host),
       h('span', { className: 'pgw-targets__n', title: t('outbound.col.requests') }, row.n.toLocaleString()),
     ),
   )
   return h(
     'section',
-    { className: 'pgw-targets', 'aria-label': t(scoped ? 'targets.titleSession' : 'targets.title') },
+    { className: 'pgw-targets', 'aria-label': title, 'aria-describedby': hintId },
     h(
       'div',
       { className: 'pgw-targets__head' },
-      h('span', { className: 'pgw-section__title' }, t(scoped ? 'targets.titleSession' : 'targets.title')),
+      h('span', { className: 'pgw-section__title' }, title),
       h(
         'span',
-        { className: 'pgw-meta pgw-targets__summary', title: t('targets.hint') },
+        { className: 'pgw-meta pgw-targets__summary', title: hint },
         t(snapshot.dropped.capped ? 'targets.summaryAtLeast' : 'targets.summary', { n: total.toLocaleString() }),
       ),
+      // the hint is also what a screen reader hears, not only a hover title
+      h('span', { id: hintId, className: 'pgw-sr' }, hint),
     ),
     total === 0
       ? h('div', { className: 'pgw-empty' }, t(scoped ? 'targets.emptySession' : 'targets.empty'))
@@ -130,7 +136,7 @@ export function OutboundTargets(props: { t: T; snapshot: OutboundSnapshot; scope
               h('span', null, t('outbound.col.target')),
               h('span', { className: 'pgw-targets__n', title: t('targets.col.requestsHint') }, t('outbound.col.requests')),
             ),
-            h('ul', { className: 'pgw-targets__list' }, rows),
+            h('ul', { className: 'pgw-targets__list', id: listId, 'aria-label': title }, rows),
           ),
           snapshot.dropped.hosts > 0
             ? h(
@@ -147,7 +153,7 @@ export function OutboundTargets(props: { t: T; snapshot: OutboundSnapshot; scope
                 // a native button: it carries the expanded state, which the shell's
                 // Button slice does not declare (fold and filter heads do the same)
                 'button',
-                { type: 'button', className: 'pgw-targets__more', 'aria-expanded': all, onClick: () => setAll((was) => !was) },
+                { type: 'button', className: 'pgw-targets__more', 'aria-expanded': all, 'aria-controls': listId, onClick: () => setAll((was) => !was) },
                 all ? t('targets.less') : t('targets.more', { n: hidden }),
               )
             : null,
@@ -267,7 +273,7 @@ export function OutboundSection(props: { t: T; snapshot: OutboundSnapshot; scope
         // floor, and the line says so rather than claiming a count it cannot
         // know (docs/adr/0043)
         t(snapshot.dropped.capped ? 'outbound.summaryAtLeast' : 'outbound.summary', {
-          hosts: (snapshot.hosts.length + snapshot.dropped.hosts).toLocaleString(),
+          hosts: outboundHostTotal(snapshot).toLocaleString(),
           requests: snapshot.requests.toLocaleString(),
           since: clockOf(snapshot.since),
         }),
