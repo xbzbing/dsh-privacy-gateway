@@ -63,7 +63,7 @@ export type StreamListener = (call: StreamCall, next: () => AsyncIterable<unknow
 export interface PluginEvents {
   /** A waterfall around each model call. */
   (name: 'llm/stream', listener: StreamListener): unknown
-  (name: 'tools/execute', listener: ToolListener): unknown
+  (name: 'tools/execute', listener: ToolListener, options: { prepend: boolean }): unknown
   (name: 'tools/post-execute', listener: PostListener, options: { prepend: boolean }): unknown
   /** Each entry a session appends, `step/start` among them. */
   (name: 'session/event', listener: (session: SessionLike, event: SessionEventLike) => void): unknown
@@ -84,7 +84,7 @@ export interface PluginContext {
   /** cordis: listen to a host event. */
   on?: PluginEvents
   /** dsh: the profile this instance runs from; absent in a run with no profile (state then goes to ~/.dsh). */
-  profileContext?: { dir?: string }
+  profileContext?: { dir?: string; installAnchor?: string }
 }
 
 /** The slice of dsh-commands the plugin uses. */
@@ -555,11 +555,13 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   }))
   const enabledFor = (session: string) => current().enabled && engine.active && !sessions.isOff(session)
   const fileTools = makeToolListeners({
-    pipeline: () => toolsContext && filePipeline(toolsContext),
-    allowed: session => enabledFor(session) && engine.canRestoreWrite(session),
+    pipeline: () => toolsContext && filePipeline(toolsContext, ctx.profileContext?.installAnchor),
+    authorization: session => enabledFor(session) && engine.canRestoreWrite(session) ? stepBook.at(session) : undefined,
     prepare: (session, name, args) => engine.prepareWrite(session, name, args, enabledFor(session)),
   })
-  ctx.on?.('tools/execute', fileTools.execute)
+  // Existing timeout and checkpoint wrappers should run around the actual
+  // dispatch only. Host policy still checks both argument sets independently.
+  ctx.on?.('tools/execute', fileTools.execute, { prepend: true })
   ctx.on?.('tools/post-execute', fileTools.post, { prepend: true })
   // One announcer for both halves: a provider the listener reports as going out
   // unmasked must not be reported again by the dispatcher the same request

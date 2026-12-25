@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createRequire } from 'node:module'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import { projectFileResult } from './redact/file-result.ts'
 
 /** The public tools/execute waterfall and @deepseek-ai/dsh-tools/pipeline stages. */
@@ -36,14 +36,16 @@ type PipelineConstructor = new (ctx: ToolsContext, source: {
   get(name: string, agent: Execution['agent'], step: Execution['toolStep']): Execution['definition']
 }) => Pipeline
 
-let PipelineClass: PipelineConstructor | undefined
-
-/** Resolve the host's optional peer lazily. A missing stage must never fall back to a second batch. */
-export function filePipeline(ctx: ToolsContext): Pipeline {
-  if (!PipelineClass) {
-    const dir = process.env.DSH_INSTALL_DIR
-    const load = createRequire(dir && isAbsolute(dir) ? join(dir, 'package.json') : import.meta.url)
-    PipelineClass = load('@deepseek-ai/dsh-tools/pipeline').ToolExecutionPipeline as PipelineConstructor
+/** Use the launcher's anchor or DSH's profile resolver, never the shell environment.
+ * Node owns module caching. A remount can select a different host installation. */
+export function filePipeline(ctx: ToolsContext, installAnchor?: string): Pipeline | undefined {
+  const load = createRequire(installAnchor && isAbsolute(installAnchor) ? installAnchor : import.meta.url)
+  let PipelineClass: PipelineConstructor
+  try {
+    PipelineClass = load('@deepseek-ai/dsh-tools/pipeline').ToolExecutionPipeline
+    if (typeof PipelineClass?.prototype?.prepare !== 'function' || typeof PipelineClass.prototype.dispatch !== 'function') return
+  } catch {
+    return
   }
   return new PipelineClass(ctx, {
     get(name, agent, step) {
@@ -60,7 +62,7 @@ export interface PreparedWrite {
 
 interface Options {
   pipeline(): Pipeline | undefined
-  allowed(session: string): boolean
+  authorization(session: string): object | undefined
   prepare(session: string, name: string, args: unknown): PreparedWrite | undefined
 }
 
@@ -68,11 +70,13 @@ function failure(message: string, info?: { name: string; code: string }): Result
   return { isError: true, error: { message, ...(info && { info }) }, content: [{ type: 'text', text: `Error: ${message}` }] }
 }
 
-// The host uses these codes for cancellation, approvals and sandbox handling.
-// Free-form messages, error names and reasons may echo restored arguments.
+// Keep the host's routable identities, but rebuild all text from constants.
+// Free-form messages, error names and review reasons may echo restored arguments.
 const errors = new Map<string, [string, string]>([
-  ['ABORTED', ['AbortError', 'File operation cancelled. Check the file before retrying.']],
+  ['ABORTED', ['AbortError', 'File operation cancelled. Check the affected files for changes.']],
   ['ABORTED_BEFORE_DISPATCH', ['AbortError', 'File operation cancelled before dispatch.']],
+  ['AUTO_REVIEW_DENIED', ['AutoReviewDeniedError', 'Auto review denied the file operation. It did not run.']],
+  ['AUTO_REVIEW_FAILED', ['AutoReviewFailedError', 'Auto review failed. The file operation did not run.']],
   ['APPROVAL_REJECTED', ['ApprovalError', 'File operation rejected by the user.']],
   ['APPROVAL_CANCELLED', ['ApprovalError', 'File operation approval cancelled.']],
   ['APPROVAL_UNAVAILABLE', ['ApprovalError', 'File operation approval unavailable.']],
@@ -80,6 +84,17 @@ const errors = new Map<string, [string, string]>([
   ['SANDBOX_ESCALATION_UNAVAILABLE', ['SandboxEscalationError', 'Sandbox permission approval unavailable.']],
   ['SANDBOX_ESCALATION_REJECTED', ['SandboxEscalationError', 'Sandbox permission request rejected.']],
   ['SANDBOX_ESCALATION_CANCELLED', ['SandboxEscalationError', 'Sandbox permission request cancelled.']],
+  ['HOST_UNAVAILABLE', ['HostUnavailableError', 'The selected execution host is unavailable.']],
+  ['HOST_UNSUPPORTED', ['HostUnsupportedError', 'The file tool does not support the selected execution host.']],
+  ['TOOL_CONTEXT_UNAVAILABLE', ['ToolContextUnavailableError', 'The required file tool context is unavailable.']],
+  ['TOOL_REGISTRY_UNAVAILABLE', ['ToolRegistryUnavailableError', 'The tool registry is unavailable.']],
+  ['UNKNOWN_TOOL', ['ToolNotFoundError', 'The requested file tool is unavailable in this step.']],
+  ['INVALID_TOOL_COMPOSITION', ['ToolCompositionError', 'The file tool is misconfigured.']],
+  ['UNSUPPORTED_SCHEMA', ['JsonSchemaError', 'The tool schema is unsupported.']],
+  ['INVALID_ARGS', ['ToolArgsError', 'Invalid file tool arguments. Check the input against the tool schema.']],
+  ['INVALID_TOOL_OUTPUT', ['ToolOutputError', 'Invalid file tool output. Check the affected files for changes.']],
+  ['PATCH_SYNTAX', ['PatchToolError', 'Invalid patch syntax. No files were changed.']],
+  ['PATCH_SYMLINK_SOURCE', ['PatchToolError', 'A patch cannot move or delete a symbolic link. No files were changed.']],
   ['FS_NOT_FOUND', ['FsError', 'File not found.']],
   ['FS_NOT_DIRECTORY', ['FsError', 'Expected a directory.']],
   ['FS_NOT_TEXT', ['FsError', 'Expected a text file.']],
@@ -87,22 +102,22 @@ const errors = new Map<string, [string, string]>([
   ['FS_TOO_LARGE', ['FsError', 'File too large.']],
   ['FS_PERMISSION_DENIED', ['FsError', 'File access denied.']],
   ['FS_SANDBOX_DENIED', ['FsError', 'File access denied by the sandbox.']],
-  ['FS_IO_ERROR', ['FsError', 'File I/O failed. Check the file before retrying.']],
+  ['FS_IO_ERROR', ['FsError', 'File I/O failed. Check the affected files for changes.']],
   ['FS_EDIT_NOT_FOUND', ['FsError', 'No match for old_string. Re-read the file.']],
   ['FS_AMBIGUOUS_EDIT', ['FsError', 'Multiple matches for old_string. Provide more context.']],
   ['FS_NOT_OBSERVED', ['FsError', 'Read the file before editing it.']],
   ['FS_STALE_VERSION', ['FsError', 'The file changed. Re-read it before editing.']],
-  ['FS_ABORTED', ['FsError', 'File operation aborted. Check the file before retrying.']],
+  ['FS_ABORTED', ['FsError', 'File operation aborted. Check the affected files for changes.']],
   ['FS_PATCH_MISMATCH', ['FsError', 'Patch does not match the file. Re-read it before editing.']],
   ['FS_SAME_TARGET', ['FsError', 'Source and destination refer to the same file.']],
   ['FS_ALREADY_EXISTS', ['FsError', 'File already exists.']],
-  ['TOOL_TIMEOUT', ['ToolTimeoutError', 'File operation timed out. Check the file before retrying.']],
+  ['TOOL_TIMEOUT', ['ToolTimeoutError', 'File operation timed out. Check the affected files for changes.']],
 ])
 
 function safeFailure(code?: string): Result {
   const known = code && errors.get(code)
   if (known) return failure(known[1], { name: known[0], code })
-  return failure('Restored file operation denied or failed. Check the file before retrying.')
+  return failure('Restored file operation denied or failed. Check the affected files for changes.')
 }
 
 export type ToolListener = (exec: Execution, next: () => Promise<Result>) => Promise<Result>
@@ -121,14 +136,15 @@ export function makeToolListeners(options: Options): { execute: ToolListener; po
     const aborted = safeFailure('ABORTED')
     return { kind: 'block', feedback: aborted.content, info: aborted.error?.info, additionalContexts: decision.additionalContexts }
   }
-  const pending = new AsyncLocalStorage<{ expected?: Execution; entered: boolean }>()
+  interface Pending { expected?: Execution; entered: boolean; authorization: object }
+  const pending = new AsyncLocalStorage<Pending>()
   const execute: ToolListener = async (exec, next) => {
     const { agent, callId, signal, toolStep } = exec
     const name = exec.definition?.origin?.name ?? exec.name
     if (name !== 'write' && name !== 'edit' && name !== 'apply_patch') return next()
     const inner = pending.getStore()
     if (inner) {
-      if (inner.entered || inner.expected !== exec || !agent || !options.allowed(agent.id)) {
+      if (inner.entered || inner.expected !== exec || !agent || inner.authorization !== options.authorization(agent.id)) {
         return failure('Privacy gateway refused a changed file tool or execution policy.')
       }
       inner.entered = true
@@ -147,7 +163,11 @@ export function makeToolListeners(options: Options): { execute: ToolListener; po
     }
     // Only the outer batch completes the result, so post-execute, presentation,
     // repeat detection and session events all see one masked invocation.
-    const state: { expected?: Execution; entered: boolean } = { entered: false }
+    // An approval can outlive its step. A newer step's permission cannot
+    // authorize arguments prepared under the old one.
+    const authorization = options.authorization(agent.id)
+    if (!authorization) return failure('Privacy gateway could not confirm the file operation step.')
+    const state: Pending = { entered: false, authorization }
     return pending.run(state, async () => {
       try {
         const pipeline = options.pipeline()
@@ -167,7 +187,7 @@ export function makeToolListeners(options: Options): { execute: ToolListener; po
         completed.add(exec)
         return { isError: false, value: projectFileResult(name, result.value, write.project), content: [] }
       } catch {
-        return failure('Could not confirm the restored file operation. Check the file before retrying.')
+        return failure('Could not confirm the restored file operation. Check the affected files for changes.')
       }
     })
   }

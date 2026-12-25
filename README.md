@@ -54,9 +54,11 @@ dsh plugin --profile web add https://github.com/xbzbing/dsh-privacy-gateway/rele
 
 ## 文件写回与回复还原
 
-两种模式下，默认只在本机直接调用文件工具时还原当前会话脱敏过的值。`restoreTools` 仅处理 `write.content`、`edit.old_string`、`edit.new_string` 和 `apply_patch.input` 的补丁内容行，不处理路径、补丁指令、`bash` 或 MCP 工具。DSH 会对还原后的参数重新执行审批、校验和守卫检查。
+两种模式下，默认只在本机直接调用文件工具时还原当前会话脱敏过的值。`restoreTools` 仅处理 `write.content`、`edit.old_string`、`edit.new_string` 和 `apply_patch.input` 的补丁内容行，不处理路径、补丁指令、`bash` 或 MCP 工具。
 
-**网关启用时，文件参数中若仍有可识别的脱敏标记，网关会拒绝整次写入。** 关闭 `restoreTools` 后也会检查。远程或嵌套调用、请求与执行时的还原策略冲突、宿主缺少所需接口时，带标记的写入都会被拒绝。文件还原仅在 DSH `0.4.0-alpha.1` 上验证。
+**一次写入可能需要两次审批。** DSH 先检查脱敏参数，再检查还原后的参数。两次都通过才会写入。参与执行的插件能看到还原后的参数和脱敏前的文件结果。在 DSH `0.4.0-alpha.1` 的 Auto 模式下，自动审查发现还原后的参数与会话日志不一致，会返回 `AUTO_REVIEW_FAILED` 并拒绝写入。
+
+**网关启用时，文件参数中若仍有可识别的脱敏标记，网关会拒绝整次写入。** 关闭 `restoreTools` 后也会检查。远程或嵌套调用、无法确认模型请求与写入属于同一步、还原策略冲突、宿主缺少所需接口时，带标记的写入都会被拒绝。文件还原仅在 DSH `0.4.0-alpha.1` 上验证。
 
 开启 `shape` 后，本次运行中已失效的同形假值仍能被识别，重启后则无法辨认旧假值。**用户输入和工具输出仍可能以原文写入日志**。还原统计只计模型回复，不计文件写回。
 

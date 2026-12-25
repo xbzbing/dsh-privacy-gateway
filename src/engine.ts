@@ -175,6 +175,9 @@ export class PrivacyEngine implements RedactionEngine {
   #restoreLog: boolean
   #restoreTools: boolean
   readonly #writes = new Map<string, { step: StepAt | undefined; guard: ToolGuard | undefined }>()
+  // A step may outlive its entry in the independently bounded request book.
+  readonly #maskedSteps = new WeakSet<StepAt>()
+  #forgottenWrites = false
   #protectEnvBlock: boolean
   #protectTools: boolean
   /** The reply guard this run sends under, as the record's settings say (docs/adr/0039). */
@@ -322,25 +325,37 @@ export class PrivacyEngine implements RedactionEngine {
     const previous = this.#writes.get(session)
     const conflict = previous && previous.step === step && previous.guard !== this.#guard
     const guard = this.#restoreTools && !this.#restoreLog && !conflict ? this.#guard : undefined
+    if (step) this.#maskedSteps.add(step)
     this.#writes.delete(session)
     this.#writes.set(session, { step, guard })
-    if (this.#writes.size > MAX_BOOK_SESSIONS) this.#writes.delete(this.#writes.keys().next().value!)
+    if (this.#writes.size > MAX_BOOK_SESSIONS) {
+      this.#forgottenWrites = true
+      this.#writes.delete(this.#writes.keys().next().value!)
+    }
     for (const hit of hits) if (hit.action === undefined) this.#table.noteMasked(session, hit.placeholder)
   }
 
-  #writePolicy(session: string) {
+  #writePolicy(session: string, enabled: boolean): 'pass' | 'reject' | 'restore' {
     const sent = this.#writes.get(session)
-    return sent && sent.step === this.#steps?.(session) ? sent : undefined
+    const current = this.#steps?.(session)
+    // A missing step proves neither that a masked reply belongs to this step
+    // nor that a new, explicitly unmasked step began after that reply.
+    if (!enabled || !this.active) {
+      if (current) return this.#maskedSteps.has(current) ? 'reject' : 'pass'
+      return sent || this.#forgottenWrites ? 'reject' : 'pass'
+    }
+    if (!current || current !== sent?.step) return 'reject'
+    return this.#restoreTools && !this.#restoreLog && sent.guard === this.#guard ? 'restore' : 'reject'
   }
 
   canRestoreWrite(session: string): boolean {
-    return this.active && this.#restoreTools && !this.#restoreLog && this.#writePolicy(session)?.guard === this.#guard
+    return this.#writePolicy(session, this.active) === 'restore'
   }
 
   prepareWrite(session: string, name: string, args: unknown, enabled = this.active): PreparedWrite | undefined {
-    // An explicit bypass applies to new steps, never to a masked reply in flight.
-    if (!enabled && !this.#writePolicy(session)) return
-    const authorized = enabled && this.canRestoreWrite(session) ? session : undefined
+    const policy = this.#writePolicy(session, enabled)
+    if (policy === 'pass') return
+    const authorized = policy === 'restore' ? session : undefined
     return prepareFileWrite(this.#table, authorized, name, args, this.#guard, () => {
       this.#logger?.warn('dsh-privacy-gateway: local file arguments contain restored values and an external host')
     })

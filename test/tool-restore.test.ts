@@ -5,6 +5,7 @@ import { resolveConfig, type PrivacyGatewayConfig } from '../src/config.ts'
 import { PrivacyEngine } from '../src/engine.ts'
 import { ValueTable } from '../src/redact/known.ts'
 import { prepareFileWrite } from '../src/redact/file-write.ts'
+import { MAX_BOOK_SESSIONS, StepBook } from '../src/steps.ts'
 import { maskStructuredRequest } from '../src/stream.ts'
 import { makeToolListeners, type ToolListener } from '../src/tool-restore.ts'
 
@@ -12,15 +13,24 @@ const key = 'sk-' + 'proj-STREAMstream0123456789abcdef'
 const info = { host: 'api.example.com', path: '/v1/chat/completions', session: 'a' }
 const body = JSON.stringify({ messages: [{ role: 'user', content: key }] })
 
+function start(book: StepBook, id: string, step = 1): void {
+  book.observe({ id }, { type: 'step/start', data: { turn: 1, step } })
+}
+
 function setup(config: PrivacyGatewayConfig = {}) {
   const warnings: unknown[] = []
-  const engine = new PrivacyEngine(randomBytes(32), resolveConfig(config), { logger: { warn: (...args) => warnings.push(args) } })
+  const book = new StepBook()
+  start(book, 'a')
+  start(book, 'b')
+  const engine = new PrivacyEngine(randomBytes(32), resolveConfig(config), {
+    steps: id => book.at(id), logger: { warn: (...args) => warnings.push(args) },
+  })
   const exchange = engine.maskRequest(body, info)!
   assert.equal(exchange.restoring(), false)
   const tag: string = JSON.parse(exchange.text).messages[0].content
   assert.notEqual(tag, key)
   exchange.finish()
-  return { engine, tag, warnings }
+  return { engine, tag, warnings, book }
 }
 
 test('dispatcher and stream only grant file restoration to sessions that masked the value', () => {
@@ -102,7 +112,9 @@ test('external hosts block the complete file operation by default, warn does not
 
 test('expired aliases remain recognizable across evictions and the bounded index falls back to explicit markers', () => {
   for (const layer of ['dispatcher', 'stream']) {
-    const engine = new PrivacyEngine(randomBytes(32), resolveConfig({ shape: true, maxValues: 100 }))
+    const book = new StepBook()
+    start(book, 'a')
+    const engine = new PrivacyEngine(randomBytes(32), resolveConfig({ shape: true, maxValues: 100 }), { steps: id => book.at(id) })
     function send(content: string): string {
       const request = { messages: [{ role: 'user', content }] }
       if (layer === 'stream') {
@@ -131,6 +143,59 @@ test('expired aliases remain recognizable across evictions and the bounded index
     send(raw.map(v => v + 'b').join('\n'))
     assert.throws(() => engine.prepareWrite('a', 'write', { content: masked[0] }), /Unresolved/)
   }
+})
+
+test('a missing step cannot authorize a file write even when the request also had no step', () => {
+  const book = new StepBook()
+  for (const options of [{}, { steps: (id: string) => book.at(id) }]) {
+    const engine = new PrivacyEngine(randomBytes(32), resolveConfig(), options)
+    const exchange = engine.maskRequest(body, info)!
+    const content = JSON.parse(exchange.text).messages[0].content
+    exchange.finish()
+    assert.equal(engine.canRestoreWrite('a'), false)
+    for (const enabled of [true, false]) {
+      assert.throws(() => engine.prepareWrite('a', 'write', { content }, enabled))
+      assert.equal(engine.prepareWrite('a', 'write', { content: 'ordinary' }, enabled), undefined)
+    }
+    assert.equal(engine.prepareWrite('b', 'write', { content }, false), undefined)
+  }
+})
+
+test('forgetting a step neither authorizes restoration nor proves a new unmasked step has begun', () => {
+  const { engine, tag, book } = setup()
+  const write = (enabled: boolean) => engine.prepareWrite('a', 'write', { content: tag }, enabled)
+  assert.equal(write(true)?.args.content, key)
+  assert.throws(() => write(false))
+  for (let i = 0; i < MAX_BOOK_SESSIONS; i++) start(book, `other-${i}`)
+  assert.equal(book.at('a'), undefined)
+  assert.equal(engine.canRestoreWrite('a'), false)
+  assert.throws(() => write(true))
+  assert.throws(() => write(false))
+  const send = () => maskStructuredRequest(engine, { messages: [{ role: 'user', content: key }] }, 'openai', 'a', 'chat').finish()
+  send()
+  assert.equal(engine.canRestoreWrite('a'), false)
+  assert.throws(() => write(true))
+  assert.throws(() => write(false))
+  start(book, 'a', 2)
+  assert.equal(write(false), undefined)
+  assert.throws(() => write(true))
+  send()
+  assert.equal(engine.canRestoreWrite('a'), true)
+  assert.equal(write(true)?.args.content, key)
+})
+
+test('losing both bounded books cannot turn an in-flight masked call into a literal write', () => {
+  const { engine, book, tag } = setup()
+  for (let i = 0; i < MAX_BOOK_SESSIONS; i++) {
+    const id = `other-${i}`
+    start(book, id)
+    maskStructuredRequest(engine, { messages: [{ role: 'user', content: 'ordinary' }] }, 'openai', id, 'chat').finish()
+  }
+  assert.equal(book.at('a'), undefined)
+  assert.throws(() => engine.prepareWrite('a', 'write', { content: tag }, false))
+  assert.equal(engine.prepareWrite('a', 'write', { content: 'ordinary' }, false), undefined)
+  start(book, 'a', 2)
+  assert.equal(engine.prepareWrite('a', 'write', { content: tag }, false), undefined)
 })
 
 test('a step must have a consistent file policy even when it masks no new values', () => {
@@ -165,8 +230,9 @@ test('staged execution preserves scope and cancellation, never replays failures 
     definition: { host: 'bound' }, toolStep: { declares: () => true } }
   let attempts = 0, writes = 0, passes = 0
   let mode = 'normal'
+  let enabled = true
   const listener: ToolListener = makeToolListeners({
-    allowed: () => mode !== 'disabled',
+    authorization: () => enabled ? exec.toolStep : undefined,
     prepare: (...args) => engine.prepareWrite(...args),
     pipeline: () => mode === 'missing' ? undefined : { async prepare(input) {
       attempts++
@@ -176,6 +242,7 @@ test('staged execution preserves scope and cancellation, never replays failures 
       assert.equal(input.toolStep, exec.toolStep)
       assert.deepEqual(input.arguments, { content: key })
       if (mode === 'error') throw new Error(key)
+      if (mode === 'disabled') enabled = false
       return { kind: 'dispatch', exec: { ...input, definition: exec.definition, host: mode === 'moved' ? {} : undefined } }
     }, async dispatch(target) {
       const result = await listener(mode === 'swapped' ? { ...target } : target, async () => {
@@ -195,6 +262,7 @@ test('staged execution preserves scope and cancellation, never replays failures 
     assert.ok((await listener({ ...exec, ...change }, next)).isError)
   }
   for (mode of ['moved', 'error', 'swapped', 'disabled', 'missing']) {
+    enabled = true
     const result = await listener(exec, next)
     assert.ok(result.isError)
     assert.ok(!JSON.stringify(result).includes(key))
@@ -216,7 +284,7 @@ test('only known failure codes survive approval and dispatch, without the origin
     const error = { message: key, info: { name: key, code, reason: key } }
     const result = { isError: true, error, content: [key], additionalContexts: [key] }
     const listener: ToolListener = makeToolListeners({
-      allowed: () => true,
+      authorization: () => exec.toolStep,
       prepare: (...args) => engine.prepareWrite(...args),
       pipeline: () => ({
         async prepare(input) {

@@ -54,9 +54,11 @@ With current DSH, rewriting a request in `llm/stream` mode runs the waterfall ag
 
 ## File writes and reply restoration
 
-In either mode, the default is to restore values masked in the current session only for direct calls to local file tools. `restoreTools` covers `write.content`, `edit.old_string`, `edit.new_string` and patch content lines in `apply_patch.input`. It skips paths, patch directives, `bash` and MCP tools. DSH runs its approval, validation and guard checks again on the restored arguments.
+In either mode, the default is to restore values masked in the current session only for direct calls to local file tools. `restoreTools` covers `write.content`, `edit.old_string`, `edit.new_string` and patch content lines in `apply_patch.input`. It skips paths, patch directives, `bash` and MCP tools.
 
-**While enabled, the gateway refuses the entire write if it still recognizes a redaction marker in the file arguments.** This check stays on even with `restoreTools` off. The gateway refuses writes containing markers for remote or nested calls, when restoration policies conflict between request and execution, or when DSH lacks the required API. File restoration has been verified only on DSH `0.4.0-alpha.1`.
+**One write may prompt for approval twice.** DSH checks the masked arguments first, then the restored arguments. Both checks must pass. Execution plugins can see restored arguments and file results before masking. In DSH `0.4.0-alpha.1`, Auto review rejects the write with `AUTO_REVIEW_FAILED` when the restored arguments differ from the session log.
+
+**While enabled, the gateway refuses the entire write if it still recognizes a redaction marker in the file arguments.** This check stays on even with `restoreTools` off. The gateway refuses writes containing markers for remote or nested calls, when it cannot match the write to the model request's step, when restoration policies conflict, or when DSH lacks the required API. File restoration has been verified only on DSH `0.4.0-alpha.1`.
 
 With `shape` enabled, the gateway recognizes expired fake keys from the current run. It cannot identify old fake keys after a restart. **User input and tool output can still be logged in plain text.** Restoration statistics count only model replies and exclude file writes.
 
