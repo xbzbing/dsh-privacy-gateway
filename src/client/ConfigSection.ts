@@ -173,8 +173,9 @@ export function ConfigSection(props: { ctx: ClientCtx; t: T; form?: RowForm }): 
   // Where the gateway intercepts, as this form says it: choosing llm/stream
   // here already greys out the switches that half cannot honour (docs/adr/0040).
   const layer = value('intercept') === 'stream' ? 'stream' : 'dispatcher'
-  /** A switch the stream half cannot honour: it stays where it is, and says so. */
-  const inert = (f: FieldSpec): boolean => layer === 'stream' && (f.key === 'maskKeys' || f.key === 'vendorView')
+  /** Reply restoration already handles tool arguments. Keep the independent preference for later. */
+  const inert = (f: FieldSpec): boolean =>
+    (layer === 'stream' && (f.key === 'maskKeys' || f.key === 'vendorView')) || (f.key === 'restoreTools' && value('restoreLog') === true)
   const providerName = (id: string): string => providers?.find((p) => p.id.toLowerCase() === id.toLowerCase())?.name ?? id
   /** Writes `next` to `f`, asking first when the change is a risky one; resolves with whether it was written. */
   const write = (f: FieldSpec, next: unknown): Promise<boolean> => {
@@ -317,8 +318,8 @@ function riskWords(a: Asking, t: T, name: (entry: string) => string): { title: s
   if (change.from !== undefined) params.from = change.from
   if (change.to !== undefined) params.to = change.to
   return {
-    title: t(change.risk === 'send' ? 'cfg.risk.send.title' : change.risk === 'delete' ? 'cfg.risk.delete.title' : 'cfg.risk.log.title'),
+    title: t(`cfg.risk.${change.risk}.title`),
     body: t(key(`cfg.r.${a.f.key}`), params),
-    ack: t(change.risk === 'send' ? 'cfg.risk.send.ack' : change.risk === 'delete' ? 'cfg.risk.delete.ack' : 'cfg.risk.log.ack'),
+    ack: t(`cfg.risk.${change.risk}.ack`),
   }
 }

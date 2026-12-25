@@ -689,7 +689,7 @@ test('a tool call that only arrives as deltas with nothing to put back is left t
 })
 
 test('a structured record says what the reply path did, like the dispatcher (docs/adr/0039)', async () => {
-  const { engine } = setup({ restoreLog: true })
+  const { engine } = setup({ restoreLog: true, toolGuard: 'off' })
   const { outcome, placeholder } = masked(engine)
   await collect(restoreWireStream((async function* () {
     yield { type: 'block-end', index: 0, block: { type: 'text', text: `${placeholder} ${UNKNOWN}` } }

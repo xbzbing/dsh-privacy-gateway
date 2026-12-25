@@ -4,7 +4,7 @@
 
 ![Privacy Gateway: secrets and credentials become placeholders before they leave, and the process's outbound requests are recorded per destination](docs/assets/screenshots/0-banner-en.png)
 
-A process-level redaction gateway for DSH. Matched, non-exempt secrets, credentials, personal data and custom terms in text sent to models become placeholders. Replies keep placeholders by default; enable `restoreLog` to restore real values. Two working modes, `dispatcher` and `llm/stream`, mask the final JSON request body or structured text before adapter serialization, respectively.
+A process-level redaction gateway for DSH. Matched, non-exempt secrets, credentials, personal data and custom terms in text sent to models become placeholders. By default, replies keep placeholders and local file tools restore values from the current session when writing files. Two working modes, `dispatcher` and `llm/stream`, mask the final JSON request body or structured text before adapter serialization, respectively.
 
 If you use an **API relay** or handle **sensitive information or production data**, please be sure to keep that information secure.
 
@@ -26,7 +26,7 @@ The first install in the default web profile works without a restart. Use the pl
 
 - **Outbound redaction**: deterministic rules recognize secrets, credentials and optional personal data, with custom sensitive terms supported. Secrets and credentials are masked by default; personal data requires a separate switch. Masking failures stop the request.
 - **Two working modes**: `dispatcher` (default) handles final JSON model requests; `llm/stream` handles supported text fields before serialization, independently of the transport or body format used afterwards.
-- **Optional reply restoration**: placeholders reach the agent and session log unchanged by default. With `restoreLog` on, mapped values are restored before tool execution and logging, and both may receive real values.
+- With `restoreTools` on by default, **local file tools can match existing text and write original values**. You can leave `restoreLog` off so reply placeholders reach the agent and session log unchanged.
 - **One-way egress masking**: per-host masking for storage or memory services (for example OpenViking) so content is replaced with non-restorable egress markers before it leaves this machine; MCP child processes and separate processes are not covered.
 - **Records and statistics**: inspect replacement locations, types and anomalies without storing the complete originals of masked values. The plugin detail page shows a statistics card: after the three distributions a “Request destinations” list names each host, busiest first, 8 at a time with a button for the rest; there are also two tabs — masking records and outbound requests — showing one list at a time, with an optional session Privacy tab. A new record on the model path names the layer that handled it (`dispatcher` or `llm/stream`), so records from before and after a switch are never mixed up; a record written before the field existed shows no layer. Egress records carry no layer — that path runs under either layer — and name themselves “egress”.
 - **Outbound inventory**: counts the requests that pass through the global dispatcher during the current run, those never sent included, and per destination lists count, declared traffic, methods, hottest paths, handling (masked path / egress masked / handed to the stream layer / passed through / not sent) and the last one, plus a latest-requests table; a session's Privacy tab shows that session's own share. For now it only records; it does not block a request. Query strings and request content are not kept, and a restart starts it over.
@@ -51,6 +51,14 @@ Supported `llm/stream` text includes messages and system prompts, tool-call argu
 **Choosing a mode**: use `dispatcher` for final JSON content or global JSON model requests bypassing `llm/stream`; use `llm/stream` to mask text in DSH model calls before transports such as multipart / forms or `node:http`.
 
 With current DSH, rewriting a request in `llm/stream` mode runs the waterfall again. Upstream listeners and adapter/model resolution may execute twice, but **the vendor still receives only one request**. The default remains `dispatcher` for host compatibility, not because it covers everything more completely. See [ADR-0040](docs/adr/0040-llm-stream-and-intercept-modes.md) for implementation constraints and known limits.
+
+## File writes and reply restoration
+
+In either mode, the default is to restore values masked in the current session only for direct calls to local file tools. `restoreTools` covers `write.content`, `edit.old_string`, `edit.new_string` and patch content lines in `apply_patch.input`. It skips paths, patch directives, `bash` and MCP tools. DSH runs its approval, validation and guard checks again on the restored arguments.
+
+**While enabled, the gateway refuses the entire write if it still recognizes a redaction marker in the file arguments.** This check stays on even with `restoreTools` off. The gateway refuses writes containing markers for remote or nested calls, when restoration policies conflict between request and execution, or when DSH lacks the required API. File restoration has been verified only on DSH `0.4.0-alpha.1`.
+
+With `shape` enabled, the gateway recognizes expired fake keys from the current run. It cannot identify old fake keys after a restart. **User input and tool output can still be logged in plain text.** Restoration statistics count only model replies and exclude file writes.
 
 ## Egress masking
 
@@ -99,7 +107,10 @@ Edit everyday settings on this plugin's Configure page. Changes are saved immedi
 | `personal` | `false` | Mask personal data |
 | `words` | `[]` | Custom terms replaced with `TERM` placeholders |
 | `allow` | `[]` | Values never masked; case-insensitive whole-value matching |
-| `restoreLog` | `false` | Restore reply placeholders to real values. Enabling it can expose real values to the agent, tools and session log, and therefore to sync, sharing, backups and exports |
+| `restoreLog` | `false` | Restore the entire reply, including tool arguments, with no second pass at execution. The agent, tools, session log, synced and shared copies, backups and exports may all receive real values |
+| `restoreTools` | `true` | Controls local file restoration only when `restoreLog` is off. Writes containing recognizable redaction markers are still refused when this setting is off |
+| `shape` | `false` | Replace eligible keys with same-shape fake keys. Once the current run has issued `maxValues` fake keys, new values use standard placeholders |
+| `toolGuard` | `block` | When restored tool arguments include an external host, `block` keeps placeholders in the affected tool arguments during reply restoration and refuses the write during file restoration. Existing explicit `warn` (warn only) or `off` (skip the check) settings still apply |
 | `maskKeys` | `true` | `dispatcher` only: mask matching, unprotected keys in the final JSON body; does not control `llm/stream` text redaction |
 | `excludeProviders` | `[]` | Select providers whose requests are not masked |
 | `record` | `true` | Save redaction records; when off, retain only in-memory statistics and recent records |
@@ -122,11 +133,11 @@ The gateway protects **the text sent to a model**, plus JSON request bodies to h
 | --- | --- |
 | User input, tool output and existing history | May be logged as originals before masking. The plugin does not sanitize data already on disk; default non-restoration only constrains placeholders in model replies |
 | Files, images, archives and base64 attachments | Not parsed or OCR'd; binary content may reach the model unchanged. Pre-serialization text masking for multipart / forms in `llm/stream` does not redact attachment contents |
-| Headers, URLs and other outbound channels | Provider authentication headers and request URLs are not rewritten. Ordinary APIs, plugin messages, file writes and separate processes are outside scope; model transport coverage depends on [working mode](#working-mode) |
+| Headers, URLs and other outbound channels | Provider authentication headers and request URLs are not rewritten. Outbound masking does not cover ordinary APIs, plugin messages, file writes or separate processes. Model transport coverage depends on [working mode](#working-mode) |
 | Protection and opt-outs | Protected content such as tool definitions, host `<env>` blocks and signed URLs, plus `allow` entries, exclusions and disabled categories, may go out unchanged |
 | Unrecognized content | Misses and false positives are possible. Short passwords, obvious template values, algorithm names and values meeting the filename criteria are deliberately excluded from generic credential rules |
 | Sent-content comparison | `vendorView` copies can still contain exempt or unmatched sensitive originals and are as sensitive as session logs, not secret-free data |
-| Tool execution and compliance | Does not stop a model writing exfiltration scripts. Optional `toolGuard` covers only some restored-value exfiltration cases and is not egress control. Records prove a substitution happened, not that nothing was missed, and are not a compliance certification |
+| Tool execution and compliance | Both restoration paths use `toolGuard` to check for external hosts in URLs and scp/git addresses. It cannot stop a model writing exfiltration scripts or uploading files later. Records prove a substitution happened, not that nothing was missed, and are not a compliance certification |
 | Other channels to a storage or memory service | `egressHosts` covers HTTP requests in the host process through the global dispatcher only; the MCP child process, `node:http`, WebSocket, attachments, originals in the local pending queue and uploaded history are outside it |
 | An egress host that also serves model calls | Egress wins: model requests to it are not restored either. List storage or memory services only |
 

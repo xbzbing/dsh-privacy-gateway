@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { Config, defaults, LIVE_FIELDS } from '../src/config.ts'
+import { Config, defaults, LIVE_FIELDS, liveMark, resolveConfig, type ToolGuard } from '../src/config.ts'
 import { addEntry, choiceValue, countValue, FIELDS, GROUPS, groupSummary, listValue, parseCount, pickedSummary, removeEntry, riskOf, switchValue, type FieldSpec } from '../src/client/fields.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { toggleExcluded } from '../src/client/providerChoice.ts'
@@ -11,13 +11,31 @@ test('the page’s defaults are the host’s', () => {
   for (const f of FIELDS) assert.deepEqual(f.default, defaults[f.key], f.key)
 })
 
+test('local file restoration defaults on independently of reply restoration and follows live edits', () => {
+  const initial = resolveConfig()
+  assert.equal(initial.restoreTools, true)
+  assert.equal(initial.restoreLog, false)
+  assert.equal(initial.toolGuard, 'block')
+  for (const toolGuard of ['off', 'warn', 'block'] as const) assert.equal(resolveConfig({ toolGuard }).toolGuard, toolGuard)
+  assert.equal(resolveConfig({ toolGuard: 'invalid' as ToolGuard }).toolGuard, 'block')
+  let current = true
+  const config = { restoreTools: { get: () => current } }
+  const before = liveMark(resolveConfig(config))
+  current = false
+  const after = resolveConfig(config)
+  assert.equal(after.restoreTools, false)
+  assert.equal(after.restoreLog, false)
+  assert.notEqual(liveMark(after), before)
+})
+
 test('every field the page edits is volatile, so the settings service lets it be written', () => {
   assert.ok(Config, 'schemastery is a devDependency: the tests build the real schema')
   const root = Config.toJSON() as unknown as { uid: number; refs: Record<number, { dict?: Record<string, number> }> }
   const dict = root.refs[root.uid]?.dict ?? {}
   for (const f of FIELDS) {
-    const node = root.refs[dict[f.key] as number] as { meta?: { volatile?: boolean } } | undefined
+    const node = root.refs[dict[f.key] as number] as { meta?: { volatile?: boolean; default?: unknown } } | undefined
     assert.equal(node?.meta?.volatile, true, f.key)
+    assert.deepEqual(node?.meta?.default, f.default, f.key)
   }
 })
 
@@ -28,6 +46,7 @@ test('the gateway rebuilds from every volatile field the page edits, the layer a
 
 test('every field, choice and group has its words in both languages', () => {
   const keys: string[] = GROUPS.map((g) => `cfg.g.${g}`)
+  keys.push('cfg.inert.restoreTools')
   for (const f of FIELDS) {
     keys.push(`cfg.f.${f.key}`, `cfg.f.${f.key}.hint`)
     if (f.kind === 'list') keys.push(`cfg.f.${f.key}.placeholder`)
@@ -82,6 +101,7 @@ test('a folded group says its state in words both languages have', () => {
     {},
     { enabled: false },
     { intercept: 'stream' },
+    { restoreTools: false, toolGuard: 'off' },
     { secrets: false, personal: false, shape: true, toolGuard: 'block', restoreLog: true },
     { personal: true, toolGuard: 'warn', words: ['a', 'b'], allow: ['c'] },
     { record: false, vendorView: true, showPanel: true, excludeProviders: ['x', 'y'] },
@@ -96,13 +116,15 @@ test('a folded group says its state in words both languages have', () => {
 
 test('a folded group’s summary follows the settings, falling back to the defaults', () => {
   const keys = (g: Parameters<typeof groupSummary>[0], v: Record<string, unknown>) => groupSummary(g, v).map((p) => p.key)
-  assert.deepEqual(keys('mask', {}), ['cfg.s.intercept.dispatcher', 'cfg.s.secrets', 'cfg.s.toolGuard.off'])
+  assert.deepEqual(keys('mask', {}), ['cfg.s.intercept.dispatcher', 'cfg.s.secrets', 'cfg.s.toolGuard.block', 'cfg.s.restoreTools'])
+  assert.deepEqual(keys('mask', { toolGuard: 'invalid' }), keys('mask', {}))
+  assert.deepEqual(keys('mask', { restoreTools: false, toolGuard: 'off' }), ['cfg.s.intercept.dispatcher', 'cfg.s.secrets', 'cfg.s.toolGuard.off'])
   assert.deepEqual(groupSummary('mask', { enabled: false }), [{ key: 'cfg.s.maskOff', off: true }])
-  assert.deepEqual(keys('mask', { secrets: false }), ['cfg.s.intercept.dispatcher', 'cfg.s.maskKeysOnly', 'cfg.s.toolGuard.off'])
-  assert.deepEqual(keys('mask', { secrets: false, maskKeys: false }), ['cfg.s.intercept.dispatcher', 'cfg.s.maskNothing', 'cfg.s.toolGuard.off'])
+  assert.deepEqual(keys('mask', { secrets: false }), ['cfg.s.intercept.dispatcher', 'cfg.s.maskKeysOnly', 'cfg.s.toolGuard.block', 'cfg.s.restoreTools'])
+  assert.deepEqual(keys('mask', { secrets: false, maskKeys: false }), ['cfg.s.intercept.dispatcher', 'cfg.s.maskNothing', 'cfg.s.toolGuard.block', 'cfg.s.restoreTools'])
   assert.deepEqual(keys('mask', { personal: true, shape: true, toolGuard: 'warn', restoreLog: true }), ['cfg.s.intercept.dispatcher', 'cfg.s.secrets', 'cfg.s.personal', 'cfg.s.shape', 'cfg.s.toolGuard.warn', 'cfg.s.restoreLog'])
   // the layer is said first, for under llm/stream two of the switches below do nothing
-  assert.deepEqual(keys('mask', { intercept: 'stream' }), ['cfg.s.intercept.stream', 'cfg.s.secrets', 'cfg.s.toolGuard.off'])
+  assert.deepEqual(keys('mask', { intercept: 'stream' }), ['cfg.s.intercept.stream', 'cfg.s.secrets', 'cfg.s.toolGuard.block', 'cfg.s.restoreTools'])
   assert.deepEqual(groupSummary('lists', { words: ['a', 'b'] }), [
     { key: 'cfg.s.words', params: { n: 2 } },
     { key: 'cfg.s.allow', params: { n: 0 } },
@@ -136,9 +158,9 @@ test('two-column fields pair up, so no group leaves a half row empty', () => {
 
 const field = (k: FieldSpec['key']): FieldSpec => FIELDS.find((f) => f.key === k) as FieldSpec
 
-test('the changes that send content as it is or delete kept data are the ones confirmed', () => {
+test('changes exposing real values, weakening the guard or deleting data require confirmation', () => {
   const risky = FIELDS.filter((f) => f.risk).map((f) => `${f.key}:${f.risk}`)
-  assert.deepEqual(risky.sort(), ['allow:send', 'egressHosts:send', 'egressNonJson:send', 'egressPersonal:send', 'enabled:send', 'excludeProviders:send', 'keepDays:delete', 'maskKeys:send', 'personal:send', 'record:delete', 'restoreLog:log', 'secrets:send', 'vendorView:delete', 'words:send'])
+  assert.deepEqual(risky.sort(), ['allow:send', 'egressHosts:send', 'egressNonJson:send', 'egressPersonal:send', 'enabled:send', 'excludeProviders:send', 'keepDays:delete', 'maskKeys:send', 'personal:send', 'record:delete', 'restoreLog:log', 'restoreTools:tools', 'secrets:send', 'toolGuard:guard', 'vendorView:delete', 'words:send'])
   // a switch only when turned off, from its default too
   assert.deepEqual(riskOf(field('enabled'), undefined, false), { risk: 'send' })
   assert.equal(riskOf(field('enabled'), false, true), undefined)
@@ -150,6 +172,15 @@ test('the changes that send content as it is or delete kept data are the ones co
   assert.deepEqual(riskOf(field('restoreLog'), false, true), { risk: 'log' })
   assert.equal(riskOf(field('restoreLog'), undefined, false), undefined)
   assert.equal(riskOf(field('restoreLog'), true, false), undefined)
+  assert.deepEqual(riskOf(field('restoreTools'), false, true), { risk: 'tools' })
+  assert.equal(riskOf(field('restoreTools'), undefined, true), undefined)
+  assert.equal(riskOf(field('restoreTools'), true, false), undefined)
+  assert.deepEqual(riskOf(field('toolGuard'), undefined, 'warn'), { risk: 'guard' })
+  assert.deepEqual(riskOf(field('toolGuard'), 'block', 'off'), { risk: 'guard' })
+  assert.deepEqual(riskOf(field('toolGuard'), 'warn', 'off'), { risk: 'guard' })
+  assert.equal(riskOf(field('toolGuard'), 'off', 'warn'), undefined)
+  assert.equal(riskOf(field('toolGuard'), 'warn', 'block'), undefined)
+  assert.equal(riskOf(field('toolGuard'), 'off', 'off'), undefined)
   // a list or the provider choice only when it gains an entry, compared in any case
   assert.deepEqual(riskOf(field('allow'), ['a'], ['a', 'B']), { risk: 'send', added: ['B'] })
   assert.equal(riskOf(field('allow'), ['a', 'b'], ['a']), undefined)

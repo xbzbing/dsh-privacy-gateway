@@ -52,6 +52,7 @@
     "build": "tsdown -c tsdown.config.ts && node scripts/build-client.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
     "test": "node --test --test-timeout=120000 \"test/*.test.ts\"",
+    "test:host": "\"$DSH_NODE_EXECUTABLE\" --test scripts/test-tool-restore.mjs",
     "verify": "pnpm typecheck && pnpm test"
   },
   "keywords": [
@@ -72,10 +73,14 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.1.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-alpha.1",
     "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.1",
     "@deepseek-ai/schemastery": ">=3.18.4 <4"
   },
   "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
     "@deepseek-ai/schemastery": {
       "optional": true
     },
@@ -88,6 +93,7 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.0-alpha.4",
+    "@deepseek-ai/dsh-tools": "0.3.0-alpha.1",
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-alpha.1",
     "@deepseek-ai/schemastery": "3.20.0-alpha.4",
     "@types/node": "^24.0.0",
