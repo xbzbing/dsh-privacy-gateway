@@ -15,18 +15,18 @@
 | --- | --- | --- | --- |
 | [ADR-0001](0001-intercept-at-undici-global-dispatcher.md) | 拦截点：undici 全局 dispatcher | Accepted | 架构 |
 | [ADR-0002](0002-deterministic-placeholders-in-memory-values.md) | 确定性占位符，值只留内存 | Accepted | 脱敏 |
-| [ADR-0003](0003-restore-before-session-log.md) | 本地日志是否还原由开关决定，默认不还原 | Accepted | 脱敏 |
+| [ADR-0003](0003-restore-before-session-log.md) | 回复默认保留占位符，本机文件写回独立还原 | Accepted | 脱敏 |
 | [ADR-0004](0004-protected-regions.md) | 受保护区域：`<env>` 块、工具定义与 keepIn 字段 | Accepted | 兼容 |
 | [ADR-0005](0005-fail-closed.md) | 脱敏失败时不发请求（fail-closed） | Accepted | 失败语义 |
 | [ADR-0006](0006-distribution-and-build-artifacts.md) | 分发渠道与构建产物：`lib/` 不入库 | Accepted | 分发 |
 | [ADR-0007](0007-release-process.md) | 发布流程：GitHub Actions 驱动 | Accepted | 发布 |
 | [ADR-0008](0008-masking-records.md) | 脱敏记录按天 JSONL 落盘，写失败放行 | Accepted | 记录 |
-| [ADR-0009](0009-value-table-and-restore-exfiltration.md) | 值表只留内存；还原外带先记账不拦截 | Accepted | 脱敏 |
+| [ADR-0009](0009-value-table-and-restore-exfiltration.md) | 值表只留内存，回复中工具参数的还原单独计数 | Accepted | 脱敏 |
 | [ADR-0010](0010-cookie-recognition.md) | COOKIE 按上下文识别，一个 cookie 值是一个值 | Accepted | 脱敏 |
 | [ADR-0011](0011-command-and-statistics-card.md) | `/privacy` 命令与统计卡 | Accepted | 界面 |
 | [ADR-0012](0012-dispatcher-composition.md) | 网关下游按角色排序，并公开合成契约 | Accepted | 架构 |
 | [ADR-0013](0013-actions.md) | 按 kind 选动作：mask、warn、block | Accepted | 脱敏 |
-| [ADR-0014](0014-tool-guard.md) | 工具参数外带守卫：告警或不还原 | Accepted | 脱敏 |
+| [ADR-0014](0014-tool-guard.md) | 工具参数外带守卫默认阻止还原或拒绝写回 | Accepted | 脱敏 |
 | [ADR-0015](0015-shape.md) | shape：密钥伪装成同形假密钥 | Accepted | 脱敏 |
 | [ADR-0016](0016-vendor-view.md) | 厂商视角对照：受限的已发出 body 内存副本 | Accepted | 界面 |
 | [ADR-0017](0017-sidebar-panel.md) | 会话顶部的「隐私保护」标签页，默认不出现 | Accepted | 界面 |

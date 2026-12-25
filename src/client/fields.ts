@@ -20,10 +20,10 @@ export type GroupId = 'mask' | 'lists' | 'record' | 'view'
  * session switch asks, docs/adr/0023): `send`, content goes to the model
  * service as it is; `delete`, kept data is thrown away; `log`, the real values
  * are written into the session log, and travel with its sync, backups, shares
- * and exports (docs/adr/0003). Which way of changing a switch is the risky one
- * follows from its kind and `riskWhen` (`riskOf`).
+ * and exports (docs/adr/0003). `tools` allows real values in local files and
+ * tool results. `guard` weakens protection for arguments naming remote hosts.
  */
-export type Risk = 'send' | 'delete' | 'log'
+export type Risk = 'send' | 'delete' | 'log' | 'tools' | 'guard'
 
 interface Base<K extends string> {
   key: K
@@ -36,7 +36,7 @@ interface Base<K extends string> {
 }
 
 export type FieldSpec =
-  | (Base<'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreLog' | 'maskKeys' | 'egressPersonal' | 'record' | 'recordContext' | 'vendorView' | 'showPanel'> & { kind: 'switch'; default: boolean })
+  | (Base<'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreTools' | 'restoreLog' | 'maskKeys' | 'egressPersonal' | 'record' | 'recordContext' | 'vendorView' | 'showPanel'> & { kind: 'switch'; default: boolean })
   | (Base<'toolGuard' | 'intercept' | 'egressNonJson'> & { kind: 'choice'; choices: readonly string[]; default: string; risky?: string })
   | (Base<'words' | 'allow' | 'egressHosts'> & { kind: 'list'; default: readonly string[]; anyCase: boolean; risky: 'add' | 'remove' })
   | (Base<'keepDays'> & { kind: 'count'; min: number; default: number })
@@ -52,9 +52,8 @@ export const FIELDS: readonly FieldSpec[] = [
   { key: 'secrets', group: 'mask', kind: 'switch', default: true, half: true, risk: 'send' },
   { key: 'personal', group: 'mask', kind: 'switch', default: false, half: true, risk: 'send' },
   { key: 'shape', group: 'mask', kind: 'switch', default: false, half: true },
-  { key: 'toolGuard', group: 'mask', kind: 'choice', choices: ['off', 'warn', 'block'], default: 'off', half: true },
-  // off keeps the values out of the session log, and the agent sees placeholders too (docs/adr/0003).
-  // On is the direction that costs: the real values go into the log, which sync, backups and exports carry
+  { key: 'toolGuard', group: 'mask', kind: 'choice', choices: ['off', 'warn', 'block'], default: 'block', half: true, risk: 'guard' },
+  { key: 'restoreTools', group: 'mask', kind: 'switch', default: true, risk: 'tools', riskWhen: 'on' },
   { key: 'restoreLog', group: 'mask', kind: 'switch', default: false, risk: 'log', riskWhen: 'on' },
   // keys travel to the vendor too: off sends a secret used as a key as it is (docs/adr/0029)
   { key: 'maskKeys', group: 'mask', kind: 'switch', default: true, risk: 'send' },
@@ -97,7 +96,7 @@ export function riskOf(f: FieldSpec, before: unknown, after: unknown): RiskyChan
   if (!f.risk) return undefined
   switch (f.kind) {
     case 'switch': {
-      // a switch is normally risky when turned off; restoreLog is the other way round (docs/adr/0003)
+      // Restoration switches expose real values when turned on.
       const was = switchValue(before, f.default)
       const now = switchValue(after, f.default)
       const changed = f.riskWhen === 'on' ? !was && now : was && !now
@@ -126,10 +125,14 @@ export function riskOf(f: FieldSpec, before: unknown, after: unknown): RiskyChan
       const to = countValue(after, f.min, f.default)
       return to < from ? { risk: f.risk, from, to } : undefined
     }
-    case 'choice':
-      // a choice is risky only in the direction it names, if it names one
-      if (f.risky === undefined) return undefined
-      return String(after) === f.risky && String(before) !== f.risky ? { risk: f.risk } : undefined
+    case 'choice': {
+      const was = choiceValue(before, f.choices, f.default)
+      const now = choiceValue(after, f.choices, f.default)
+      if (was === now) return undefined
+      // Leaving block permits remote restoration. Switching from warn to off also silences warnings.
+      const weaker = f.key === 'toolGuard' ? was === 'block' || now === 'off' : now === f.risky
+      return weaker ? { risk: f.risk } : undefined
+    }
   }
 }
 
@@ -154,7 +157,7 @@ export interface SummaryPart {
 
 /** What a group's header says while it is folded, so the page can stay short without hiding the state. */
 export function groupSummary(g: GroupId, value: Record<string, unknown>): SummaryPart[] {
-  const on = (k: 'enabled' | 'secrets' | 'personal' | 'shape' | 'restoreLog' | 'maskKeys' | 'record' | 'vendorView' | 'showPanel'): boolean => switchValue(value[k], spec(k, 'switch').default)
+  const on = (k: Extract<FieldSpec, { kind: 'switch' }>['key']): boolean => switchValue(value[k], spec(k, 'switch').default)
   // llm/stream never sees the final body: a summary must not claim a key-only
   // mask or a kept copy that this half cannot produce (docs/adr/0040)
   const stream = value.intercept === 'stream'
@@ -170,6 +173,7 @@ export function groupSummary(g: GroupId, value: Record<string, unknown>): Summar
       const guard = spec('toolGuard', 'choice')
       parts.push({ key: `cfg.s.toolGuard.${choiceValue(value.toolGuard, guard.choices, guard.default)}` })
       if (on('restoreLog')) parts.push({ key: 'cfg.s.restoreLog' })
+      else if (on('restoreTools')) parts.push({ key: 'cfg.s.restoreTools' })
       return parts
     }
     case 'lists':

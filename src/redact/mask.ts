@@ -367,7 +367,7 @@ export class Masker {
     if (this.#options.shape) {
       const [name, k] = splitName(value)
       const f = shapeOf(this.#key, kind, k)
-      if (f !== undefined && (preview || this.#table.putShape(f, kind, k))) return { text: name + f, id: f }
+      if (f !== undefined && (preview ? this.#table.canShape(f, k) : this.#table.putShape(f, kind, k))) return { text: name + f, id: f }
     }
     const p = preview ? tagOf(this.#key, kind, value) : this.placeholder(kind, value)
     return { text: p, id: p }

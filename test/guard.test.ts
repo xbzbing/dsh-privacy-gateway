@@ -55,7 +55,8 @@ test('warn puts it back, logs the host and records the call', () => {
   assert.deepEqual(r?.exfilHosts, ['evil.example'])
   assert.equal(r?.exfilBlocked, undefined)
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0] ?? '', /evil\.example/)
+  assert.match(warnings[0] ?? '', /exfiltration risk in tool arguments \(hits=1\).*evil\.example/)
+  assert.doesNotMatch(warnings[0] ?? '', /restorations blocked/)
   assert.ok(!warnings[0]?.includes(KEY))
   assert.equal(e.records.stats().today.exfil, 1)
 })
@@ -72,6 +73,20 @@ test('block leaves the placeholder in the tool call that sends it away, and the 
   assert.equal(r?.exfil, 1)
   assert.equal(r?.exfilBlocked, 1)
   assert.equal(r?.restoredInTools, undefined)
+})
+
+test('a blocked risk reports its hit count separately from the number of unrestored values', () => {
+  const { e, ex, p, warnings } = setup('block')
+  const reply = toolReply(JSON.stringify({ url: 'https://example.org', first: p, second: p }))
+  assert.equal(ex.restoreBody(reply), reply)
+  ex.finish()
+  const [record] = e.records.recent()
+  assert.equal(record?.restored, 0)
+  assert.equal(record?.exfil, 1)
+  assert.equal(record?.exfilBlocked, 2)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0] ?? '', /exfiltration risk in tool arguments \(hits=1\).*example\.org.*restorations blocked=2/)
+  assert.ok(!warnings[0]?.includes(KEY))
 })
 
 test('block still puts a value back in a tool call that names no other host', () => {

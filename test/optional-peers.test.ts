@@ -57,7 +57,7 @@ test('the plugin loads where its optional peers do not resolve', (t) => {
 })
 
 /**
- * Both packages must stay peers. As a dependency, pnpm installs the version its
+ * Shared packages must stay peers. As a dependency, pnpm installs the version its
  * range resolves to beside the host's own — `^3.18.4` resolves to a stable
  * 3.19.0 while the host runs 3.20.0-alpha.2, and a pre-release is not admitted
  * by a range whose comparator names another version, `>=3.18.4-0 <4` included —
@@ -67,7 +67,7 @@ test('the plugin loads where its optional peers do not resolve', (t) => {
  * 「宿主共享的包用可选 peer」).
  */
 test('the host-shared packages are optional peers, so pnpm nests no private copy', () => {
-  for (const name of ['@deepseek-ai/schemastery', '@deepseek-ai/dsh-typert-protocol']) {
+  for (const name of ['@deepseek-ai/schemastery', '@deepseek-ai/dsh-typert-protocol', '@deepseek-ai/dsh-tools']) {
     assert.equal(pkg.dependencies?.[name], undefined, `${name} as a dependency makes pnpm install a second copy`)
     assert.ok(pkg.peerDependencies?.[name], `${name} is what the host provides`)
     assert.equal(pkg.peerDependenciesMeta?.[name]?.optional, true, `${name} must stay optional: a missing one degrades, it does not fail the entry`)
@@ -100,6 +100,7 @@ test('the manifest gates the hosts this plugin supports', () => {
  */
 const HOST_BATCH = {
   '@deepseek-ai/cordis': '4.2.0-alpha.4',
+  '@deepseek-ai/dsh-tools': '0.3.0-alpha.1',
   '@deepseek-ai/schemastery': '3.20.0-alpha.4',
   '@deepseek-ai/dsh-typert-protocol': '0.3.0-alpha.1',
 } as const

@@ -247,6 +247,15 @@ test('the warnings are the failure streak, unknown placeholders and restores in 
   assert.deepEqual(took({ ...emptyTotals(), requests: 3, tookMs: { sum: 1, max: 0.6789 } }), { avg: 0.33, max: 0.68 })
 })
 
+test('exfiltration counts risk hits even when the guard blocked all restorations', () => {
+  const totals = { ...emptyTotals(), exfil: 1, exfilBlocked: 2 }
+  assert.deepEqual(warnings(overview(), totals), [{ key: 'warn.exfil', n: 1, tone: 'error' }])
+  for (const key of ['stat.exfil', 'warn.exfil', 'recent.exfil'] as const) {
+    assert.match(zh[key], /外带风险/)
+    assert.match(en[key], /exfiltration risk/i)
+  }
+})
+
 test('a record’s time reads as a clock today and as a date before', () => {
   const now = new Date(2026, 9, 31, 16, 0, 0)
   assert.equal(timeLabel(new Date(2026, 9, 31, 9, 5, 7).toISOString(), now), '09:05:07')

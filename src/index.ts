@@ -15,6 +15,7 @@ import type { OverviewSource } from './remote.ts'
 import { createPrivacyGatewayService, isSessionId, loadRemoteProtocol } from './remote.ts'
 import { SessionSwitches } from './sessions.ts'
 import { StepBook } from './steps.ts'
+import { filePipeline, makeToolListeners, type PostListener, type ToolListener } from './tool-restore.ts'
 import { isMaskedRequest, makeStreamListener, type StreamLlm, type WireChunk, type WireRequest } from './stream.ts'
 import { ViewStore } from './views.ts'
 import { loadKey } from './redact/key.ts'
@@ -62,6 +63,8 @@ export type StreamListener = (call: StreamCall, next: () => AsyncIterable<unknow
 export interface PluginEvents {
   /** A waterfall around each model call. */
   (name: 'llm/stream', listener: StreamListener): unknown
+  (name: 'tools/execute', listener: ToolListener, options: { prepend: boolean }): unknown
+  (name: 'tools/post-execute', listener: PostListener, options: { prepend: boolean }): unknown
   /** Each entry a session appends, `step/start` among them. */
   (name: 'session/event', listener: (session: SessionLike, event: SessionEventLike) => void): unknown
 }
@@ -81,7 +84,7 @@ export interface PluginContext {
   /** cordis: listen to a host event. */
   on?: PluginEvents
   /** dsh: the profile this instance runs from; absent in a run with no profile (state then goes to ~/.dsh). */
-  profileContext?: { dir?: string }
+  profileContext?: { dir?: string; installAnchor?: string }
 }
 
 /** The slice of dsh-commands the plugin uses. */
@@ -544,6 +547,22 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   // call, and this feed hands each entry over, so a record can name the turn and step it went in (docs/adr/0030).
   // An unscoped listener is admitted for every scope, so a subagent's sessions are read too.
   ctx.on?.('session/event', (session, event) => stepBook.observe(session, event))
+  let toolsContext: Parameters<typeof filePipeline>[0] | undefined
+  ctx.inject?.(['tools'], child => child.effect(() => {
+    const bound = child as typeof child & Parameters<typeof filePipeline>[0]
+    toolsContext = bound
+    return () => { if (toolsContext === bound) toolsContext = undefined }
+  }))
+  const enabledFor = (session: string) => current().enabled && engine.active && !sessions.isOff(session)
+  const fileTools = makeToolListeners({
+    pipeline: () => toolsContext && filePipeline(toolsContext, ctx.profileContext?.installAnchor),
+    authorization: session => enabledFor(session) && engine.canRestoreWrite(session) ? stepBook.at(session) : undefined,
+    prepare: (session, name, args) => engine.prepareWrite(session, name, args, enabledFor(session)),
+  })
+  // Existing timeout and checkpoint wrappers should run around the actual
+  // dispatch only. Host policy still checks both argument sets independently.
+  ctx.on?.('tools/execute', fileTools.execute, { prepend: true })
+  ctx.on?.('tools/post-execute', fileTools.post, { prepend: true })
   // One announcer for both halves: a provider the listener reports as going out
   // unmasked must not be reported again by the dispatcher the same request
   // passes through (docs/adr/0018).

@@ -1,12 +1,15 @@
 import { viewsEnabled, type ResolvedConfig } from './config.ts'
 import { valuesOf, whatOf, RecordStore, type DetectionActivity, type LoadedRecord, type MaskRecord } from './records.ts'
 import { ValueTable } from './redact/known.ts'
+import { prepareFileWrite } from './redact/file-write.ts'
+import type { PreparedWrite } from './tool-restore.ts'
 import { Masker, PrivateArrayTypeError, type Hit, type MaskResult, type Place } from './redact/mask.ts'
 import { maskEgressJSON } from './redact/egress.ts'
 import { AuditProjection, oneShotProjection, warnedView } from './redact/audit.ts'
 import { newTally, Restorer, type StreamRestorer, type Tally, type ToolGuard } from './redact/restore.ts'
 import { knownKind } from './redact/kinds.ts'
 import { FirstSending } from './first.ts'
+import { MAX_BOOK_SESSIONS, type StepAt } from './steps.ts'
 import type { ViewStore } from './views.ts'
 import { envBlockRanges } from './protect.ts'
 
@@ -170,6 +173,11 @@ export class PrivacyEngine implements RedactionEngine {
   #keepViews: boolean
   /** Put a reply's placeholders back before the session log gets it (config restoreLog, docs/adr/0003); `reconfigure` changes it. */
   #restoreLog: boolean
+  #restoreTools: boolean
+  readonly #writes = new Map<string, { step: StepAt | undefined; guard: ToolGuard | undefined }>()
+  // A step may outlive its entry in the independently bounded request book.
+  readonly #maskedSteps = new WeakSet<StepAt>()
+  #forgottenWrites = false
   #protectEnvBlock: boolean
   #protectTools: boolean
   /** The reply guard this run sends under, as the record's settings say (docs/adr/0039). */
@@ -211,6 +219,7 @@ export class PrivacyEngine implements RedactionEngine {
     this.#restorer = new Restorer(this.#table, config.toolGuard)
     this.#keepViews = viewsEnabled(config)
     this.#restoreLog = config.restoreLog
+    this.#restoreTools = config.restoreTools
     this.#protectEnvBlock = config.protectEnvBlock
     this.#protectTools = config.protectTools
     this.#guard = config.toolGuard
@@ -294,6 +303,7 @@ export class PrivacyEngine implements RedactionEngine {
     this.#restorer = new Restorer(this.#table, config.toolGuard)
     this.#keepViews = viewsEnabled(config)
     this.#restoreLog = config.restoreLog
+    this.#restoreTools = config.restoreTools
     this.#protectEnvBlock = config.protectEnvBlock
     this.#protectTools = config.protectTools
     this.#guard = config.toolGuard
@@ -305,6 +315,50 @@ export class PrivacyEngine implements RedactionEngine {
   /** How many values the table holds. */
   get values(): number {
     return this.#table.size
+  }
+
+  /** Only a masked model request grants this session access to a value during file writes. */
+  #noteMasked(session: string | undefined, step: StepAt | undefined, hits: readonly Hit[]): void {
+    if (!session) return
+    // A model step can have retries. Conflicting policies cannot authorize a
+    // second attempt to restore arguments deliberately left masked in a reply.
+    const previous = this.#writes.get(session)
+    const conflict = previous && previous.step === step && previous.guard !== this.#guard
+    const guard = this.#restoreTools && !this.#restoreLog && !conflict ? this.#guard : undefined
+    if (step) this.#maskedSteps.add(step)
+    this.#writes.delete(session)
+    this.#writes.set(session, { step, guard })
+    if (this.#writes.size > MAX_BOOK_SESSIONS) {
+      this.#forgottenWrites = true
+      this.#writes.delete(this.#writes.keys().next().value!)
+    }
+    for (const hit of hits) if (hit.action === undefined) this.#table.noteMasked(session, hit.placeholder)
+  }
+
+  #writePolicy(session: string, enabled: boolean): 'pass' | 'reject' | 'restore' {
+    const sent = this.#writes.get(session)
+    const current = this.#steps?.(session)
+    // A missing step proves neither that a masked reply belongs to this step
+    // nor that a new, explicitly unmasked step began after that reply.
+    if (!enabled || !this.active) {
+      if (current) return this.#maskedSteps.has(current) ? 'reject' : 'pass'
+      return sent || this.#forgottenWrites ? 'reject' : 'pass'
+    }
+    if (!current || current !== sent?.step) return 'reject'
+    return this.#restoreTools && !this.#restoreLog && sent.guard === this.#guard ? 'restore' : 'reject'
+  }
+
+  canRestoreWrite(session: string): boolean {
+    return this.#writePolicy(session, this.active) === 'restore'
+  }
+
+  prepareWrite(session: string, name: string, args: unknown, enabled = this.active): PreparedWrite | undefined {
+    const policy = this.#writePolicy(session, enabled)
+    if (policy === 'pass') return
+    const authorized = policy === 'restore' ? session : undefined
+    return prepareFileWrite(this.#table, authorized, name, args, this.#guard, () => {
+      this.#logger?.warn('dsh-privacy-gateway: local file arguments contain restored values and an external host')
+    })
   }
 
   /** What `text` would go as, with nothing remembered (`/privacy test`). */
@@ -373,6 +427,7 @@ export class PrivacyEngine implements RedactionEngine {
       this.records.add({ ...record, blocked: true }, fields.session)
       throw new RequestBlocked(blocks)
     }
+    this.#noteMasked(fields.session, step, fields.hits)
     if (fields.session !== undefined && step !== undefined) {
       for (const v of values) this.#first.note(fields.session, v.placeholder, step)
     }
@@ -469,8 +524,9 @@ export class PrivacyEngine implements RedactionEngine {
     if (record.n === 0 && (record.warned ?? 0) === 0 && restored === 0 && tally.unmapped === 0 && tally.exfil === 0) return
     const hosts = [...tally.exfilHosts].map(project).filter((host): host is string => host !== undefined)
     if (tally.exfil > 0) {
-      const left = tally.exfilBlocked > 0 ? `; ${tally.exfilBlocked} placeholders were left in them` : ''
-      this.#logger?.warn(`dsh-privacy-gateway: ${tally.exfil} tool calls had a value put back in arguments that name ${hosts.join(', ')}${left}`)
+      const targets = hosts.length ? `, hosts=${hosts.join(', ')}` : ''
+      const blocked = tally.exfilBlocked > 0 ? `, restorations blocked=${tally.exfilBlocked}` : ''
+      this.#logger?.warn(`dsh-privacy-gateway: exfiltration risk in tool arguments (hits=${tally.exfil})${targets}${blocked}`)
     }
     const rec = this.records.add({
       ...record,
@@ -631,6 +687,7 @@ export class PrivacyEngine implements RedactionEngine {
       this.records.add({ ...record, blocked: true }, info.session)
       throw new RequestBlocked(blocks)
     }
+    this.#noteMasked(info.session, step, r.hits)
     if (info.session !== undefined && step !== undefined) {
       for (const v of values) this.#first.note(info.session, v.placeholder, step)
     }

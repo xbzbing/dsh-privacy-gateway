@@ -76,14 +76,14 @@ function standsAlone(kind: string, s: string, a: number, b: number): boolean {
 export class ValueTable {
   readonly maxValues: number
   /** placeholder → value, the least recently used first. */
-  #values = new Map<string, string>()
+  #values = new Map<string, { value: string; sessions?: Set<string> }>()
   #kinds = new Set<string>()
   /** The first `indexLen(v)` characters of a value → its bucket, one entry per value. */
   #known = new Map<string, KnownValue[]>()
   /** value → the entry in its bucket, so remembering one twice does not walk the bucket. */
   #byValue = new Map<string, KnownValue>()
   #bits = new Uint32Array(BITS / 32)
-  /** made-up key → its kind (docs/adr/0015); their values are in #values with the placeholders'. */
+  /** Keep the issued aliases (never their evicted originals) recognizable for this run. */
   #shapes = new Map<string, string>()
   /** The made-up keys by their first MIN_KNOWN characters, and the gram filter over them. */
   #shapeHeads = new Map<string, string[]>()
@@ -104,32 +104,37 @@ export class ValueTable {
     if (have !== undefined) {
       // a tag is 40 bits of HMAC: two values under one is a collision, and
       // restoring either would send the other's value. Fail closed instead.
-      if (have !== value) throw new Error(`dsh-privacy-gateway: placeholder collision at ${placeholder}`)
+      if (have.value !== value) throw new Error(`dsh-privacy-gateway: placeholder collision at ${placeholder}`)
       this.#values.delete(placeholder)
-      this.#values.set(placeholder, value)
+      this.#values.set(placeholder, have)
       return
     }
     this.#makeRoom()
-    this.#values.set(placeholder, value)
+    this.#values.set(placeholder, { value })
     this.#kinds.add(kind)
     this.#addKnown(placeholder, kind, value)
   }
 
-  /**
-   * Remembers `value` behind the made-up key `shape`, or marks it used now.
-   * False where `shape` stands for another value already, which no made-up
-   * key does by chance: the value goes as its placeholder then.
-   */
+  /** Preview and masking must agree on collisions and exhausted alias capacity. */
+  canShape(shape: string, value: string): boolean {
+    const have = this.#values.get(shape)
+    if (have) return have.value === value && this.#shapes.has(shape)
+    // An expired alias cannot safely be rebound. Once this bounded index fills,
+    // use explicit markers for new values so even a stale file write can be refused.
+    return !this.#shapes.has(shape) && this.#shapes.size < this.maxValues
+  }
+
+  /** Remembers `value` behind the made-up key `shape`, or marks it used now. */
   putShape(shape: string, kind: string, value: string): boolean {
+    if (!this.canShape(shape, value)) return false
     const have = this.#values.get(shape)
     if (have !== undefined) {
-      if (have !== value || !this.#shapes.has(shape)) return false
       this.#values.delete(shape)
-      this.#values.set(shape, value)
+      this.#values.set(shape, have)
       return true
     }
     this.#makeRoom()
-    this.#values.set(shape, value)
+    this.#values.set(shape, { value })
     this.#kinds.add(kind)
     this.#addShape(shape, kind)
     this.#addKnown(shape, kind, value)
@@ -202,12 +207,28 @@ export class ValueTable {
   }
 
   get(placeholder: string): string | undefined {
-    return this.#values.get(placeholder)
+    return this.#values.get(placeholder)?.value
+  }
+
+  /** Bind tool access to this exact entry, so eviction also revokes every grant. */
+  noteMasked(session: string, placeholder: string): void {
+    const entry = this.#values.get(placeholder)
+    if (!entry || !session) return
+    const sessions = entry.sessions ??= new Set<string>()
+    sessions.delete(session)
+    sessions.add(session)
+    // A common value can recur in every agent. An evicted session must mask it again.
+    if (sessions.size > 64) sessions.delete(sessions.values().next().value as string)
+  }
+
+  toolValue(session: string, placeholder: string): string | undefined {
+    const entry = this.#values.get(placeholder)
+    return entry?.sessions?.has(session) ? entry.value : undefined
   }
 
   /** An in-memory audit snapshot, never a record or Remote payload. Strings are shared, not copied. */
   trueforms(): Array<[value: string, placeholder: string]> {
-    return [...this.#values].map(([placeholder, value]) => [value, placeholder])
+    return [...this.#values].map(([placeholder, { value }]) => [value, placeholder])
   }
 
   /** The kinds a placeholder has been made for. */
@@ -273,15 +294,8 @@ export class ValueTable {
     this.#known = new Map()
     this.#byValue = new Map()
     this.#bits.fill(0)
-    const shapes = this.#shapes
-    this.#shapes = new Map()
-    this.#shapeHeads = new Map()
-    this.#shapeBits.fill(0)
-    this.#shapeSorted = undefined
-    for (const [p, v] of this.#values) {
-      const shapeKind = shapes.get(p)
-      if (shapeKind !== undefined) this.#addShape(p, shapeKind)
-      this.#addKnown(p, shapeKind ?? kindOf(p), v)
+    for (const [p, { value: v }] of this.#values) {
+      this.#addKnown(p, this.#shapes.get(p) ?? kindOf(p), v)
     }
   }
 }

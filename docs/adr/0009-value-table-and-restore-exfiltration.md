@@ -1,4 +1,4 @@
-# ADR-0009：值表只留内存；还原外带先记账不拦截
+# ADR-0009：值表只留内存，回复中工具参数的还原单独计数
 
 - 状态：Accepted（2026-10-31）
 - 相关：`src/redact/known.ts`、`src/redact/restore.ts`、`src/records.ts`、ADR-0002、ADR-0008
@@ -12,11 +12,11 @@
 
 ## Decision
 
-- R9：值表不落盘。重启后的漏脱敏只限规则命不中、靠 known 索引兜住的值；会话日志里的真值（还原打开时，ADR-0003）规则能命中的值重启后照样会被脱敏，还原关闭时（默认）日志里本就是占位符，要再脱敏的只剩用户消息这类新文本。
-- R15：默认取第 ① 档。还原时按 JSON 路径判断是否在工具调用参数里（`tool_calls`、`function_call`、`functionCall`、`tool_use`、`arguments`、`args`、`input`、`partial_json`），记录里另记 `restoredInTools`，`/privacy status` 和统计卡显示这一项。②③ 与 P2 的 warn/block 动作一起做（2026-10-31 已做，见 [ADR-0014](0014-tool-guard.md)，默认仍是第 ① 档）。
+- R9 的值表不落盘。重启后规则能命中的值照样会被脱敏，只靠 known 索引兜住的值可能漏掉。用户输入和工具输出中都可能有原文。
+- R15 最初取第 ① 档。还原回复时按 JSON 路径判断是否在工具调用参数里（`tool_calls`、`function_call`、`functionCall`、`tool_use`、`arguments`、`args`、`input`、`partial_json`），记录里另记 `restoredInTools`，`/privacy status` 和统计卡显示这一项。后续的外带守卫默认改为 `block`，见 [ADR-0014](0014-tool-guard.md)。
 
 ## Consequences
 
-- 盘上不会出现任何能还原出值的文件；代价是重启后第一次出站可能漏一个只靠记忆兜住的值。
-- `restoreLog` 打开时工具参数里的还原看得见、拦不住：`restoredInTools` 突然变多是排查外带的线索，不是防线；关闭时（默认）回复里没有真值，这条外带路径不存在（ADR-0003）。
+- 重启会丢失映射。独立文件写回遇到无法安全还原的标记时拒绝写入（ADR-0003）。
+- `restoredInTools` 只统计回复中工具参数的还原，不计工具执行时的文件写回。
 - 路径判断是启发式的：一个厂商把工具参数放在别的键名下，这部分还原会算进正文。
