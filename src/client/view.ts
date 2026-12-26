@@ -11,6 +11,30 @@ import type { Failure, Result } from './rpc.ts'
 
 export type Range = 'today' | 'week' | 'month'
 
+function dayOffset(offset: number, timeZone: string | undefined, now: Date): string {
+  let year = now.getFullYear()
+  let month = now.getMonth() + 1
+  let day = now.getDate()
+  try {
+    if (timeZone) {
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now)
+      const value = (type: string): number => Number(parts.find((part) => part.type === type)?.value)
+      year = value('year')
+      month = value('month')
+      day = value('day')
+    }
+  } catch {
+    // an unknown zone from an older host falls back to the browser's calendar
+  }
+  return new Date(Date.UTC(year, month - 1, day + offset)).toISOString().slice(0, 10)
+}
+
+/** The half-open host-day range of the selected statistics window. */
+export function rangeDays(range: Range, timeZone?: string, now = new Date()): { from: string; to: string } {
+  const days = range === 'today' ? 1 : range === 'week' ? 7 : 30
+  return { from: dayOffset(-(days - 1), timeZone, now), to: dayOffset(1, timeZone, now) }
+}
+
 export interface Bar {
   label: string
   value: number

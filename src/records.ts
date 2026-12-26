@@ -547,6 +547,8 @@ export class RecordStore {
    * even when its line was written before the read that loaded it.
    */
   readonly #loadedAt = new Set<string>()
+  /** Disk rows still held in the ring, by row identity, so eviction releases their dedupe slot. */
+  #loadedRows = new WeakMap<MaskRecord, string>()
   /** Records that could not be written or were past keepBytes, by day (docs/adr/0039). */
   readonly #dropped = new Map<string, number>()
   /** Settles once the days on disk are in the sums and the latest records. */
@@ -618,7 +620,9 @@ export class RecordStore {
     const day = dayOf(new Date(rec.time))
     addRecord(this.#day(day), rec)
     this.#ring.push(rec)
-    if (this.#ring.length > this.#o.keepRecords) this.#ring.splice(0, this.#ring.length - this.#o.keepRecords)
+    if (this.#ring.length > this.#o.keepRecords) {
+      for (const old of this.#ring.splice(0, this.#ring.length - this.#o.keepRecords)) this.#forgetLoaded(old)
+    }
     // A body bound for a store is not a model call: its failures are not the
     // streak that says model masking keeps failing, and a successful memory
     // write must not clear that warning either (docs/adr/0042).
@@ -642,6 +646,14 @@ export class RecordStore {
    */
   liveRecords(): MaskRecord[] {
     return this.#ring.filter((r) => this.#live.has(r))
+  }
+
+  /** A row no longer held in memory no longer suppresses its disk copy in a query. */
+  #forgetLoaded(row: MaskRecord): void {
+    const at = this.#loadedRows.get(row)
+    if (at === undefined) return
+    this.#loadedAt.delete(at)
+    this.#loadedRows.delete(row)
   }
 
   /**
@@ -860,7 +872,9 @@ export class RecordStore {
       const statFrom = dayOf(new Date(now.getFullYear(), now.getMonth(), now.getDate() - (STAT_DAYS - 1)))
       const kept = (day: string): boolean => day >= statFrom && day >= oldest && !gone.has(day)
       for (const day of this.#days.keys()) if (!kept(day)) this.#days.delete(day)
-      this.#ring = this.#ring.filter((r) => kept(dayOf(new Date(r.time))))
+      const removedRows = new Set(this.#ring.filter((r) => !kept(dayOf(new Date(r.time)))))
+      for (const row of removedRows) this.#forgetLoaded(row)
+      this.#ring = this.#ring.filter((r) => !removedRows.has(r))
     }
   }
 
@@ -921,6 +935,7 @@ export class RecordStore {
     this.#full.clear()
     this.#dropped.clear()
     this.#loadedAt.clear()
+    this.#loadedRows = new WeakMap()
     return { files }
   }
 
@@ -993,7 +1008,11 @@ export class RecordStore {
     // ring; its line must then be read again rather than skipped as a row the
     // memory holds.
     const held = new Set(this.#ring)
-    for (const k of kept) if (k.at !== undefined && held.has(k.row)) this.#loadedAt.add(k.at)
+    for (const k of kept) {
+      if (k.at === undefined || !held.has(k.row)) continue
+      this.#loadedAt.add(k.at)
+      this.#loadedRows.set(k.row, k.at)
+    }
   }
 
   #warn(message: string, err: unknown): void {

@@ -1,5 +1,6 @@
 import { walkJSON } from './json.ts'
 import { isVerifiedKeypair, Masker, placeOf, PrivateArrayTypeError, type Hit, type MaskResult } from './mask.ts'
+import { CRYPTO_BUDGET, type CryptoBudget } from './crypto.ts'
 
 /**
  * A request body on its way to a store this machine does not own (docs/adr/0042).
@@ -65,7 +66,7 @@ export function keepsProtocolValue(key: string, value: string): boolean {
  * action and no made-up key here: an egress request either has its values
  * replaced or is not sent (docs/adr/0005, 0042).
  */
-export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskResult | null {
+export function maskEgressJSON(masker: Masker, body: string, route = '', budget: CryptoBudget = { left: CRYPTO_BUDGET }): MaskResult | null {
   // A byte order mark is legal UTF-8 and no part of the JSON value: read the
   // value without it and put it back on the way out, so a body a store would
   // have accepted is not mistaken for one that is not JSON (docs/adr/0042).
@@ -94,7 +95,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
         // the record names the place by its masked keys: a value written as a
         // key must not come back through the path a record keeps (docs/adr/0008)
         const at = { ...placeOf(doc, path, segments), path: shown }
-        const r = masker.maskText(adopted, false, [], at, trueforms)
+        const r = masker.maskText(adopted, false, [], at, trueforms, budget)
         n += r.n
         hits.push(...r.hits)
         // A protocol slot keeps its value only where the gateway has nothing to
@@ -106,7 +107,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
       },
       (path, shown, name, segments) => {
         const adopted = masker.adoptEgress(name)
-        const r = masker.maskKey(adopted, route, trueforms)
+        const r = masker.maskKey(adopted, route, trueforms, budget)
         // a key nothing masks still has to go as the adopted text: a model
         // placeholder left in it would stay restorable (docs/adr/0042)
         if (r.n === 0 && r.hits.length === 0) return adopted === name ? undefined : { text: adopted }
@@ -121,7 +122,7 @@ export function maskEgressJSON(masker: Masker, body: string, route = ''): MaskRe
         // changing the array into a string, and a store has no use for one: the
         // request is not sent, as on the model path (docs/adr/0041, 0042).
         arrayFn: (_path, _shown, _key, raw, _segments, info) => {
-          if (!isVerifiedKeypair(raw, info)) return
+          if (!isVerifiedKeypair(raw, info, budget)) return
           throw new PrivateArrayTypeError()
         },
       },

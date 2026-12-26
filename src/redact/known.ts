@@ -222,8 +222,14 @@ export class ValueTable {
   }
 
   toolValue(session: string, placeholder: string): string | undefined {
+    const entry = this.toolEntry(session, placeholder)
+    return entry === undefined ? undefined : this.#values.get(placeholder)?.value
+  }
+
+  /** Opaque mapping identity for a write approval; eviction or a new binding makes it stale. */
+  toolEntry(session: string, placeholder: string): object | undefined {
     const entry = this.#values.get(placeholder)
-    return entry?.sessions?.has(session) ? entry.value : undefined
+    return entry?.sessions?.has(session) ? entry : undefined
   }
 
   /** An in-memory audit snapshot, never a record or Remote payload. Strings are shared, not copied. */

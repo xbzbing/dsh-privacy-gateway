@@ -30,7 +30,7 @@ import { useLive } from './live.ts'
 import type { Key, T } from './locales.ts'
 import { failureText, fetchRecords, type ClientCtx } from './rpc.ts'
 import { RecordHead, RecordRow, SummaryRow } from './StatsParts.ts'
-import { firstPageStale, jumpTarget, pageCount, pageHasRows, pageOfRow, pageQuery, type QueryState, type Range } from './view.ts'
+import { firstPageStale, jumpTarget, pageCount, pageHasRows, pageOfRow, pageQuery, rangeDays, type QueryState, type Range } from './view.ts'
 
 /** The events the filter narrows by. */
 const EVENTS = [
@@ -45,23 +45,6 @@ const EVENTS = [
 const SIZES = [10, 20, 50] as const
 /** Rows a page shows until the reader picks another size: the smallest offered, so the table fits one screen. */
 const SIZE = 10
-
-/** The first day of the range, as the day files are named. */
-function firstDay(range: Range): string {
-  const days = range === 'today' ? 1 : range === 'week' ? 7 : 30
-  const d = new Date()
-  d.setDate(d.getDate() - (days - 1))
-  const p = (n: number): string => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
-}
-
-/** The day after today, so the range ends where the files do. */
-function dayAfterToday(): string {
-  const d = new Date()
-  d.setDate(d.getDate() + 1)
-  const p = (n: number): string => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
-}
 
 /** Whether a memory record matches the filter, by the same rules the query reads day files by. */
 function matches(r: MaskRecord, event: QueryEvent): boolean {
@@ -93,8 +76,9 @@ export function RecordsSection(props: {
   /** Drawn where the list has nothing to show. */
   empty?: ReactNode
   sessionId?: string
+  timeZone?: string
 }): ReactNode {
-  const { ctx, t, range, recent, recordOn } = props
+  const { ctx, t, range, recent, recordOn, timeZone } = props
   const [event, setEvent] = useState<QueryEvent>('all')
   const [state, setState] = useState<QueryState | null>(null)
   const [pages, setPages] = useState<Page[]>([])
@@ -182,12 +166,13 @@ export function RecordsSection(props: {
 
   const start = useCallback(
     (signal: AbortSignal): void => {
+      const { from, to } = rangeDays(range, timeZone)
       void fetchRecords(
         ctx,
         {
           mode: 'start',
-          from: firstDay(range),
-          to: dayAfterToday(),
+          from,
+          to,
           event,
           limit: sizeRef.current,
           ...(props.sessionId ? { session: props.sessionId } : {}),
@@ -203,7 +188,7 @@ export function RecordsSection(props: {
         if (r.value.status === 'building' && r.value.queryId !== undefined) poll(r.value.queryId, signal)
       })
     },
-    [ctx, t, range, event, props.sessionId, failed, adopt, poll],
+    [ctx, t, range, event, props.sessionId, timeZone, failed, adopt, poll],
   )
 
   // a new range, filter, session or refresh is a new query: the old one is dropped

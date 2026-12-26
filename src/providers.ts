@@ -26,7 +26,7 @@ export type CallContext =
    * (docs/adr/0032). It says which call this is, not that masking is on: an
    * explicit bypass still lets the call by, and the dispatcher asks that first.
    */
-  | { kind: 'masked'; session?: string }
+  | { kind: 'masked'; session?: string; intercept: Intercept }
 
 const current = new AsyncLocalStorage<CallContext | undefined>()
 
@@ -56,6 +56,12 @@ export function inModelCall(): boolean {
   return current.getStore()?.kind === 'masked'
 }
 
+/** The half that took responsibility when this model call started. */
+export function maskingIntercept(): Intercept | undefined {
+  const store = current.getStore()
+  return store?.kind === 'masked' ? store.intercept : undefined
+}
+
 /** `open`'s stream, with each step it takes (the request it starts, every chunk it reads) run in the context of `provider`. */
 export function bypassing<T>(provider: string, open: () => AsyncIterable<T>, session?: string): AsyncIterable<T> {
   return within((f) => current.run({ kind: 'excluded', provider, ...(session ? { session } : {}) }, f), open)
@@ -67,8 +73,8 @@ export function bypassing<T>(provider: string, open: () => AsyncIterable<T>, ses
  * as a call, so the gateway can refuse an upgrade the call opens
  * (docs/adr/0032) and still name the session in its records.
  */
-export function asModelCall<T>(open: () => AsyncIterable<T>, session?: string): AsyncIterable<T> {
-  return within((f) => current.run({ kind: 'masked', ...(session ? { session } : {}) }, f), open)
+export function asModelCall<T>(open: () => AsyncIterable<T>, session?: string, intercept: Intercept = 'dispatcher'): AsyncIterable<T> {
+  return within((f) => current.run({ kind: 'masked', intercept, ...(session ? { session } : {}) }, f), open)
 }
 
 /**
@@ -76,13 +82,13 @@ export function asModelCall<T>(open: () => AsyncIterable<T>, session?: string): 
  * carries the provider (so an excluded one goes unmasked) and the session (so
  * its records say where the call came from).
  */
-export function routeStream<T>(provider: unknown, excluded: readonly string[], next: () => AsyncIterable<T>, sessionId?: unknown): AsyncIterable<T> {
+export function routeStream<T>(provider: unknown, excluded: readonly string[], next: () => AsyncIterable<T>, sessionId?: unknown, intercept: Intercept = 'dispatcher'): AsyncIterable<T> {
   const session = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
   if (isExcluded(provider, excluded)) return bypassing(provider, next, session)
   // a call is marked even without a session: the gateway can then tell a model call's upgrade
   // (refused, docs/adr/0025) from one a plugin opens for itself (docs/adr/0032). Codex names no
   // session, and the short circuit this replaced left its WebSocket looking like no call at all.
-  return asModelCall(next, session)
+  return asModelCall(next, session, intercept)
 }
 
 function within<T>(run: <R>(f: () => R) => R, open: () => AsyncIterable<T>): AsyncIterable<T> {
@@ -165,5 +171,9 @@ export interface SkipSources {
  * or session is never one of them.
  */
 export function makeSkip(sources: SkipSources): () => boolean {
-  return () => sources.owner() !== 'dispatcher' || bypassedProvider() !== undefined || sources.sessionOff(currentSession())
+  return () => {
+    const owner = sources.owner()
+    if (owner === 'off' || bypassedProvider() !== undefined || sources.sessionOff(currentSession())) return true
+    return (maskingIntercept() ?? owner) !== 'dispatcher'
+  }
 }

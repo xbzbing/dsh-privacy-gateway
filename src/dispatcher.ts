@@ -13,7 +13,7 @@ import { MAX_MODEL_BODY_BYTES, MAX_REPLY_BYTES } from './transport/limits.ts'
 import { RestoringHandler } from './transport/reply.ts'
 import { BodyTooLarge, BufferedRequest } from './transport/request.ts'
 import { connectTarget, isTunnel, requestInfo, targetHost } from './transport/target.ts'
-import { editHeaders, failRequest, headerValue } from './transport/wire.ts'
+import { editHeaders, failRequest, headerValue, replayHeaders } from './transport/wire.ts'
 
 // what the tests mount and read from here; the helpers themselves live where both
 // halves can reach them, and the rest of the old pass-through is gone (nothing
@@ -374,6 +374,8 @@ export class MaskingDispatcher extends Dispatcher {
   }
 
   override dispatch(opts: Options, handler: Handler): boolean {
+    const headers = replayHeaders(opts.headers)
+    if (headers !== opts.headers) opts = { ...opts, headers }
     const hop = (opts as Options & { [kHop]?: Dispatcher })[kHop]
     if (hop !== undefined) {
       // back through a layer that sits on top of the gateway (one composed

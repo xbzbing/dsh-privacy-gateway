@@ -55,3 +55,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pkg"
           tar -xzf "$RUNNER_TEMP"/dsh-privacy-gateway-*.tgz -C "$RUNNER_TEMP/pkg"
           node scripts/assert-pack.mjs "$RUNNER_TEMP/pkg/package"
+
+      - name: Install DSH host
+        run: npm install --global @deepseek-ai/dsh@0.4.0-alpha.1
+
+      - name: Host integration tests
+        run: |
+          set -euo pipefail
+          export DSH_INSTALL_DIR="$(dirname "$(dirname "$(readlink -f "$(command -v dsh)")")")"
+          export DSH_NODE_EXECUTABLE="$(command -v node)"
+          pnpm test:host

@@ -1,9 +1,10 @@
 import { viewsEnabled, type ResolvedConfig } from './config.ts'
-import { valuesOf, whatOf, RecordStore, type DetectionActivity, type LoadedRecord, type MaskRecord } from './records.ts'
+import { valuesOf, whatOf, RecordStore, type DetectionActivity, type LoadedRecord, type MaskRecord, type Stats, type Totals } from './records.ts'
 import { ValueTable } from './redact/known.ts'
 import { prepareFileWrite } from './redact/file-write.ts'
 import type { PreparedWrite } from './tool-restore.ts'
 import { Masker, PrivateArrayTypeError, type Hit, type MaskResult, type Place } from './redact/mask.ts'
+import { CRYPTO_BUDGET, type CryptoBudget } from './redact/crypto.ts'
 import { maskEgressJSON } from './redact/egress.ts'
 import { AuditProjection, oneShotProjection, warnedView } from './redact/audit.ts'
 import { newTally, Restorer, type StreamRestorer, type Tally, type ToolGuard } from './redact/restore.ts'
@@ -41,7 +42,7 @@ export interface Exchange {
   /** Restores a whole JSON (or text) reply body. */
   restoreBody(text: string): string
   /** A restorer for one `text/event-stream` reply. */
-  streamRestorer(): StreamRestorer
+  streamRestorer(maxPendingBytes?: number): StreamRestorer
   /** The reply ended, or failed: the request's record is kept. Once only. `partial` says the reply was cut off. */
   finish(partial?: boolean): void
 }
@@ -367,20 +368,20 @@ export class PrivacyEngine implements RedactionEngine {
   }
 
   /** Masks one free-text string of a structured llm/stream request. */
-  maskStructuredText(text: string, meta: StructuredMaskMeta = {}): StructuredMaskResult | null {
+  maskStructuredText(text: string, meta: StructuredMaskMeta = {}, budget?: CryptoBudget): StructuredMaskResult | null {
     if (!this.active || (meta.tool === true && this.#protectTools)) return null
     const keep = this.#protectEnvBlock && meta.env === true ? envBlockRanges(text) : []
     const trueforms: Array<[string, string]> = []
-    const r = this.#masker.maskText(text, false, keep, meta.at, trueforms)
+    const r = this.#masker.maskText(text, false, keep, meta.at, trueforms, budget)
     this.#rememberAudit(trueforms)
     return this.#structuredResult(r)
   }
 
   /** Masks a tool call's arguments as JSON text of its own, preserving its escapes. */
-  maskStructuredJSON(text: string, meta: StructuredMaskMeta = {}): StructuredMaskResult | null {
+  maskStructuredJSON(text: string, meta: StructuredMaskMeta = {}, budget?: CryptoBudget): StructuredMaskResult | null {
     if (!this.active) return null
     const trueforms: Array<[string, string]> = []
-    const r = this.#masker.maskText(text, true, [], meta.at, trueforms)
+    const r = this.#masker.maskText(text, true, [], meta.at, trueforms, budget)
     this.#rememberAudit(trueforms)
     return this.#structuredResult(r)
   }
@@ -537,8 +538,8 @@ export class PrivacyEngine implements RedactionEngine {
       ...(tally.exfilBlocked > 0 ? { exfilBlocked: tally.exfilBlocked } : {}),
       detection: {
         settings: { restoreLog, toolGuard: guard },
-        unknown: this.#activity(restoreLog, tally, partial, 'unknown'),
-        exfil: this.#activity(restoreLog, tally, partial, 'exfil'),
+        unknown: this.#activity(restoreLog, guard, tally, partial, 'unknown'),
+        exfil: this.#activity(restoreLog, guard, tally, partial, 'exfil'),
       },
       ...(tally.unknown.length > 0
         ? { unknown: tally.unknown.map((u, i) => ({ id: `unknown-${i + 1}`, kind: u.kind, n: u.n, ...(u.tool ? { tool: true as const } : {}) })) }
@@ -550,6 +551,38 @@ export class PrivacyEngine implements RedactionEngine {
   /** Safe display and query text for internal audit consumers; a projection failure omits the text. */
   auditText(text: string): string | undefined {
     return this.#audit.project(text)
+  }
+
+  /** Counts grouped by a persisted label are projected as the rest of a record is (docs/adr/0008). */
+  projectStats(stats: Stats): Stats {
+    return {
+      failStreak: stats.failStreak,
+      today: this.#projectTotals(stats.today),
+      week: this.#projectTotals(stats.week),
+      month: this.#projectTotals(stats.month),
+    }
+  }
+
+  #projectTotals(totals: Totals): Totals {
+    const { kinds, finders, hosts, models, ...numbers } = totals
+    return {
+      ...numbers,
+      kinds: this.#projectCounts(kinds),
+      finders: this.#projectCounts(finders),
+      hosts: this.#projectCounts(hosts),
+      models: this.#projectCounts(models),
+    }
+  }
+
+  #projectCounts(counts: Record<string, number>): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const [name, count] of Object.entries(counts)) {
+      const key = this.#audit.project(name)
+      if (key === undefined || key === '') continue
+      const value = (Object.hasOwn(out, key) ? out[key] ?? 0 : 0) + count
+      Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true })
+    }
+    return out
   }
 
   #rememberAudit(forms: ReadonlyArray<readonly [string, string]>): void {
@@ -572,11 +605,11 @@ export class PrivacyEngine implements RedactionEngine {
    * proof: an empty table, a reply that never came or a guard turned off all
    * leave it skipped, and a cut-off reply leaves it partial.
    */
-  #activity(restoreLog: boolean, tally: Tally, partial: boolean, path: 'unknown' | 'exfil'): DetectionActivity {
+  #activity(restoreLog: boolean, guard: ToolGuard, tally: Tally, partial: boolean, path: 'unknown' | 'exfil'): DetectionActivity {
     if (!restoreLog) return { state: 'skipped', reasons: ['restore-disabled'] }
     // the guard only decides the exfiltration path; an unknown marker is read
     // for either way the reply goes
-    if (path === 'exfil' && this.#guard === 'off') return { state: 'skipped', reasons: ['guard-off'] }
+    if (path === 'exfil' && guard === 'off') return { state: 'skipped', reasons: ['guard-off'] }
     if (this.#table.size === 0) return { state: 'skipped', reasons: ['no-value-table'] }
     if (!tally.sawReply) return { state: 'skipped', reasons: ['no-reply'] }
     return partial ? { state: 'partial', reasons: ['incomplete-reply'] } : { state: 'executed' }
@@ -597,6 +630,12 @@ export class PrivacyEngine implements RedactionEngine {
     if (cached !== undefined && cached.version === version) return cached.view
     const project = (text: string): string | undefined => this.#audit.project(text)
     const text = (value: string | undefined): string | undefined => (value === undefined ? undefined : project(value))
+    const place = (at: Place): Place => {
+      const path = text(at.path) ?? ''
+      const role = text(at.role)
+      const type = text(at.type)
+      return { path, ...(role !== undefined ? { role } : {}), ...(type !== undefined ? { type } : {}) }
+    }
     const out: MaskRecord = {
       key: row.key ?? 0,
       time: row.time,
@@ -610,7 +649,8 @@ export class PrivacyEngine implements RedactionEngine {
         ...(v.tail !== undefined ? { tail: text(v.tail) } : {}),
         ...(v.before !== undefined ? { before: text(v.before) } : {}),
         ...(v.after !== undefined ? { after: text(v.after) } : {}),
-        ...(v.at ? { at: { path: text(v.at.path) ?? '', ...(v.at.role !== undefined ? { role: text(v.at.role) } : {}), ...(v.at.type !== undefined ? { type: text(v.at.type) } : {}) } } : {}),
+        ...(v.at ? { at: place(v.at) } : {}),
+        ...(v.elsewhere ? { elsewhere: v.elsewhere.map(place) } : {}),
       })),
       restored: row.restored,
       unmapped: row.unmapped,
@@ -633,6 +673,7 @@ export class PrivacyEngine implements RedactionEngine {
       out.step = row.step
     }
     if (row.detection) out.detection = row.detection
+    if (row.layer === 'dispatcher' || row.layer === 'stream') out.layer = row.layer
     // An unknown note's kind is one of ours or the fixed word; never the model's.
     if (row.unknown) out.unknown = row.unknown.map((u) => ({ ...u, kind: knownKind(u.kind) }))
     this.#projected.set(row, { version, view: out })
@@ -707,7 +748,7 @@ export class PrivacyEngine implements RedactionEngine {
       // off, the placeholders in the reply are left alone: they reach the agent and the session log as they are (docs/adr/0003)
       restoring: () => restoreLog && this.#table.size > 0,
       restoreBody: (text) => restorer.restoreJSON(text, tally),
-      streamRestorer: () => restorer.stream(tally),
+      streamRestorer: (maxPendingBytes?: number) => restorer.stream(tally, maxPendingBytes),
       finish: (partial = false) => {
         if (done) return
         done = true
@@ -742,7 +783,7 @@ export class PrivacyEngine implements RedactionEngine {
     const shared = (text: string): string | undefined => this.#egressAudit.project(text)
     let r: MaskResult | null
     try {
-      r = maskEgressJSON(masker, body, info.host)
+      r = maskEgressJSON(masker, body, info.host, { left: CRYPTO_BUDGET })
     } catch (err) {
       this.records.add({
         time,

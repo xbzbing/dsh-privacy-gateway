@@ -114,6 +114,14 @@ export interface StreamRestorer {
   end(): string
 }
 
+/** A streaming reply held more pending text than its configured reply budget (docs/adr/0044). */
+export class RestoreBufferExceeded extends Error {
+  constructor() {
+    super('the reply holds more pending text than the reply budget allows')
+    this.name = 'RestoreBufferExceeded'
+  }
+}
+
 /** An event held for its texts' tails: each tail by its path, the event as it is, and without the tails. */
 interface Held {
   ctx: string
@@ -447,7 +455,7 @@ export class Restorer {
    * moves over to it. Nothing is added or dropped. Comment lines go on as
    * they come, so a keep-alive is never held.
    */
-  stream(tally?: Tally): StreamRestorer {
+  stream(tally?: Tally, maxPendingBytes = Infinity): StreamRestorer {
     const decoder = new TextDecoder('utf-8')
     let buf = ''
     let pending: Held | undefined
@@ -529,12 +537,13 @@ export class Restorer {
       }, (path, _shown, name, segments) => this.#restoreKey(path, name, segments, type, undefined, leave)) ?? restored
       const cut = e.render(cutData)
       if (cut === undefined) return out + full
+      if (Buffer.byteLength(full, 'utf8') + Buffer.byteLength(cut, 'utf8') > maxPendingBytes) throw new RestoreBufferExceeded()
       pending = { ctx, tails, full, cut }
       return out
     }
     // the tool arguments of the events in a row that have some: judged as one when the row ends (toolGuard)
     const guard = this.#guard
-    let run: { args: ToolText; held: string[]; identities: Map<string, string> } | undefined
+    let run: { args: ToolText; held: string[]; identities: Map<string, string>; bytes: number } | undefined
     const closeRun = (): string => {
       if (!run) return ''
       const r = run
@@ -546,9 +555,15 @@ export class Restorer {
     }
     const route = (ev: string): string => {
       if (guard === 'off' || this.#table.size === 0) return closeRun() + event(ev)
-      run ??= { args: { values: new Map(), keys: [], eligibleKeys: [] }, held: [], identities: new Map() }
+      run ??= { args: { values: new Map(), keys: [], eligibleKeys: [] }, held: [], identities: new Map(), bytes: 0 }
       const t = eventToolText(ev, run.identities)
       if (t === undefined) return closeRun() + event(ev)
+      let added = 0
+      for (const field of t.values.values()) added += Buffer.byteLength(field.raw, 'utf8') + Buffer.byteLength(field.eligible, 'utf8')
+      for (const key of t.keys) added += Buffer.byteLength(key, 'utf8')
+      for (const key of t.eligibleKeys) added += Buffer.byteLength(key, 'utf8')
+      run.bytes += added
+      if (run.bytes > maxPendingBytes) throw new RestoreBufferExceeded()
       for (const [location, field] of t.values) {
         const prior = run.args.values.get(location)
         run.args.values.set(location, { raw: (prior?.raw ?? '') + field.raw, eligible: (prior?.eligible ?? '') + field.eligible })
@@ -557,6 +572,8 @@ export class Restorer {
       run.args.eligibleKeys.push(...t.eligibleKeys)
       // block holds the row until it ends, so nothing in it goes out restored before it is judged
       if (guard === 'block') {
+        run.bytes += Buffer.byteLength(ev, 'utf8')
+        if (run.bytes > maxPendingBytes) throw new RestoreBufferExceeded()
         run.held.push(ev)
         return ''
       }
@@ -589,10 +606,14 @@ export class Restorer {
     return {
       push(chunk) {
         buf += decoder.decode(chunk, { stream: true })
-        return drain()
+        if (Buffer.byteLength(buf, 'utf8') > maxPendingBytes) throw new RestoreBufferExceeded()
+        const out = drain()
+        if (Buffer.byteLength(buf, 'utf8') > maxPendingBytes) throw new RestoreBufferExceeded()
+        return out
       },
       end: () => {
         buf += decoder.decode()
+        if (Buffer.byteLength(buf, 'utf8') > maxPendingBytes) throw new RestoreBufferExceeded()
         let out = drain()
         out += closeRun()
         out += release()

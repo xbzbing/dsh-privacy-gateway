@@ -58,6 +58,8 @@ export function filePipeline(ctx: ToolsContext, installAnchor?: string): Pipelin
 export interface PreparedWrite {
   args: Record<string, unknown>
   project(text: string): string
+  /** Every mapping this prepared content used must still be authorized at write time. */
+  authorize(): boolean
 }
 
 interface Options {
@@ -136,7 +138,7 @@ export function makeToolListeners(options: Options): { execute: ToolListener; po
     const aborted = safeFailure('ABORTED')
     return { kind: 'block', feedback: aborted.content, info: aborted.error?.info, additionalContexts: decision.additionalContexts }
   }
-  interface Pending { expected?: Execution; entered: boolean; authorization: object }
+  interface Pending { expected?: Execution; entered: boolean; authorization: object; write: PreparedWrite }
   const pending = new AsyncLocalStorage<Pending>()
   const execute: ToolListener = async (exec, next) => {
     const { agent, callId, signal, toolStep } = exec
@@ -144,7 +146,7 @@ export function makeToolListeners(options: Options): { execute: ToolListener; po
     if (name !== 'write' && name !== 'edit' && name !== 'apply_patch') return next()
     const inner = pending.getStore()
     if (inner) {
-      if (inner.entered || inner.expected !== exec || !agent || inner.authorization !== options.authorization(agent.id)) {
+      if (inner.entered || inner.expected !== exec || !agent || inner.authorization !== options.authorization(agent.id) || !inner.write.authorize()) {
         return failure('Privacy gateway refused a changed file tool or execution policy.')
       }
       inner.entered = true
@@ -167,7 +169,7 @@ export function makeToolListeners(options: Options): { execute: ToolListener; po
     // authorize arguments prepared under the old one.
     const authorization = options.authorization(agent.id)
     if (!authorization) return failure('Privacy gateway could not confirm the file operation step.')
-    const state: Pending = { entered: false, authorization }
+    const state: Pending = { entered: false, authorization, write }
     return pending.run(state, async () => {
       try {
         const pipeline = options.pipeline()
@@ -180,6 +182,7 @@ export function makeToolListeners(options: Options): { execute: ToolListener; po
           return failure('Privacy gateway refused a changed file tool or execution target.')
         }
         state.expected = target
+        if (!write.authorize()) return safeFailure()
         const { result } = await pipeline.dispatch(target)
         if (result.isError) return safeFailure(result.error?.info?.code)
         if (!state.entered) return safeFailure()
