@@ -81,7 +81,8 @@ test('a very large event arriving in many chunks is read once, not from the star
   const ev = `data: {"t":"${body}"}\n\n`
   const t = performance.now()
   let out = ''
-  for (let i = 0; i < ev.length; i += 1024) out += s.push(enc.encode(ev.slice(i, i + 1024)))
+  // Small chunks expose a repeated whole-buffer scan or flattening as O(n²).
+  for (let i = 0; i < ev.length; i += 64) out += s.push(enc.encode(ev.slice(i, i + 64)))
   out += s.end()
   const took = performance.now() - t
   assert.ok(out.includes(body))

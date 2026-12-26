@@ -190,6 +190,7 @@ function Card(props: CardProps): ReactNode {
       range,
       recent: o.recent,
       recordOn: o.record !== false,
+      timeZone: o.timeZone,
       reloadKey,
       viewable,
       empty: props.sessionId

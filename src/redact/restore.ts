@@ -114,6 +114,14 @@ export interface StreamRestorer {
   end(): string
 }
 
+/** A streaming reply held more pending text than its configured reply budget (docs/adr/0044). */
+export class RestoreBufferExceeded extends Error {
+  constructor() {
+    super('the reply holds more pending text than the reply budget allows')
+    this.name = 'RestoreBufferExceeded'
+  }
+}
+
 /** An event held for its texts' tails: each tail by its path, the event as it is, and without the tails. */
 interface Held {
   ctx: string
@@ -122,21 +130,10 @@ interface Held {
   cut: string
 }
 
-/** How long the whole comment lines (": keep-alive") and blank lines at the start of b are: none of them is part of an event. */
-function commentLines(b: string): number {
-  let n = 0
-  while (n < b.length && (b[n] === ':' || b[n] === '\n' || b[n] === '\r')) {
-    const i = b.indexOf('\n', n)
-    if (i < 0 || (b[n] === '\r' && i !== n + 1)) break
-    n = i + 1
-  }
-  return n
-}
-
-/** Where the first complete event in b ends, and the length of the blank line that ends it; from `at` on. */
-function eventEnd(b: string, at = 0): [number, number] {
-  const i = b.indexOf('\n\n', at)
-  const j = b.indexOf('\r\n\r\n', at)
+/** Where the first complete event in b ends, and the length of the blank line that ends it. */
+function eventEnd(b: string): [number, number] {
+  const i = b.indexOf('\n\n')
+  const j = b.indexOf('\r\n\r\n')
   if (i < 0 && j < 0) return [-1, 0]
   if (j >= 0 && (i < 0 || j < i)) return [j, 4]
   return [i, 2]
@@ -447,9 +444,8 @@ export class Restorer {
    * moves over to it. Nothing is added or dropped. Comment lines go on as
    * they come, so a keep-alive is never held.
    */
-  stream(tally?: Tally): StreamRestorer {
+  stream(tally?: Tally, maxPendingBytes = Infinity): StreamRestorer {
     const decoder = new TextDecoder('utf-8')
-    let buf = ''
     let pending: Held | undefined
     const tailIdentities = new Map<string, string>()
     let tailContext = ''
@@ -529,12 +525,13 @@ export class Restorer {
       }, (path, _shown, name, segments) => this.#restoreKey(path, name, segments, type, undefined, leave)) ?? restored
       const cut = e.render(cutData)
       if (cut === undefined) return out + full
+      if (Buffer.byteLength(full, 'utf8') + Buffer.byteLength(cut, 'utf8') > maxPendingBytes) throw new RestoreBufferExceeded()
       pending = { ctx, tails, full, cut }
       return out
     }
     // the tool arguments of the events in a row that have some: judged as one when the row ends (toolGuard)
     const guard = this.#guard
-    let run: { args: ToolText; held: string[]; identities: Map<string, string> } | undefined
+    let run: { args: ToolText; held: string[]; identities: Map<string, string>; bytes: number } | undefined
     const closeRun = (): string => {
       if (!run) return ''
       const r = run
@@ -546,9 +543,15 @@ export class Restorer {
     }
     const route = (ev: string): string => {
       if (guard === 'off' || this.#table.size === 0) return closeRun() + event(ev)
-      run ??= { args: { values: new Map(), keys: [], eligibleKeys: [] }, held: [], identities: new Map() }
+      run ??= { args: { values: new Map(), keys: [], eligibleKeys: [] }, held: [], identities: new Map(), bytes: 0 }
       const t = eventToolText(ev, run.identities)
       if (t === undefined) return closeRun() + event(ev)
+      let added = 0
+      for (const field of t.values.values()) added += Buffer.byteLength(field.raw, 'utf8') + Buffer.byteLength(field.eligible, 'utf8')
+      for (const key of t.keys) added += Buffer.byteLength(key, 'utf8')
+      for (const key of t.eligibleKeys) added += Buffer.byteLength(key, 'utf8')
+      run.bytes += added
+      if (run.bytes > maxPendingBytes) throw new RestoreBufferExceeded()
       for (const [location, field] of t.values) {
         const prior = run.args.values.get(location)
         run.args.values.set(location, { raw: (prior?.raw ?? '') + field.raw, eligible: (prior?.eligible ?? '') + field.eligible })
@@ -557,47 +560,124 @@ export class Restorer {
       run.args.eligibleKeys.push(...t.eligibleKeys)
       // block holds the row until it ends, so nothing in it goes out restored before it is judged
       if (guard === 'block') {
+        run.bytes += Buffer.byteLength(ev, 'utf8')
+        if (run.bytes > maxPendingBytes) throw new RestoreBufferExceeded()
         run.held.push(ev)
         return ''
       }
       return event(ev)
     }
-    /** How far into `buf` a blank line was last looked for: a long event in many chunks is searched once. */
-    let scanned = 0
-    const drain = (): string => {
+    /**
+     * Decoded text is consumed piece by piece instead of rescanning one growing
+     * string: a long pending event is held as the pieces it arrived in and
+     * joined once when it ends (or the reply ends). Scanning keeps at most the
+     * last three characters of an event across chunks, the most a separator
+     * can span. `pendingBytes` counts the UTF-8 bytes still held.
+     */
+    let mode: 'lead' | 'comment' | 'cr' | 'event' = 'lead'
+    let held: string[] = []
+    let pendingBytes = 0
+    let eventTail = ''
+    const feed = (piece: string): string => {
       let out = ''
-      for (;;) {
-        const c = commentLines(buf)
-        if (c > 0) {
-          out += buf.slice(0, c)
-          buf = buf.slice(c)
-          scanned = 0
+      let at = 0
+      while (at < piece.length) {
+        if (mode === 'lead') {
+          const ch = piece[at]
+          if (ch === ':') {
+            mode = 'comment'
+            continue
+          }
+          if (ch === '\n') {
+            out += '\n'
+            pendingBytes -= 1
+            at++
+            continue
+          }
+          if (ch === '\r') {
+            mode = 'cr'
+            held.push('\r')
+            at++
+            continue
+          }
+          mode = 'event'
+          eventTail = ''
           continue
         }
-        const [i, n] = eventEnd(buf, scanned)
-        if (i < 0) {
-          // a blank line may split a chunk: the last three characters are looked at again
-          scanned = Math.max(0, buf.length - 3)
-          return out
+        if (mode === 'comment') {
+          const end = piece.indexOf('\n', at)
+          if (end < 0) {
+            held.push(piece.slice(at))
+            break
+          }
+          held.push(piece.slice(at, end + 1))
+          const line = held.join('')
+          held = []
+          pendingBytes -= Buffer.byteLength(line, 'utf8')
+          out += line
+          mode = 'lead'
+          at = end + 1
+          continue
         }
-        const ev = buf.slice(0, i + n)
-        buf = buf.slice(i + n)
-        scanned = 0
+        if (mode === 'cr') {
+          if (piece[at] === '\n') {
+            held.push('\n')
+            const line = held.join('')
+            held = []
+            pendingBytes -= Buffer.byteLength(line, 'utf8')
+            out += line
+            mode = 'lead'
+            at++
+            continue
+          }
+          // Not a blank CRLF line: the held CR starts the event.
+          mode = 'event'
+          eventTail = held.join('')
+          continue
+        }
+        const rest = piece.slice(at)
+        const combined = eventTail + rest
+        const [i, n] = eventEnd(combined)
+        if (i < 0) {
+          held.push(rest)
+          eventTail = combined.length <= 3 ? combined : combined.slice(-3)
+          break
+        }
+        // A complete separator cannot fit in eventTail alone, so it ends in rest.
+        const endInRest = i + n - eventTail.length
+        held.push(rest.slice(0, endInRest))
+        const ev = held.join('')
+        held = []
+        pendingBytes -= Buffer.byteLength(ev, 'utf8')
+        eventTail = ''
+        mode = 'lead'
+        at += endInRest
         out += route(ev)
       }
+      return out
     }
     return {
       push(chunk) {
-        buf += decoder.decode(chunk, { stream: true })
-        return drain()
+        const piece = decoder.decode(chunk, { stream: true })
+        pendingBytes += Buffer.byteLength(piece, 'utf8')
+        if (pendingBytes > maxPendingBytes) throw new RestoreBufferExceeded()
+        const out = feed(piece)
+        if (pendingBytes > maxPendingBytes) throw new RestoreBufferExceeded()
+        return out
       },
       end: () => {
-        buf += decoder.decode()
-        let out = drain()
+        const piece = decoder.decode()
+        pendingBytes += Buffer.byteLength(piece, 'utf8')
+        if (pendingBytes > maxPendingBytes) throw new RestoreBufferExceeded()
+        let out = feed(piece)
         out += closeRun()
         out += release()
-        if (buf !== '') out += loose(buf, false)
-        buf = ''
+        const rest = held.join('')
+        if (rest !== '') out += loose(rest, false)
+        held = []
+        pendingBytes = 0
+        mode = 'lead'
+        eventTail = ''
         return out
       },
     }
