@@ -48,6 +48,7 @@ export function prepareFileWrite(table: ValueTable, session: string | undefined,
   if (!fields.length) return
   const args = { ...input } as Record<string, unknown>
   const restored = new Map<string, string>()
+  const used: Array<readonly [tag: string, value: string, entry: object]> = []
   let remaining = MAX_REPLY_BYTES
   for (const [key, text] of Object.entries(args)) {
     if (typeof text !== 'string') continue
@@ -74,7 +75,9 @@ export function prepareFileWrite(table: ValueTable, session: string | undefined,
     const changedLines: number[] = []
     for (const { start, end, tag } of spans.sort((a, b) => a.start - b.start)) {
       const value = table.toolValue(session, tag)
-      if (start < last || value === undefined) throw new Error('Unresolved file marker')
+      const entry = table.toolEntry(session, tag)
+      if (start < last || value === undefined || entry === undefined) throw new Error('Unresolved file marker')
+      used.push([tag, value, entry])
       if (name === 'apply_patch') {
         if (start > lineEnd) {
           lineEnd = checkPatchLine(text, start)
@@ -108,5 +111,10 @@ export function prepareFileWrite(table: ValueTable, session: string | undefined,
   }
   // Keep a per-call snapshot. Concurrent requests can evict entries before
   // the file tool returns its before/after texts for the session diff.
-  return { args, project: fileProjector(restored) }
+  const authorized = session as string
+  return {
+    args,
+    project: fileProjector(restored),
+    authorize: () => used.every(([tag, value, entry]) => table.toolEntry(authorized, tag) === entry && table.toolValue(authorized, tag) === value),
+  }
 }

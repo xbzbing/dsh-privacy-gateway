@@ -191,7 +191,8 @@ interface Build {
   offset: number
   /** The byte the unread tail starts at, and the tail itself. */
   base: number
-  rest: string
+  /** The unfinished raw line carried to the next read without decoding partial UTF-8. */
+  pending: Buffer
   /** A dropped build must not resume work after an outstanding filesystem operation. */
   cancelled: boolean
   /** One scan owns the offsets; simultaneous resumes share its result. */
@@ -309,25 +310,26 @@ async function* lines(file: string, from: number, active: () => boolean): AsyncG
   try {
     if (!active()) return
     const buffer = Buffer.allocUnsafe(READ_CHUNK)
-    let offset = from
-    let start = from
-    let rest = ''
+    let position = from
+    let pending = Buffer.alloc(0)
     for (;;) {
       if (!active()) return
-      const { bytesRead } = await handle.read(buffer, 0, READ_CHUNK, offset)
+      const { bytesRead } = await handle.read(buffer, 0, READ_CHUNK, position)
       if (!active()) return
       if (bytesRead === 0) break
-      offset += bytesRead
-      rest += buffer.toString('utf8', 0, bytesRead)
-      let cut = rest.indexOf('\n')
-      while (cut >= 0) {
-        yield { offset: start, line: rest.slice(0, cut) }
-        start += cut + 1
-        rest = rest.slice(cut + 1)
-        cut = rest.indexOf('\n')
+      position += bytesRead
+      const data = Buffer.concat([pending, buffer.subarray(0, bytesRead)])
+      const dataStart = position - data.length
+      let cursor = 0
+      for (;;) {
+        const cut = data.indexOf(0x0a, cursor)
+        if (cut < 0) break
+        yield { offset: dataStart + cursor, line: data.toString('utf8', cursor, cut) }
+        cursor = cut + 1
       }
+      pending = Buffer.from(data.subarray(cursor))
     }
-    if (rest !== '') yield { offset: start, line: rest }
+    if (pending.length > 0) yield { offset: position - pending.length, line: pending.toString('utf8') }
   } finally {
     await handle.close()
   }
@@ -352,6 +354,7 @@ export class QueryEngine {
   #snapSeq = 0
   #disposed = false
   #disposing?: Promise<void>
+  #epoch = 0
   readonly #pending = new Set<Promise<unknown>>()
 
   constructor(options: QueryOptions) {
@@ -407,6 +410,14 @@ export class QueryEngine {
     return this.#disposing
   }
 
+  /** History was cleared: revoke builds and snapshots, and wait for their file work to unwind. */
+  reset(): Promise<void> {
+    this.#epoch++
+    for (const id of [...this.#builds.keys()]) this.#drop(id)
+    this.#snapshots.clear()
+    return Promise.allSettled([...this.#pending]).then(() => {})
+  }
+
   /** Tracks work while it waits for the store or filesystem, so disposal can drain it. */
   #track<T>(work: () => Promise<T>): Promise<T> {
     const pending = work()
@@ -446,6 +457,7 @@ export class QueryEngine {
   }
 
   async #start(req: QueryStart): Promise<QueryReply> {
+    const epoch = this.#epoch
     const limit = req.limit ?? DEFAULT_LIMIT
     if (!isDay(req.from) || !isDay(req.to) || req.from > req.to || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
       return { status: 'error', code: 'INVALID_QUERY', message: 'a day range and a limit of 1 to 200 are needed' }
@@ -459,10 +471,10 @@ export class QueryEngine {
     // the store's own read of the day files comes first: a row it kept in
     // memory is counted there, and the query must not count it again
     if (this.#o.store.loaded) await this.#o.store.loaded
-    if (this.#disposed) return this.#expired()
+    if (this.#disposed || this.#epoch !== epoch) return this.#expired()
     this.#trim()
     const files = (await this.#o.store.dayFiles()).filter((d) => d >= req.from && d < req.to)
-    if (this.#disposed) return this.#expired()
+    if (this.#disposed || this.#epoch !== epoch) return this.#expired()
     const id = `q${this.#tag}-${++this.#seq}`
     const build: Build = {
       id,
@@ -471,7 +483,7 @@ export class QueryEngine {
       index: 0,
       offset: 0,
       base: 0,
-      rest: '',
+      pending: Buffer.alloc(0),
       seen: new Set(),
       rows: [],
       done: files.length === 0,
@@ -548,22 +560,28 @@ export class QueryEngine {
             return this.#state(build)
           }
         }
-        let cut = build.rest.indexOf('\n')
-        let lines = 0
-        while (cut >= 0) {
-          const line = build.rest.slice(0, cut)
-          build.rest = build.rest.slice(cut + 1)
-          const at = build.base
-          build.base += Buffer.byteLength(line) + 1
-          this.#take(build, day, line, at)
-          if (build.stopped !== undefined) return this.#state(build)
-          // A zero-budget slice still advances; budgets are checked every MIN_LINES
-          // lines so the clock does not dominate scans of large files.
-          if (++lines >= MIN_LINES && this.#o.now().getTime() >= until) {
-            build.paused = true
-            return this.#state(build)
+        // Complete lines already read last slice are processed only after the
+        // reopened file passed its identity and length checks.
+        if (build.pending.length > 0) {
+          const data = build.pending
+          let cursor = 0
+          let lines = 0
+          for (;;) {
+            const cut = data.indexOf(0x0a, cursor)
+            if (cut < 0) break
+            const at = build.base
+            const line = data.toString('utf8', cursor, cut)
+            build.base += cut - cursor + 1
+            cursor = cut + 1
+            this.#take(build, day, line, at)
+            if (build.stopped !== undefined) return this.#state(build)
+            if (++lines >= MIN_LINES && this.#o.now().getTime() >= until) {
+              build.pending = Buffer.from(data.subarray(cursor))
+              build.paused = true
+              return this.#state(build)
+            }
           }
-          cut = build.rest.indexOf('\n')
+          build.pending = Buffer.from(data.subarray(cursor))
         }
         const buffer = Buffer.allocUnsafe(READ_CHUNK)
         let bytesRead: number
@@ -579,7 +597,7 @@ export class QueryEngine {
           await handle.close()
           handle = undefined
           if (!this.#owns(build)) return this.#expired()
-          build.rest = ''
+          build.pending = Buffer.alloc(0)
           build.index++
           build.offset = 0
           build.base = 0
@@ -587,7 +605,7 @@ export class QueryEngine {
           continue
         }
         build.offset += bytesRead
-        build.rest += buffer.toString('utf8', 0, bytesRead)
+        build.pending = Buffer.concat([build.pending, buffer.subarray(0, bytesRead)])
         if (this.#o.now().getTime() >= until) {
           build.paused = true
           return this.#state(build)
@@ -801,15 +819,17 @@ export class QueryEngine {
    * its own build (`nextRef`), so no other query's snapshot can answer for it.
    */
   detail(ref: string): Promise<{ row: LoadedRecord; key?: number } | { code: QueryErrorCode; message: string }> {
+    const epoch = this.#epoch
     return this.#track(async () => {
-      const found = await this.#detail(ref)
+      const found = await this.#detail(ref, epoch)
       // Iterator cleanup is awaited before this last admission check.
-      return this.#disposed ? { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' } : found
+      return this.#disposed || this.#epoch !== epoch ? { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' } : found
     })
   }
 
-  async #detail(ref: string): Promise<{ row: LoadedRecord; key?: number } | { code: QueryErrorCode; message: string }> {
-    if (this.#disposed) return { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' }
+  async #detail(ref: string, epoch: number): Promise<{ row: LoadedRecord; key?: number } | { code: QueryErrorCode; message: string }> {
+    const active = (): boolean => !this.#disposed && this.#epoch === epoch
+    if (!active()) return { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' }
     for (const snap of this.#snapshots.values()) {
       const place = snap.places.get(ref)
       if (!place) continue
@@ -818,15 +838,15 @@ export class QueryEngine {
       const path = this.#o.store.dayPath(place.day)
       if (path === undefined) return { code: 'RECORD_UNAVAILABLE', message: 'this record is no longer on disk' }
       try {
-        for await (const line of lines(path, place.offset, () => !this.#disposed)) {
-          if (this.#disposed) return { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' }
+        for await (const line of lines(path, place.offset, active)) {
+          if (!active()) return { code: 'RECORD_UNAVAILABLE', message: 'this query is no longer held' }
           if (line.offset !== place.offset) return { code: 'RECORD_UNAVAILABLE', message: 'this record has moved' }
           if (printOf(line.line) !== place.print) return { code: 'SNAPSHOT_INVALIDATED', message: 'this record has changed' }
           const row = decodeRecord(line.line)
           if (!row) return { code: 'RECORD_UNAVAILABLE', message: 'this record cannot be read' }
           return { row, ...(row.key !== undefined ? { key: row.key } : {}) }
         }
-        return { code: 'RECORD_UNAVAILABLE', message: this.#disposed ? 'this query is no longer held' : 'this record is no longer on disk' }
+        return { code: 'RECORD_UNAVAILABLE', message: active() ? 'this record is no longer on disk' : 'this query is no longer held' }
       } catch {
         return { code: 'READ_FAILED', message: 'this record could not be read' }
       }

@@ -249,6 +249,37 @@ test('disposal waits for an outstanding read and does not publish its late resul
   })
 })
 
+test('reset waits for an in-flight read, revokes its result, and leaves the engine usable', async (t) => {
+  await fixture(t, async ({ engine, handles, hooks }) => {
+    const entered = gate()
+    const release = gate()
+    hooks.reading = async () => { entered.release(); await release.wait }
+    const q = engine()
+    const pending = q.run(START)
+    let resetting: Promise<void> | undefined
+    try {
+      await entered.wait
+      let settled = false
+      resetting = q.reset().then(() => { settled = true })
+      await setImmediate()
+      assert.equal(settled, false, 'reset waits for the in-flight slice and file cleanup')
+      release.release()
+      await resetting
+      const reply = await pending
+      assert.ok(reply.status === 'error' && reply.code === 'CURSOR_EXPIRED', JSON.stringify(reply))
+      closed(handles)
+      hooks.reading = undefined
+      const fresh = ready(await q.run(START))
+      assert.equal(fresh.page.matchedRequests, 6)
+      await q.dispose()
+    } finally {
+      release.release()
+      await pending
+      await resetting
+    }
+  })
+})
+
 for (const operation of ['opened', 'reading'] as const) {
   test(`cancel waits for a resumed slice's late ${operation} and prevents publication`, async (t) => {
     await fixture(t, async ({ engine, handles, hooks }) => {

@@ -8,6 +8,7 @@ import { placeOf, type Hit, type Place } from './redact/mask.ts'
 import { hasPlaceholder } from './redact/placeholder.ts'
 import { mergeTally, newTally, type Restorer, type Tally } from './redact/restore.ts'
 import { excludedAnnouncer, isExcluded } from './providers.ts'
+import { CRYPTO_BUDGET, type CryptoBudget } from './redact/crypto.ts'
 
 export interface WireRequest {
   provider?: unknown
@@ -86,8 +87,8 @@ export interface StreamOutcome {
 }
 
 export interface StreamEngine {
-  maskStructuredText(text: string, meta?: StructuredMaskMeta): StructuredMaskResult | null
-  maskStructuredJSON(text: string, meta?: StructuredMaskMeta): StructuredMaskResult | null
+  maskStructuredText(text: string, meta?: StructuredMaskMeta, budget?: CryptoBudget): StructuredMaskResult | null
+  maskStructuredJSON(text: string, meta?: StructuredMaskMeta, budget?: CryptoBudget): StructuredMaskResult | null
   recordStructuredRequest(fields: StructuredRecordFields): StructuredExchange
 }
 
@@ -129,6 +130,7 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
   let n = 0
   let warned = 0
   const hits: Hit[] = []
+  const budget: CryptoBudget = { left: CRYPTO_BUDGET }
 
   const accumulate = (r: StructuredMaskResult | null): string | undefined => {
     if (r === null) return undefined
@@ -138,8 +140,8 @@ export function maskStructuredRequest(engine: StreamEngine, options: WireRequest
     return r.text
   }
   const maskText = (raw: string, at: Place, env = false, tool = false): string | undefined =>
-    accumulate(engine.maskStructuredText(raw, { at, env, tool }))
-  const maskArgs = (raw: string, at: Place): string | undefined => accumulate(engine.maskStructuredJSON(raw, { at }))
+    accumulate(engine.maskStructuredText(raw, { at, env, tool }, budget))
+  const maskArgs = (raw: string, at: Place): string | undefined => accumulate(engine.maskStructuredJSON(raw, { at }, budget))
 
   let nextMessages: readonly WireMessage[] | undefined
   let nextSystem: string | readonly WireBlock[] | undefined

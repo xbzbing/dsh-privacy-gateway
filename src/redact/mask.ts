@@ -164,8 +164,8 @@ function canonicalKeypairValue(value: unknown, room: CryptoBudget): string | und
  * store could use: the model path refuses such a body, and so does egress
  * (docs/adr/0041, 0042). The budget is per call, as each body gets its own.
  */
-export function isVerifiedKeypair(raw: string, info: ArrayInfo): boolean {
-  return canonicalKeypair(raw, info, { left: CRYPTO_BUDGET }) !== undefined
+export function isVerifiedKeypair(raw: string, info: ArrayInfo, budget: CryptoBudget = { left: CRYPTO_BUDGET }): boolean {
+  return canonicalKeypair(raw, info, budget) !== undefined
 }
 
 /**
@@ -410,16 +410,16 @@ export class Masker {
    * remembered is the value unescaped, so the reply gets back what the agent
    * wrote. Nothing inside `keep` is touched.
    */
-  maskText(raw: string, escaped = false, keep: readonly Range[] = [], at?: Place, trueforms?: Array<[string, string]>): MaskResult {
+  maskText(raw: string, escaped = false, keep: readonly Range[] = [], at?: Place, trueforms?: Array<[string, string]>, budget?: CryptoBudget): MaskResult {
     // Audit values use an explicit request-owned sink, never the public text result.
-    const pass: Pass = { route: '', preview: false, hits: [], ...(trueforms ? { trueforms } : {}), ...(this.#options.context && at ? { at } : {}) }
+    const pass: Pass = { route: '', preview: false, hits: [], ...(budget ? { budget } : {}), ...(trueforms ? { trueforms } : {}), ...(this.#options.context && at ? { at } : {}) }
     const { text, n } = this.#mask(raw, escaped, keep, pass)
     return { text, n, hits: pass.hits }
   }
 
   /** maskText with nothing remembered: each value goes as the placeholder it would have (`/privacy test`). */
-  preview(raw: string): MaskResult {
-    const pass: Pass = { route: '', preview: true, hits: [] }
+  preview(raw: string, budget?: CryptoBudget): MaskResult {
+    const pass: Pass = { route: '', preview: true, hits: [], ...(budget ? { budget } : {}) }
     const { text, n } = this.#mask(raw, false, [], pass)
     return { text, n, hits: pass.hits }
   }
@@ -430,8 +430,8 @@ export class Masker {
    * was. A key that reads as no value comes back as it is, with no hits
    * (docs/adr/0029).
    */
-  maskKey(raw: string, route: string, trueforms?: Array<[string, string]>): MaskResult & { shown: string } {
-    const pass: Pass = { route, preview: false, hits: [], warned: [], shown: raw, ...(trueforms ? { trueforms } : {}) }
+  maskKey(raw: string, route: string, trueforms?: Array<[string, string]>, budget?: CryptoBudget): MaskResult & { shown: string } {
+    const pass: Pass = { route, preview: false, hits: [], warned: [], shown: raw, ...(budget ? { budget } : {}), ...(trueforms ? { trueforms } : {}) }
     if (this.#options.context) pass.at = { path: '' }
     const { text, n } = this.#mask(raw, false, [], pass)
     return { text, n, hits: pass.hits, shown: pass.shown ?? text, ...(pass.warned?.length ? { warned: pass.warned } : {}) }
@@ -525,7 +525,8 @@ export class Masker {
   #mask(raw: string, escaped: boolean, keep: readonly Range[], pass: Pass, knownOnly = false, canonicalArray = false): { text: string; n: number; edits: Edit[] } {
     const o = this.#options
     const none = { text: raw, n: 0, edits: [] }
-    if (raw.length < 3 || (!o.secrets && !o.personal && !(o.words && o.words.length > 0))) return none
+    const shortestWord = o.words?.reduce((min, word) => Math.min(min, word.trim().length), Infinity) ?? Infinity
+    if (raw.length < Math.min(3, shortestWord) || (!o.secrets && !o.personal && !(o.words && o.words.length > 0))) return none
     const view = escaped && raw.includes('\\') ? decodedView(raw) : undefined
     let found = this.#find(raw, view, escaped, pass, knownOnly)
     const arrays = o.secrets && !knownOnly && !canonicalArray ? this.#parsedArrays(raw, this.#room(pass)) : []
@@ -539,6 +540,17 @@ export class Masker {
       const array = byStart.get(f.start)
       return array?.end === f.end && this.#allow.has(array.canonical.toLowerCase())
     }
+    const fixed: Range[] = [...keep]
+    if (this.#table.shapes > 0) {
+      if (this.#options.egress) {
+        for (const sp of this.#table.shapeSpans(raw)) {
+          const kind = this.#table.shapeKind(sp.shape)
+          if (kind !== undefined) found.push({ start: sp.start, end: sp.end, kind, by: 'known' })
+        }
+      } else {
+        fixed.push(...this.#table.shapeSpans(raw))
+      }
+    }
     if (found.length === 0) return none
     // nothing inside a placeholder already there: masking again changes nothing.
     // A placeholder the model wrote back with a bracket dropped or in another
@@ -546,7 +558,6 @@ export class Masker {
     // so this is about keeping a value's mapping, not about a secret (ADR-0037).
     // The brackets may go as JSON escapes (`\u27e6`), so the decoded view is
     // read first and its places mapped back onto the text as it came.
-    const fixed: Range[] = [...keep]
     // A one-way body may hold a marker some other text wrote. One that names a
     // kind the gateway never writes cannot be trusted to be masking anything:
     // it is left unprotected, so a value sitting in its "kind" is found and
@@ -564,19 +575,9 @@ export class Masker {
       const stale = stalePlaceholders(raw).filter((s) => KNOWN_KIND_SET.has(s.kind))
       if (stale.length > 0) fixed.push(...stale.map((s) => ({ ...s, by: 'known' as const })))
     }
-    // Nor inside a made-up key already there: one that came back unrestored is
-    // not a key of its own. An egress body may not carry one either — the value
-    // table would put the real value back from it, and the model path's shape
-    // exemption is not one a store inherits — so there a made-up key is masked
-    // like the value it stands for (docs/adr/0042).
-    if (this.#table.shapes > 0) {
-      if (this.#options.egress) {
-        for (const sp of this.#table.shapeSpans(raw)) {
-          const kind = this.#table.shapeKind(sp.shape)
-          if (kind !== undefined) found.push({ start: sp.start, end: sp.end, kind, by: 'known' })
-        }
-      } else fixed.push(...this.#table.shapeSpans(raw))
-    }
+    // Shape spans were added above, before the empty-finder early return:
+    // a one-way store must not inherit a restorable made-up key just because
+    // no ordinary finder matched it in this field (docs/adr/0042).
     if (fixed.length > 0) found = found.filter((f) => !fixed.some((r) => overlaps(f, r)))
     // Keep exact raw forms bounded like PEM values; pathological formatting must not fill the value or audit tables.
     if (found.some((f) => byStart.get(f.start)?.end === f.end &&
@@ -725,7 +726,7 @@ export class Masker {
       if (!this.#options.maskKeys) return undefined
       if (protectTools && under([...segments, name], TOOL_ROOTS)) return undefined
       if (keepKey(segments, name, args, defs)) return undefined
-      const r = this.maskKey(name, route, pass.trueforms)
+      const r = this.maskKey(name, route, pass.trueforms, this.#room(pass))
       if (r.hits.length > 0) {
         const at: Place = { ...placeOf(doc, path, [...segments, name]), path: shown === '' ? r.shown : `${shown}.${r.shown}` }
         for (const h of r.hits) pass.hits.push({ ...h, at })

@@ -24,6 +24,18 @@ function headerEntries(headers: HeaderInput): Array<[string, unknown]> {
   return Object.entries(headers as Record<string, unknown>)
 }
 
+/**
+ * Materialize a one-shot iterable of header pairs once, so observation and the
+ * dispatcher read the same headers and undici still receives every field.
+ */
+export function replayHeaders(headers: HeaderInput): HeaderInput {
+  if (!headers || Array.isArray(headers) || typeof headers !== 'object') return headers
+  if (typeof (headers as Iterable<unknown>)[Symbol.iterator] !== 'function') return headers
+  const flat: unknown[] = []
+  for (const [name, value] of headerEntries(headers)) flat.push(name, value)
+  return flat as unknown as HeaderInput
+}
+
 /** The value of header `name` in any of the forms undici takes, or undefined. */
 export function headerValue(headers: HeaderInput, name: string): string | undefined {
   const want = name.toLowerCase()

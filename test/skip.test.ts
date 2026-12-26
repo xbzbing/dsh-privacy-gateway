@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { getGlobalDispatcher } from 'undici'
 
 import { apply, type PluginContext } from '../src/index.ts'
+import type { PrivacyGatewayConfig } from '../src/config.ts'
 import { makeSkip, routeStream, type MaskingOwner } from '../src/providers.ts'
 import { closeServer, origin, tempStateHome } from './support.ts'
 
@@ -195,4 +196,68 @@ test('makeSkip skips only for masking off, an excluded provider’s stream, or a
   assert.equal(skip(), true)
   owner = 'off'
   assert.equal(skip(), true)
+})
+
+test('an in-flight model call stays masked through either live intercept switch', async () => {
+  const bodies: string[] = []
+  const o = await origin((seen, res) => {
+    bodies.push(seen.body)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"choices":[{"message":{"role":"assistant","content":"ok"}}]}')
+  })
+  const { restore } = tempStateHome('dpg-inflight-layer-')
+  const before = getGlobalDispatcher()
+  const disposers: Array<() => void> = []
+  let listener: Listener | undefined
+  let pendingNext: (() => AsyncIterable<unknown>) | undefined
+  let streamedRequest: { messages?: unknown } | undefined
+  const llm = { stream(request: { messages?: unknown }) { streamedRequest = request; return pendingNext!() } }
+  const ctx: PluginContext = {
+    logger: { info() {}, warn() {}, error() {} },
+    get: (name: string) => name === 'llm' ? llm : undefined,
+    effect: (fn) => disposers.push(fn()),
+    on: (name: string, l: unknown) => {
+      if (name === 'llm/stream') listener = l as Listener
+    },
+  }
+  const config: PrivacyGatewayConfig = { intercept: 'dispatcher' }
+  try {
+    apply(ctx, config)
+    const call = async (nextMode: 'stream' | 'dispatcher'): Promise<string> => {
+      const n = bodies.length
+      let entered!: () => void
+      let release!: () => void
+      const reached = new Promise<void>(resolve => { entered = resolve })
+      const gate = new Promise<void>(resolve => { release = resolve })
+      async function* adapter(): AsyncIterable<unknown> {
+        entered()
+        await gate
+        const request = streamedRequest ?? { messages: [{ role: 'user', content: `key ${OPENAI}` }] }
+        const res = await fetch(`${o.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', messages: request.messages }) })
+        yield await res.text()
+      }
+      pendingNext = adapter
+      streamedRequest = undefined
+      const running = (async () => {
+        const call = { provider: 'openai', sessionId: 'sess-1', model: 'm', messages: [{ role: 'user', content: `key ${OPENAI}` }] }
+        for await (const _ of (listener as Listener)(call as never, adapter)) void _
+      })()
+      await reached
+      config.intercept = nextMode
+      release()
+      await running
+      return bodies[n] ?? ''
+    }
+    const first = await call('stream')
+    assert.notEqual(first, '', 'dispatcher-owned call reaches the origin')
+    assert.ok(!first.includes(OPENAI), 'dispatcher-owned call stays masked when switched to stream')
+    const second = await call('dispatcher')
+    assert.notEqual(second, '', 'stream-owned call reaches the origin')
+    assert.ok(!second.includes(OPENAI), 'stream-owned call stays masked when switched to dispatcher')
+  } finally {
+    for (const d of disposers) d()
+    restore()
+    await o.close()
+  }
+  assert.equal(getGlobalDispatcher(), before)
 })

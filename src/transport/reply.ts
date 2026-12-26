@@ -3,6 +3,7 @@ import type { Dispatcher } from 'undici'
 import type { Exchange } from '../engine.ts'
 import { PrivacyGatewayError } from '../errors.ts'
 import { errorName, type GatewayLogger } from '../logger.ts'
+import { RestoreBufferExceeded } from '../redact/restore.ts'
 import { codingsOf } from './coding.ts'
 import { ReplyDecoder } from './decoder.ts'
 import { MAX_REPLY_BYTES, ReplyTooLarge } from './limits.ts'
@@ -71,7 +72,7 @@ function replyMode(type: string): ReplyMode {
 export class RestoringHandler implements Handler {
   readonly #next: Handler
   readonly #exchange: Exchange
-  readonly #finish: () => void
+  readonly #finish: (partial?: boolean) => void
   readonly #logger: GatewayLogger | undefined
   /** The most bytes this reply may hold while it is kept (docs/adr/0044). */
   readonly #limit: number
@@ -100,7 +101,7 @@ export class RestoringHandler implements Handler {
   /** The reply ended or failed, as the downstream handler was told: nothing more goes to it. */
   #done = false
 
-  constructor(next: Handler, exchange: Exchange, logger: GatewayLogger | undefined, controller: RequestController, finish: () => void, limit = MAX_REPLY_BYTES) {
+  constructor(next: Handler, exchange: Exchange, logger: GatewayLogger | undefined, controller: RequestController, finish: (partial?: boolean) => void, limit = MAX_REPLY_BYTES) {
     this.#next = next
     this.#exchange = exchange
     this.#finish = finish
@@ -157,7 +158,7 @@ export class RestoringHandler implements Handler {
       }
       if (codings.length === 0 || this.#decoder !== undefined) {
         this.#mode = kind
-        if (kind === 'stream') this.#stream = this.#exchange.streamRestorer()
+        if (kind === 'stream') this.#stream = this.#exchange.streamRestorer(this.#limit)
         if (kind === 'lines') this.#lines = { decoder: new TextDecoder('utf-8'), buf: '' }
       }
     }
@@ -212,6 +213,10 @@ export class RestoringHandler implements Handler {
       try {
         out = this.#stream?.push(chunk) ?? ''
       } catch (err) {
+        if (err instanceof RestoreBufferExceeded) {
+          this.#fail(new ReplyTooLarge(this.#limit))
+          return
+        }
         this.#logger?.warn(`dsh-privacy-gateway: a reply event could not be restored (${errorName(err)}); it goes on with its placeholders`)
         out = chunk.toString('utf8')
       }
@@ -298,6 +303,10 @@ export class RestoringHandler implements Handler {
       try {
         this.#send(this.#stream?.end() ?? '')
       } catch (err) {
+        if (err instanceof RestoreBufferExceeded) {
+          this.#fail(new ReplyTooLarge(this.#limit))
+          return
+        }
         // the tail is lost, the reply is not: an event that cannot be put back is
         // left as it came rather than costing the whole reply (docs/adr/0008)
         this.#logger?.warn(`dsh-privacy-gateway: the end of a reply could not be restored (${errorName(err)}); it goes on with its placeholders`)
@@ -331,7 +340,7 @@ export class RestoringHandler implements Handler {
     this.#chunks = []
     this.#held = 0
     this.#lineBytes = 0
-    this.#finish()
+    this.#finish(true)
     const view = this.#view
     const tell = (): void => {
       try {
@@ -362,7 +371,7 @@ export class RestoringHandler implements Handler {
     this.#output = []
     this.#chunks = []
     this.#held = 0
-    this.#finish()
+    this.#finish(true)
     this.#next.onResponseError?.(this.#view ?? controller, err)
   }
 }

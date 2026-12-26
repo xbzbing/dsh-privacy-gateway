@@ -16,7 +16,7 @@ async function failedCall(code: string | undefined, phase: 'prepare' | 'dispatch
   }
   let dispatched = 0
   const execute: ToolListener = makeToolListeners({
-    prepare: () => ({ args: { input: secret }, project: text => text }),
+    prepare: () => ({ args: { input: secret }, project: text => text, authorize: () => true }),
     authorization: () => exec.toolStep,
     pipeline: () => ({
       async prepare(input) {

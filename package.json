@@ -12,7 +12,7 @@
   },
   "homepage": "https://github.com/xbzbing/dsh-privacy-gateway#readme",
   "bugs": "https://github.com/xbzbing/dsh-privacy-gateway/issues",
-  "packageManager": "pnpm@12.5.1",
+  "packageManager": "pnpm@12.30.1",
   "engines": {
     "node": ">=24.22.3",
     "dsh": ">=0.2.2-rc.1"
