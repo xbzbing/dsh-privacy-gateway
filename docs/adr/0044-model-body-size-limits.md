@@ -1,7 +1,7 @@
 # ADR-0044：模型请求与回复的体量上限
 
 - 状态：Accepted（2026-12-08）
-- 相关：`src/dispatcher.ts`、`src/install.ts`、`src/transport/limits.ts`、`src/transport/request.ts`、`src/transport/coding.ts`、`src/transport/decoder.ts`、`src/transport/reply.ts`、ADR-0005、ADR-0025、ADR-0042
+- 相关：`src/dispatcher.ts`、`src/install.ts`、`src/transport/limits.ts`、`src/transport/request.ts`、`src/transport/coding.ts`、`src/transport/decoder.ts`、`src/transport/reply.ts`、`src/redact/restore.ts`、ADR-0005、ADR-0025、ADR-0042
 
 ## Context
 
@@ -35,3 +35,15 @@
 - 上限是常量，改它要改代码并发版。若将来确有超过 64 MiB 的合法调用，先补一个「流式脱敏」的设计，而不是调大这个数字。
 - 出口路径的 `egressMaxBytes` 仍然独立：它按 host 配置、默认 8 MiB，且回的是「转成拒绝记录」而不是「这一层不发」，两者语义不同，不合并。
 - `test/dispatcher.test.ts` 覆盖三条：body 本身超限不发、body 解码后超限不发、回复超限失败；请求在上限以内仍然正常发出，避免把上限写成开关。
+
+## 更新（2026-12-26）：SSE 待处理文本与工具事件组也按回复上限停
+
+`text/event-stream` 回复边收边还原，不在 `whole` 或 `lines` 缓冲里攒整条，但有三类会跨分片持有的内存：尚未以空行结束的事件留在待切分文本里；跨事件占位符的前半段（`full` 与去尾 `cut` 两种渲染）留待下一事件核对；`toolGuard: block` 下尚未判定的工具参数事件组留在内存里，等这一组结束后统一判定。这三类原先没有上限，恶意厂商或代理只需持续发送一个不结束的事件或一组不结束的工具调用，就能让本进程无限增长。
+
+现在 `RestoringHandler` 把同一个回复上限（`maxReplyBytes`，默认 64 MiB）传给 `streamRestorer`：
+
+- 待处理文本按分片保存在片段数组里，只在注释行或事件结束（以及流结束）时合并一次；扫描只检查新解出的文本与上一片末尾最多 3 个字符，前导注释与空行也按分片增量识别。待处理字节数按**解码后的 UTF-8 字节数**增量维护：每片只量新解出的文本，每交出一个完整注释行或事件再扣除其字节数。单个长事件或长注释行被切成许多片时不会反复扫描或展平整段缓冲，不退化成 O(n²)。结束时先计入解码器收尾的文本，再处理剩余内容。
+- 跨事件占位符的 `full` 与 `cut` 两份渲染之和、`toolGuard: block` 事件组累计的参数文本、键名与被持有的事件字节，都受同一上限约束。
+- 超限由还原器抛 `RestoreBufferExceeded`，`RestoringHandler` 转成 `ReplyTooLarge` 并让回复在下游失败，与 `whole`、`lines` 和压缩解码三处一致；不交出半截或尚未判定的内容，回复按部分回复收口。
+
+`stream` 模式仍然逐事件释放已交出的内容，不按整条回复累计，正常的长流不会因为总长度触顶；只有尚未判定的待处理字节受此约束。`test/review-fixes.test.ts` 覆盖未闭合事件、跨事件的工具事件组，以及多字节字符跨分片和已完成事件不累计字节的计数回归。

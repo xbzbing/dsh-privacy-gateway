@@ -8,7 +8,7 @@ import { installGateway } from './install.ts'
 import { PrivacyEngine } from './engine.ts'
 import { OutboundTracker } from './outbound.ts'
 import { stateDir } from './paths.ts'
-import { bypassedProvider, currentSession, excludedAnnouncer, makeSkip, maskingOwner, routeStream } from './providers.ts'
+import { bypassedProvider, currentSession, excludedAnnouncer, makeSkip, maskingIntercept, maskingOwner, routeStream } from './providers.ts'
 import { QueryEngine } from './query.ts'
 import { RecordStore } from './records.ts'
 import type { OverviewSource } from './remote.ts'
@@ -189,6 +189,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
   const queries = new QueryEngine({
     store: records,
     detectionOn: () => current().restoreLog,
+    timeZone: zone,
     // the same audit boundary as the record's own fields: a page shows a row
     // under the rules in force now, not the ones it was written under
     project: (text) => engine.auditText(text),
@@ -288,7 +289,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
      * turns it off. The outbound list reads this so a request the dispatcher
      * lets by is not counted as one that left unmasked (docs/adr/0040, 0043).
      */
-    const delegated = (): boolean => owner() === 'stream' && bypassedProvider() === undefined && !sessions.isOff(currentSession())
+    const delegated = (): boolean => owner() !== 'off' && (maskingIntercept() ?? owner()) === 'stream' && bypassedProvider() === undefined && !sessions.isOff(currentSession())
     gateway = installGateway(engine, {
       excludeHosts: cfg.excludeHosts,
       skip,
@@ -358,7 +359,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     get values() {
       return engine.values
     },
-    stats: () => records.stats(),
+    stats: () => engine.projectStats(records.stats()),
     preview: (text) => {
       current()
       return engine.preview(text)
@@ -417,7 +418,7 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
           record: c.record,
           values: engine.values,
           ...(shownSession !== undefined ? { session: shownSession } : {}),
-          stats: records.stats(session),
+          stats: engine.projectStats(records.stats(session)),
           // a row written before a rule learned a value is projected again here (docs/adr/0008)
           recent: recent.map((row) => engine.detail(row)),
           vendorView: viewsEnabled(c),
@@ -474,7 +475,10 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
       },
       reset: async () => {
         // the record directory whether record is on or not: the history there is what is cleared
+        await queries.reset()
         const r = await records.reset(recordDir)
+        // Queries admitted while the files were being removed must not survive the clear either.
+        await queries.reset()
         views.clear()
         ctx.logger.info(`dsh-privacy-gateway: history reset from the settings card, ${r.files} day files deleted`)
         return r
@@ -582,13 +586,13 @@ export function apply(ctx: PluginContext, config: PrivacyGatewayConfig = {}): vo
     if (isMaskedRequest(call)) return next()
     const c = current()
     ensureMode(c.intercept)
-    if (c.intercept === 'dispatcher') return routeStream(call?.provider, excludedProviders(), next, call?.sessionId)
+    if (c.intercept === 'dispatcher') return routeStream(call?.provider, excludedProviders(), next, call?.sessionId, c.intercept)
     // The structured half runs inside the same call context the dispatcher
     // half would give it: an adapter's request happens while the call is
     // being read, and without the context it is neither a model call (the
     // upgrade rule, docs/adr/0032) nor one this session can be named in
     // (docs/adr/0020, 0043). The half's own bypasses still decide masking.
-    return routeStream(call?.provider, excludedProviders(), () => structured(call as WireRequest, next as () => AsyncIterable<WireChunk>), call?.sessionId)
+    return routeStream(call?.provider, excludedProviders(), () => structured(call as WireRequest, next as () => AsyncIterable<WireChunk>), call?.sessionId, c.intercept)
   })
   ctx.effect(() => {
     ensureMode(current().intercept)

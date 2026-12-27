@@ -10,11 +10,13 @@ type Options = Dispatcher.DispatchOptions
 /** The host a request names, read the one way the egress configuration reads one (docs/adr/0042). */
 export function targetHost(opts: Options): EgressTarget | undefined {
   try {
-    const url = new URL(opts.path, opts.origin)
-    // the same reading of a host the configuration goes through, so a trailing
-    // dot, an international name or a long IPv6 spelling cannot make a target
-    // that is listed look unlisted
-    return canonicalHost(url.host)
+    const path = typeof opts.path === 'string' ? opts.path : ''
+    // An absolute request target is explicit proxy-style routing; its authority
+    // is the destination even though undici opens the connection to `origin`.
+    if (/^https?:\/\//i.test(path)) return canonicalHost(path)
+    // Ordinary requests connect to `origin`. Resolving `path` against it would
+    // let a path beginning with `//` name another host than the socket reaches.
+    return opts.origin === undefined ? undefined : canonicalHost(String(opts.origin))
   } catch {
     return undefined
   }
