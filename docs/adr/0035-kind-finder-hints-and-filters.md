@@ -1,7 +1,7 @@
 # ADR-0035：统计卡的 kind / finder 释义与明细筛选
 
 - 状态：Accepted（2026-11-11）
-- 相关：`src/client/StatsParts.ts`、`src/client/StatsCard.ts`、`src/client/view.ts`、`src/client/locales.ts`、`src/client/styles.ts`、`src/client/primitives.d.ts`、ADR-0011、ADR-0024
+- 相关：`src/client/StatsParts.ts`、`src/client/StatsCard.ts`、`src/client/view.ts`、`src/client/locales.ts`、`src/client/styles.ts`、`src/client/controls.ts`、ADR-0011、ADR-0024
 
 ## Context
 
@@ -41,3 +41,7 @@
 - 官方卡片宽度固定（244px，内容约 212px），卡里的文案要按这个宽度写；包裹层是块级，放在块级容器里会撑满整行，需要 flex/行内布局让它收缩到锚点宽度——这两点是使用该组件时容易踩到的。
 - 卡片依赖宿主 `@deepseek-ai/dsh-client-ui-primitives` 导出 `HoverCard`。当前 dsh 的 `client` 平台种子有这个导出（侧栏会话行的悬停卡就是它）；更老的宿主若没有，`StatsCard` 会在渲染这条悬停卡时出错，这是本决策接受的版本下限。
 - 明细表的筛选不改变记录、统计和「查看发出内容」；状态跟着那条记录的行，收起再展开仍在，换页回来则重新从「全部」开始。
+
+## 补充（2026-12-29）：HoverCard 与筛选菜单改为插件自建
+
+DSH 的插件规范要求插件不得以模块方式加载 `@deepseek-ai/dsh-client-ui-primitives` 或其他 Harness Client 包。上面依赖宿主 `HoverCard` / `Menu` 导出的决定作废，改由 `src/client/controls.ts` 自建：悬停卡保留 500ms 停留、200ms 指针宽限、锚点按下即收起和 244px 宽度，且点击或选择卡内文字不会收起卡片，打开期间以 requestAnimationFrame 合并定位、观察锚点/布局祖先尺寸与祖先 class/style 变化，并在祖先被隐藏/禁用时关闭；筛选菜单保留方向键行走、Escape/外部点击关闭与选中后的焦点回位，Tab 从锚点进入首行、在行上激活当前行、Shift+Tab 关闭并回焦。副本类名统一 `pgw-` 前缀，颜色只用 `--dsw-*` 变量：悬停卡背景与文字改用 `--dsw-alias-hovercard-bg` / `--dsw-alias-hovercard-label-*`，不再固定 `#fff` / `#cfd3d6`，也不再受「宿主没有这个导出」的版本下限约束。界面文案仍走 locale，位置仍由 slots 提供。

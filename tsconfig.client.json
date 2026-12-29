@@ -11,7 +11,9 @@
     ]
   },
   "include": [
-    "src/client/**/*.ts"
+    "src/client/**/*.ts",
+    "test/controls.test.ts",
+    "test/controls-dom.test.ts"
   ],
   "exclude": []
 }

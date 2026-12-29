@@ -1,7 +1,7 @@
 # ADR-0017：会话顶部的「隐私保护」标签页，默认不出现
 
 - 状态：Accepted（2026-10-31）
-- 相关：`src/client/sidebar.ts`、`src/client/panelConfig.ts`、`src/client/index.ts`、ADR-0011
+- 相关：`src/client/sidebar.ts`、`src/client/panelConfig.ts`、`src/client/index.ts`、`src/client/controls.ts`、ADR-0011
 
 ## Context
 
@@ -38,3 +38,7 @@
 - 设置服务 `configForms` 用 cordis 的延迟注入（`ctx.inject(['configForms'], …)`）取得，不写进插件的必需依赖：没有它时统计卡和标签页照常工作；它晚到或被替换时，配置页和标签页的跟随会重新接上。
 - 没有设置镜像（或镜像里找不到本插件的命名空间）时，标签页只听宿主的：宿主说「关」就撤销。早先的判定在这种情况下要求「两者都说关」，而镜像永远不说话，标签页就再也撤不掉了。
 - 注册失败的原因以错误码记下（视图条没交回撤销函数，或注册抛错），配置页按当前语言显示，并在原因变化时自动刷新。
+
+## 补充（2026-12-29）：控件改为插件自建，不再加载宿主控件包
+
+DSH 的插件规范要求插件不得以模块方式加载 `@deepseek-ai/dsh-client-ui-primitives` 或其他 Harness Client 包：这些包会随宿主变化，抛错会让整个 slot 空白。上面「控件全用 shell 的 primitives」的决定作废，改为在 `src/client/controls.ts` 自建本页用到的控件（Switch、Menu、Button、Input、Tag 等），复制必要的标记、CSS 与交互，类名统一 `pgw-` 前缀，颜色和圆角只用宿主 `--dsw-*` 主题变量。`src/client/primitives.d.ts` 删除；`package.json` 的 `dsh.client.inject` 去掉 `@deepseek-ai/dsh-client-ui-primitives`（其余条目只用于激活排序，保留）。`scripts/build-client.mjs` 不再把 `@deepseek-ai/*` 列为 external，并在 esbuild `onResolve` 中拒绝任何 `@deepseek-ai/*` 模块，构建后还检查 `lib/client.js` 只 require 允许的 react / react-dom；`test/controls.test.ts` 递归扫描 `src` 源码并验证本地控件可独立渲染；`test/controls-dom.test.ts` 用 jsdom + React DOM（仅 devDependency）覆盖 Menu、HoverCard、RiskConfirmation、SegmentedControl、SegmentedTabs 的键盘、计时、焦点与关闭行为。

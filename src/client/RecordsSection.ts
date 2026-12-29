@@ -19,8 +19,8 @@ import {
   Input,
   Menu,
   SegmentedControl,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
+} from './controls.ts'
+import type { MenuEntry } from './controls.ts'
 import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react'
 
@@ -417,7 +417,6 @@ export function RecordsSection(props: {
               changeSize(Number(id))
             },
             align: 'end',
-            portal: true,
             anchor: h(
               'button',
               {

@@ -1,4 +1,4 @@
-/** The pieces of the statistics card (StatsCard.ts), drawn with the Web shell's own controls. */
+/** The pieces of the statistics card (StatsCard.ts), drawn with the plugin's own controls (controls.ts). */
 import {
   Button,
   HoverCard,
@@ -11,8 +11,8 @@ import {
   RiskConfirmation,
   Switch,
   Tag,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
+} from './controls.ts'
+import type { MenuEntry } from './controls.ts'
 import { createElement as h, Fragment, useEffect, useId, useState } from 'react'
 import type { ReactNode } from 'react'
 
@@ -118,9 +118,9 @@ export function OutboundKpis(props: { t: T; snapshot: OutboundSnapshot }): React
 }
 
 /**
- * What kind and finder mean, for the shell's hover card (docs/adr/0035).
- * The shell's card is a fixed 244px wide, so this says only the definition:
- * a table of the names would be squeezed into a tall column.
+ * What kind and finder mean, for the hover card (docs/adr/0035).
+ * The card is 244px wide, so this says only the definition: a table of the
+ * names would be squeezed into a tall column.
  */
 export function HintCard(props: { t: T; field: 'kind' | 'finder'; note?: boolean }): ReactNode {
   const { t, field } = props
@@ -227,7 +227,6 @@ function FilterHead(props: { t: T; field: 'kind' | 'finder'; names: readonly str
       props.onChange(id === ANY ? undefined : id)
     },
     align: 'start',
-    portal: true,
     // the menu and the explanation must not open over each other: while the menu is up, hovering only moves the pointer
     anchor: h(HoverCard, { anchor: button, content: props.hint, disabled: open }),
   })

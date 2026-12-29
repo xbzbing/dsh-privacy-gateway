@@ -1,9 +1,9 @@
 /**
  * The statistics card under the bundle's detail page (design §7.4) and, scoped
- * to one session, the Privacy view tab (docs/adr/0017). Drawn with the Web
- * shell's own controls; the pieces are in StatsParts.ts.
+ * to one session, the Privacy view tab (docs/adr/0017). Drawn with the plugin's
+ * own controls (controls.ts); the pieces are in StatsParts.ts.
  */
-import { Button, IconRefreshOutlineRegular, IconWarningOutlineRegular, SegmentedControl, SegmentedTabs, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconRefreshOutlineRegular, IconWarningOutlineRegular, SegmentedControl, SegmentedTabs, Tag } from './controls.ts'
 import { createElement as h, useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 

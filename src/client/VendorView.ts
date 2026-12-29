@@ -1,5 +1,5 @@
 /** The side-by-side view of one recorded request (docs/adr/0016): the agent's side has a marker where the vendor's has the stand-in. */
-import { Button, Checkbox } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox } from './controls.ts'
 import { createElement as h, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 

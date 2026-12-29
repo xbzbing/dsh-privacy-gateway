@@ -43,8 +43,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-plugin-manager",
-        "@deepseek-ai/dsh-client-ui-primitives"
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
       ]
     }
   },
@@ -96,10 +95,12 @@
     "@deepseek-ai/dsh-tools": "0.3.0-alpha.1",
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-alpha.1",
     "@deepseek-ai/schemastery": "3.20.0-alpha.4",
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^24.0.0",
     "@types/react": "19.3.2",
     "@types/react-dom": "19.3.0",
     "esbuild": "0.28.2",
+    "jsdom": "^31.3.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "tsdown": "^0.15.0",

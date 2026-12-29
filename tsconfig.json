@@ -26,6 +26,8 @@
     "scripts/**/*.mjs"
   ],
   "exclude": [
-    "src/client/**"
+    "src/client/**",
+    "test/controls.test.ts",
+    "test/controls-dom.test.ts"
   ]
 }

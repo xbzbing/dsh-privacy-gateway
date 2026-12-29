@@ -6,16 +6,16 @@
  *  - the plugin manager's row page (`plugins.row.config`), which hands the
  *    entry's `form` over itself.
  * Both write through the same revision-aware `mutate`, one write at a time
- * (writeQueue.ts), and both use the Web shell's own controls (configControls.ts).
+ * (writeQueue.ts), and both use the plugin's own controls (controls.ts, configControls.ts).
  *
  * The fields are the everyday ones (fields.ts, docs/adr/0021), all volatile:
  * a change applies from the next model request, without remounting the plugin.
  * A change that sends content as it is or deletes kept data is confirmed
- * first, with the shell's RiskConfirmation.
+ * first, with the plugin's RiskConfirmation.
  * Each group folds; a folded group's header says its state, and which groups
  * are open is kept in this browser.
  */
-import { Button, RiskConfirmation } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, RiskConfirmation } from './controls.ts'
 import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 

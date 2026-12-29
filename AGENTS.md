@@ -43,7 +43,9 @@ src/
                   确定性检测：crypto（钱包导出）/mnemonic/bip39-english（词表）/phones/credentials
   client/         Web 端，一项一个文件：
                   index（注册配置槽、统计卡与 Privacy 标签）、ConfigSection（配置页）、
-                  configControls（官方控件与折叠分组）、fields（页面可编辑字段；fields.test.ts 核对默认值）、
+                  configControls（配置页的开关、选择与列表控件、折叠分组）、fields（页面可编辑字段；fields.test.ts 核对默认值）、
+                  controls（自建控件：Button、Input、Switch、Checkbox、Tag、Menu、SegmentedControl、
+                  SegmentedTabs、HoverCard、RiskConfirmation 与图标的标记和交互；样式在 styles.ts）、
                   ids（注册名）、providerChoice（excludeProviders 的可选项）、
                   StatsCard（统计卡与会话内的 Privacy 标签页）、StatsParts（卡片的各块）、
                   RecordsSection（记录表与分页）、OutboundSection（出站清单）、
@@ -51,8 +53,7 @@ src/
                   sidebar（conversation.view 的「隐私保护」标签）、panelConfig（showPanel 的跟随）、
                   rpc（Remote 调用）、view（不依赖 DOM 与 React 的展示计算）、
                   store（useSyncExternalStore 的 store）、writeQueue（配置写串行化）、
-                  styles（卡片 CSS）、locales/（zh.ts、en.ts）与门面 locales.ts、
-                  primitives.d.ts（官方控件按需类型）
+                  styles（卡片与控件 CSS）、locales/（zh.ts、en.ts）与门面 locales.ts
 test/             node:test 单测，文件名 *.test.ts（package.json 的 test 脚本按通配符收集）；
                   support.ts 是共用的本地 origin、状态目录与关闭 server 的助手
 scripts/          build-client.mjs（client 打包）、assert-pack.mjs（打包检查）、test-tool-restore.mjs（宿主文件工具集成测试）
@@ -82,7 +83,7 @@ pnpm test:host # 在 DSH 0.4.0-alpha.1 的 shell 中运行，使用真实文件�
 
 - **只用 dsh/Cordis 官方扩展点**，包括 `ctx.effect`、`ctx.inject`、`ctx.on('llm/stream')`、`ctx.on('tools/execute')`、`@deepseek-ai/dsh-tools/pipeline` 的公开导出、`ctx.plugin`、`slots`（`plugins.row.config`、`plugins.bundle.config`、`conversation.view`）、`dsh.bundle` patch、client `inject` 声明。不碰宿主运行时内部。
 - 包名、Cordis 行名、loader id、设置命名空间都是 `dsh-privacy-gateway`；schema 不放 `.transform()` 或带回调的节点，不挂安装期生命周期脚本。其它 dispatcher 插件按 ADR-0012 的 `chainTo`、`below`、`release`、`downstreams` 合成契约接入。
-- **界面用官方控件**：`@deepseek-ai/dsh-client-ui-primitives`（Switch、Menu、Button、Input、Tag、SegmentedControl、RiskConfirmation、图标），类型在 `src/client/primitives.d.ts` 里按需声明；颜色、圆角、边框用 `--dsw-*` 变量。排版照官方设置页：标题和说明在左，开关和下拉框在右。
+- **界面不加载宿主客户端包**：插件客户端不得以模块方式 `import`/`require` `@deepseek-ai/dsh-client-ui-primitives` 或其他 Harness Client 包（`dsh.client.inject` 里的包名只用于激活排序）。控件在 `src/client/controls.ts` 自建：按需复制宿主控件的标记、CSS 与交互（Modal 焦点与 Escape、`role="switch"` 与 `aria-checked` 等），类名统一 `pgw-` 前缀；颜色、圆角、边框用 `--dsw-*` 主题变量，文案走 locale，位置用 slots。`scripts/build-client.mjs` 在 esbuild 解析期拒绝 `@deepseek-ai/*`，构建后再检查 `lib/client.js` 的 require 只含允许的 react / react-dom；误引入会直接失败。排版照官方设置页：标题和说明在左，开关和下拉框在右。
 - **安全不变量**：
   - 记录、日志、统计、Remote 返回值里永远不出现被脱敏的真值（ADR-0008）。记录里的提示只有首尾几个字符（ADR-0019）；上下文文字取自发出的内容，warn 照发的值也换成占位符（ADR-0024）。改这些路径时要有「不含真值」的断言。
   - 脱敏出错时请求不发出（ADR-0005）。

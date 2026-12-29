@@ -1,13 +1,13 @@
 /**
- * The configuration page's controls, built from the Web shell's own pieces:
- * the Switch, the Menu with the settings page's selector button (the one the
- * permission row opens), the themed Input, Button and Tag. A row puts a
- * switch, a choice or a count beside its words, as the settings page does, and
- * a list below them. Rows sit in folding sections, one per group, whose header
- * says the group's state while it is folded.
+ * The configuration page's controls, built from the plugin's own copies
+ * (controls.ts): the Switch, the Menu behind the settings page's selector
+ * button, the themed Input, Button and Tag. A row puts a switch, a choice or a
+ * count beside its words, as the settings page does, and a list below them.
+ * Rows sit in folding sections, one per group, whose header says the group's
+ * state while it is folded.
  */
-import { Button, IconChevronDownOutlineRegular, IconCloseOutlineRegular, Input, Menu, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronDownOutlineRegular, IconCloseOutlineRegular, Input, Menu, Switch, Tag } from './controls.ts'
+import type { MenuEntry } from './controls.ts'
 import { createElement as h, useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
@@ -89,7 +89,6 @@ export function Select(props: {
       props.onSelect(id)
     },
     align: 'start',
-    portal: true,
     anchor: h(
       'button',
       {
