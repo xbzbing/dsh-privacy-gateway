@@ -40,4 +40,13 @@ magpie 没有 cookie 规则。会话 cookie 是登录凭据，常出现在 agent
 
 - `objectEnd` 在窗口内找不到配对 `}` 时返回 -1；`namedFields` 不再把这 4 KB 当对象，继续找后面的 cookie 字段。不再把窗口末端当对象边界。
 - 与 2026-11-05 的补充同一条原则：对象范围只能由配对 `}` 决定，拿不到边界就不按 dict 读。代价是真正超过 4 KB 的 cookie 对象不再脱敏——原来的上限本来就会给它一个错误边界，取舍上宁可不遮也不污染值表。
-- 未收紧的：`COOKIE_*` 命名的常量如果对象在窗口内闭合（`COOKIE_ATTRIBUTES = {…}`），它的字符串值仍按 cookie 处理；「键名含 cookie」是本节原有的范围。已有误判值仍在内存值表里，安装新版本并重新加载插件才会清除（ADR-0009）。已有记录与日志不重写。
+- 未收紧的：`COOKIE_*` 命名的常量如果对象在窗口内闭合（`COOKIE_ATTRIBUTES = {…}`），它的字符串值仍按 cookie 处理；「键名含 cookie」是本节原有的范围。已有误判值仍在内存值表里，安装新版本并重新加载插件才会清除（ADR-0009）。已有记录与日志不重写。（2026-12-31 已收紧，见下一节）
+
+## 补充（2026-12-31）：cookie 字段名按末位词判断
+
+2026-12-30 的一个会话里，`COOKIE_NAME_FAILURE_CODES`、`COOKIE_SECURE_FAILURE_CODES` 两个在窗口内闭合的常量对象被当成「按 cookie 名索引的 dict」：它们的值是服务端错误码（会话失效、OTP 验证与持久化失败等），因此以 `kind=COOKIE` 进入进程级值表，随后在所有会话里以 `known` 命中；模型读到的工具输出只剩占位符，并把占位符当成错误码抄进了 GitHub review 评论。这与上一节「未收紧的」是同一类问题，本次把它收紧。
+
+- cookie 字段名按 `nameWords` 的**末位词**判断：末位词是 `cookie` 或 `cookies` 才算 cookie 字段（`Cookie`、`Set-Cookie`、`cookies`、`document.cookie`、`BAIDU_COOKIE` 仍算；`COOKIE_NAME_FAILURE_CODES`、`COOKIE_SECURE_FAILURE_CODES`、`COOKIE_ATTRIBUTES` 不算）。与 ADR-0038 的「字段名末位词」判定一致。
+- 字段名后的对象仍按原来的两种读法：有 `name` 与 `value` 字段的是 cookie 对象，只脱敏 `value`；其余 `{…}` 才按 cookie 名索引的 dict 逐对取值。
+- 残余漏遮面：cookie 不是末位词的容器名（如 `cookieJar`、`cookieStore`、`cookieHeader`）下的 dict 不再脱敏；需要时把内容写成 `cookie=…`/`cookies=…`，或用 `cookieNames` 按 `名=值` 覆盖。这比把 `COOKIE_*` 常量的错误码误判进值表并扩散到所有会话的代价小。
+- 已进入值表的误判值仍需安装新版本并重新加载插件才会清除（ADR-0009）；已有记录与日志不重写。
