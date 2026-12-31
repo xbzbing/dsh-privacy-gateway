@@ -372,6 +372,7 @@ test('a mode that names the wrong fields is refused', async () => {
     const q = engine(store(dir))
     for (const mode of [
       { mode: 'start', from: '2026-13-01', to: TO, event: 'all' },
+      { mode: 'start', from: '2020-02-30', to: TO, event: 'all' },
       { mode: 'start', from: DAY, to: TO, event: 'everything' },
       { mode: 'start', from: TO, to: DAY, event: 'all' },
       { mode: 'page', cursor: '' },
