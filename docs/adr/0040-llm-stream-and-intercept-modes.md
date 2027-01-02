@@ -99,3 +99,10 @@ dispatcher 在 adapter 序列化之后处理 HTTP body，覆盖面广，但需�
 - **切换时清掉不适用状态**：进入 `stream` 时丢弃 `vendorView` 保留的最终 body——那是 dispatcher 半的副本，stream 下既不再产生也不会有人读，留着等于让人以为它还对应真正发出去的内容。值表不清：两种模式共用，清了会让后续回复无法还原。
 
 不变的部分：切换仍是 volatile、即时生效，不需要重启；`stream` 下 dispatcher 常驻，出口路径不受影响。
+
+## 补充（2027-01-02）：stream + toolHistory 的真实宿主集成测试
+
+ADR-0040 上文「真实链路验证」提到的 `toolHistory` 形状问题此前只有单测；`pnpm test:host` 现在在真实 DSH 0.4.0-alpha.1 宿主上覆盖 `intercept: 'stream'` 的 `llm/stream` waterfall：请求携带 DSH 的 `{ tools, updates: [{ messageId, additions }] }` 形状，验证请求被接受、`messages` 被脱敏；关闭 `protectTools` 时 `toolHistory.tools` 与 `additions` 的 `description`/`parameters` 也被脱敏（默认 `protectTools` 开启时工具定义按保护区域原样发出）。
+
+- 测试位于 `scripts/test-tool-restore.mjs`，通过 `pnpm test:host` 运行；不修改宿主兼容根因，也不改变默认拦截层。
+- 仍未验证/未解决：宿主 `next()` 不接受替换后的 options，prepared call / agent-loop 身份二次派发问题仍需宿主提供可替换 options 的语义；本次只把真实宿主上的 `toolHistory` 形状与 stream 处理路径钉住。

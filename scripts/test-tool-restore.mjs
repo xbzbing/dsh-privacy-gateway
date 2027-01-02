@@ -32,8 +32,18 @@ const repeatReminder = host('@deepseek-ai/dsh-repeat-tool-reminder')
 const file_path = 'sample.txt'
 const sample = 'synthetic-restore-value'
 
-/** @param {import('node:test').TestContext} t @param {string[]} words @param {typeof apply} gateway */
-async function fixture(t, words = [sample], gateway = apply) {
+/**
+ * @typedef {{
+ *   messages: Array<{ content: string }>,
+ *   toolHistory?: {
+ *     tools: Array<{ description: string, parameters: { properties: { path: { description: string } } } }>,
+ *     updates: Array<{ additions: Array<{ description: string, parameters: { properties: { path: { description: string } } } }> }>,
+ *   },
+ * }} StreamRequest
+ */
+
+/** @param {import('node:test').TestContext} t @param {string[]} words @param {typeof apply} gateway @param {Record<string, unknown>} extra */
+async function fixture(t, words = [sample], gateway = apply, extra = {}) {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'dpg-restore-'))
   const cwd = realpathSync(temp.path)
   const file = join(cwd, file_path)
@@ -52,15 +62,18 @@ async function fixture(t, words = [sample], gateway = apply) {
     }
   })
   /** @type {import('../src/config.ts').PrivacyGatewayConfig} */
-  const config = { record: false, intercept: 'stream', restoreLog: false, words }
+  const config = { record: false, intercept: 'stream', restoreLog: false, words, ...extra }
   /** @type {(tags: string[]) => object} */
   let reply
+  /** @type {StreamRequest[]} */
+  const streamRequests = []
   app.provide('llm', {
     /** @param {{messages: {content: string}[]}} request */
     async *stream(request) {
+      streamRequests.push(request)
       const tags = request.messages.map(m => m.content)
       for (const tag of tags) assert.match(tag, /^⟦DSH_REDACTED:TERM_[a-z2-7]{8}⟧$/)
-      yield { type: 'block-end', index: 0, block: reply(tags) }
+      yield { type: 'block-end', index: 0, block: reply ? reply(tags) : { type: 'text', text: tags.join(' ') } }
       yield { type: 'finish' }
     },
   })
@@ -112,8 +125,62 @@ async function fixture(t, words = [sample], gateway = apply) {
     assert.equal(batch.results.length, 1)
     return { result: batch.results[0].result, contexts: batch.additionalContexts, logged, disk: readFileSync(file, 'utf8') }
   }
-  return { run, file, config, tools, app, wrapperCount: () => wrappers }
+  return { run, file, config, tools, app, streamRequests, wrapperCount: () => wrappers }
 }
+
+test('stream mode masks toolHistory declarations in a real host waterfall', async t => {
+  const { app, streamRequests } = await fixture(t, [sample], apply, { protectTools: false })
+  const tool = {
+    name: 'write',
+    description: `write ${sample}`,
+    parameters: { type: 'object', properties: { path: { type: 'string', description: `path ${sample}` } } },
+  }
+  const request = {
+    provider: 'openai',
+    model: 'test',
+    sessionId: 'test',
+    messages: [{ role: 'user', content: sample }],
+    toolHistory: { tools: [tool], updates: [{ messageId: 'm1', additions: [tool] }] },
+  }
+  const stream = app.waterfall('llm/stream', request, () => assert.fail('Unmasked model request'))
+  const chunks = []
+  for await (const chunk of stream) chunks.push(chunk)
+  assert.ok(chunks.some(chunk => chunk.type === 'block-end'))
+  assert.equal(streamRequests.length, 1)
+  const masked = streamRequests[0]
+  assert.ok(masked)
+  assert.ok(!JSON.stringify(masked).includes(sample), 'the original word is not in the masked request')
+  assert.ok(masked.toolHistory, 'the toolHistory shape is accepted and kept')
+  assert.ok(masked.messages[0]?.content.includes('DSH_REDACTED'))
+  assert.ok(masked.toolHistory.tools[0]?.description.includes('DSH_REDACTED'))
+  assert.ok(masked.toolHistory.updates[0]?.additions[0]?.description.includes('DSH_REDACTED'))
+  assert.ok(masked.toolHistory.tools[0]?.parameters.properties.path.description.includes('DSH_REDACTED'))
+  assert.ok(masked.toolHistory.updates[0]?.additions[0]?.parameters.properties.path.description.includes('DSH_REDACTED'))
+})
+
+test('stream mode accepts toolHistory with default protectTools and keeps tool definitions', async t => {
+  const { app, streamRequests } = await fixture(t, [sample])
+  const tool = {
+    name: 'write',
+    description: `write ${sample}`,
+    parameters: { type: 'object', properties: { path: { type: 'string', description: `path ${sample}` } } },
+  }
+  const request = {
+    provider: 'openai',
+    model: 'test',
+    sessionId: 'test',
+    messages: [{ role: 'user', content: sample }],
+    toolHistory: { tools: [tool], updates: [{ messageId: 'm1', additions: [tool] }] },
+  }
+  const stream = app.waterfall('llm/stream', request, () => assert.fail('Unmasked model request'))
+  for await (const chunk of stream) assert.ok(chunk.type === 'block-end' || chunk.type === 'finish')
+  assert.equal(streamRequests.length, 1)
+  const masked = streamRequests[0]
+  assert.ok(masked)
+  assert.ok(masked.toolHistory)
+  assert.ok(!masked.messages[0]?.content.includes(sample))
+  assert.ok(masked.toolHistory.tools[0]?.description.includes(sample))
+})
 
 test('a clean profile resolves the host pipeline without a shell variable or local tools package', async t => {
   const { initProfile, loadProfileDirectory, createRuntimeResolution, PluginPackages } = host('@deepseek-ai/dsh-app-boot')
