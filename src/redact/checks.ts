@@ -245,7 +245,8 @@ const PATH_ROOTS = new Set(
 /** A file's or a folder's path (~/.ssh/id_ed25519, /Users/…): where a secret is kept, not the secret. */
 export function pathValue(v: string): boolean {
   if (/[+=]/.test(v)) return false
-  for (const p of ['~/', './', '../']) if (v.startsWith(p) && v.length > p.length) return true
+  for (const p of ['~/', './', '../', '~\\', '.\\', '..\\']) if (v.startsWith(p) && v.length > p.length) return true
+  if (/^[A-Za-z]:[\\/]/.test(v)) return v.length > 3
   if (!v.startsWith('/')) return false
   const cut = v.indexOf('/', 1)
   if (cut < 0 || cut === v.length - 1) return false
@@ -282,9 +283,10 @@ const FILE_NAME_EXT = new Set([...FILE_EXT, ...SOURCE_EXT])
  * a known extension, so opaque and base64 credentials stay masked.
  */
 export function fileNameValue(v: string): boolean {
-  if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(v)) return false
+  if (!/^[A-Za-z0-9._-]+(?:[\\/][A-Za-z0-9._-]+)*$/.test(v)) return false
+  const cut = Math.max(v.lastIndexOf('/'), v.lastIndexOf('\\'))
   const dot = v.lastIndexOf('.')
-  return dot > v.lastIndexOf('/') + 1 && dot < v.length - 1 && FILE_NAME_EXT.has(v.slice(dot + 1).toLowerCase())
+  return dot > cut + 1 && dot < v.length - 1 && FILE_NAME_EXT.has(v.slice(dot + 1).toLowerCase())
 }
 
 /**

@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 
 import { defaults, resolveConfig } from '../src/config.ts'
 import { PrivacyEngine } from '../src/engine.ts'
-import { fileNameValue } from '../src/redact/checks.ts'
+import { fileNameValue, pathValue } from '../src/redact/checks.ts'
 import { ValueTable } from '../src/redact/known.ts'
 import { Masker } from '../src/redact/mask.ts'
 import { maskStructuredRequest, type WireRequest } from '../src/stream.ts'
@@ -23,10 +23,11 @@ function setup(shape = false) {
 }
 
 test('relative files use the existing extension allowlist, not a blanket slash exemption', () => {
-  for (const value of [TOKENS, MODEL, ['models', 'vae', 'weights.SAFETENSORS'].join('/'), 'tokens.txt']) {
+  const backslash = String.fromCharCode(92)
+  for (const value of [TOKENS, MODEL, ['models', 'vae', 'weights.SAFETENSORS'].join('/'), 'tokens.txt', ['models', 'vae.bin'].join(backslash), ['models', 'vae', 'weights.SAFETENSORS'].join(backslash)]) {
     assert.equal(fileNameValue(value), true)
   }
-  for (const value of [SECRET, SECRET + '=', SECRET + '.opaque', 'model/', 'model//tokens.txt', '/' + TOKENS, 'model/.txt', TOKENS + '+suffix']) {
+  for (const value of [SECRET, SECRET + '=', SECRET + '.opaque', 'model/', 'model//tokens.txt', '/' + TOKENS, 'model/.txt', TOKENS + '+suffix', 'model' + backslash, 'model' + backslash + backslash + 'tokens.txt']) {
     assert.equal(fileNameValue(value), false)
   }
 })
@@ -50,7 +51,7 @@ test('named relative file paths survive text, JSON, YAML and TOML without learni
   }
 })
 
-test('the file exemption reaches CJK wordings too; backslash paths stay out', () => {
+test('the file exemption reaches CJK wordings and Windows backslash paths', () => {
   for (const content of [`密钥为 ${TOKENS}`, `密码：${TOKENS}`, `api_key 为 ${TOKENS}`]) {
     for (const escaped of [false, true]) {
       const { masker } = setup()
@@ -62,12 +63,33 @@ test('the file exemption reaches CJK wordings too; backslash paths stay out', ()
   const backslash = String.fromCharCode(92)
   const short = ['models', 'vae.bin'].join(backslash)
   const long = ['models-v2', 'vae.bin'].join(backslash)
-  assert.equal(fileNameValue(short), false)
-  assert.equal(fileNameValue(long), false)
+  assert.equal(fileNameValue(short), true)
+  assert.equal(fileNameValue(long), true)
   assert.equal(setup().masker.maskText(`tokens="${short}"`).n, 0, 'a path below the named-value threshold need not match')
-  const result = setup().masker.maskText(JSON.stringify({ command: `tokens="${long}"` }), true)
-  assert.equal(result.n, 1)
-  assert.ok(!result.text.includes('models-v2'))
+  for (const content of [`tokens="${long}"`, `密码：${long}`, `密钥为 ${long}`, `api_key 为 ${long}`]) {
+    for (const escaped of [false, true]) {
+      const { masker } = setup()
+      const raw = escaped ? JSON.stringify({ command: content }) : content
+      const result = masker.maskText(raw, escaped)
+      assert.equal(result.n, 0, content)
+      assert.equal(result.text, raw)
+    }
+  }
+  for (const value of ['~' + backslash + 'models', '.' + backslash + 'models', '..' + backslash + 'models', 'C:' + backslash + 'Users' + backslash + 'me' + backslash + 'models', 'C:/Users/me/models']) {
+    assert.equal(pathValue(value), true, value)
+  }
+  for (const value of ['C:' + backslash, 'C:/', backslash + 'models' + backslash + 'vae.bin', 'models' + backslash + 'vae.bin']) {
+    assert.equal(pathValue(value), false, value)
+  }
+  for (const content of [`password=${'~' + backslash + 'models' + backslash + 'vae.bin'}`, `password=${'C:' + backslash + 'Users' + backslash + 'me' + backslash + 'models' + backslash + 'vae.bin'}`]) {
+    for (const escaped of [false, true]) {
+      const { masker } = setup()
+      const raw = escaped ? JSON.stringify({ command: content }) : content
+      const result = masker.maskText(raw, escaped)
+      assert.equal(result.n, 0, content)
+      assert.equal(result.text, raw)
+    }
+  }
 })
 
 test('vendor-key kinds and actions agree between plain text and escaped tool code', () => {

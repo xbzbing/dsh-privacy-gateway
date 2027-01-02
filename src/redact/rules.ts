@@ -48,6 +48,8 @@ const p = (r: Omit<Rule, 'cat'>): Rule => ({ ...r, cat: 'personal' })
 const QUOTE = `(?:\\\\?["'])?`
 /** The characters of a secret's value. */
 export const SECRET_CH = `[A-Za-z0-9_\\-./+=~!@#%^&*]`
+/** Single-line rules also accept a backslash for Windows paths; the multiline TOML token keeps SECRET_CH. */
+export const SECRET_VALUE_CH = `[A-Za-z0-9_./+=~!@#%^&*\\\\-]`
 /**
  * The most of them a value after a name is read to: = is one of them, so in
  * token=token=… the value from every name ran to the end of the text.
@@ -65,12 +67,18 @@ const CJK_KEY_NAMES = [
 /** A value after one of names: after ：, :, =, 为, 為, 是, は or 는, quoted or not, or after nothing but a space. */
 function cjkNamed(names: readonly string[]): RegExp {
   return new RegExp(
-    `(?:${names.join('|')})[ \\t]*(?:[:：=][ \\t]*|[为為是][ \\t]*[:：]?[ \\t]*|は[ \\t]*|는[ \\t]*)?(?:\\\\?["'“「])?(${SECRET_CH}{3,63}[A-Za-z0-9_\\-/+=~!@#%^&*])`,
+    `(?:${names.join('|')})[ \\t]*(?:[:：=][ \\t]*|[为為是][ \\t]*[:：]?[ \\t]*|は[ \\t]*|는[ \\t]*)?(?:\\\\?["'“「])?(${SECRET_VALUE_CH}{3,63}${SECRET_VALUE_CH})`,
     'yid',
   )
 }
 
 const lower = (xs: readonly string[]): string[] => xs.map((x) => x.toLowerCase())
+
+/** A CJK password value, checked in the decoded context so a JSON-escaped Windows path reads as one. */
+const cjkPasswordAt = (s: string, a: number, b: number): boolean => {
+  const v = s.slice(a, b)
+  return notAVariable(v) && !fileNameValue(v)
+}
 
 const NAME_CH = /[A-Za-z0-9_.-]/
 const at = (_s: string, i: number): number => i
@@ -170,7 +178,7 @@ export const rules: readonly Rule[] = [
   // password = …, API_KEY: "…", as .env files and configs have them
   s({
     kind: 'SECRET',
-    re: new RegExp(`(?:${SECRET_NAMES.join('|')})[A-Za-z0-9_.-]{0,64}${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_CH}{8,${MAX_SECRET}})`, 'yid'),
+    re: new RegExp(`(?:${SECRET_NAMES.join('|')})[A-Za-z0-9_.-]{0,64}${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_VALUE_CH}{8,${MAX_SECRET}})`, 'yid'),
     fold: SECRET_STARTS,
     anchor: at,
     ok: namedValue,
@@ -178,26 +186,26 @@ export const rules: readonly Rule[] = [
   }),
   s({
     kind: 'SECRET',
-    re: new RegExp(`[A-Za-z0-9_.-]{1,128}_(?:KEY|PASS)${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_CH}{8,${MAX_SECRET}})(?!${SECRET_CH})`, 'yd'),
+    re: new RegExp(`[A-Za-z0-9_.-]{1,128}_(?:KEY|PASS)${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_VALUE_CH}{8,${MAX_SECRET}})(?!${SECRET_VALUE_CH})`, 'yd'),
     // a localStorage key or a CSS custom property named GROUPING_KEY = 'dsh-…'
     // is a name: lower-case words joined by - _ or . (docs/adr/0038)
     fold: ['_key', '_pass'], anchor: envField, ok: (v) => namedValue(v) && !dottedSlugValue(v), at: upperCredentialAt,
   }),
   s({
     kind: 'SECRET',
-    re: new RegExp(`x-auth-(?:user-service-)?key${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_CH}{16,${MAX_SECRET}})(?!${SECRET_CH})`, 'yid'),
+    re: new RegExp(`x-auth-(?:user-service-)?key${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_VALUE_CH}{16,${MAX_SECRET}})(?!${SECRET_VALUE_CH})`, 'yid'),
     fold: ['x-auth-'], anchor: wordAt, ok: namedValue, at: namedAt, field: 'credential',
   }),
   // Only a complete credential subject plus an explicit verb introduces a prose value.
   s({
     kind: 'SECRET',
-    re: new RegExp(`(?:password|passwd|pwd|secret|token|credential|api[ _-]?key|access[ _-]?key|private[ _-]?key)${QUOTE}[ \\t]{1,16}(?:is|equals)(?:[ \\t]{1,16}|[ \\t]{0,16}[:：][ \\t]{0,16})${QUOTE}(${SECRET_CH}{7,${MAX_SECRET - 1}}[A-Za-z0-9_\\-/+=~!@#%^&*])(?![A-Za-z0-9_\\-/+=~!@#%^&*])`, 'yid'),
+    re: new RegExp(`(?:password|passwd|pwd|secret|token|credential|api[ _-]?key|access[ _-]?key|private[ _-]?key)${QUOTE}[ \\t]{1,16}(?:is|equals)(?:[ \\t]{1,16}|[ \\t]{0,16}[:：][ \\t]{0,16})${QUOTE}(${SECRET_VALUE_CH}{7,${MAX_SECRET - 1}}${SECRET_VALUE_CH})(?!${SECRET_VALUE_CH})`, 'yid'),
     fold: SECRET_STARTS, anchor: wordAt, ok: namedValue, at: fieldAt, field: 'credential',
   }),
   // a field called key and nothing more ("key": "oc_sk_…"): only a long value of letters and digits both
   s({
     kind: 'SECRET',
-    re: new RegExp(`${QUOTE}key${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_CH}{16,${MAX_SECRET}})`, 'yid'),
+    re: new RegExp(`${QUOTE}key${QUOTE}[ \\t]*[:=][ \\t]*${QUOTE}(${SECRET_VALUE_CH}{16,${MAX_SECRET}})`, 'yid'),
     fold: ['key'],
     anchor: bareKey,
     ok: secretValue,
@@ -205,7 +213,7 @@ export const rules: readonly Rule[] = [
   }),
   // a password after its name in Chinese, Japanese or Korean: 密码：786kih, 密碼是 hunter2
   // a file's name is no password either: 密码：tokens.txt (docs/adr/0026)
-  s({ kind: 'PASSWORD', re: cjkNamed(CJK_PASSWORD_NAMES), fold: lower(CJK_PASSWORD_NAMES), anchor: at, ok: (v) => notAVariable(v) && !fileNameValue(v) }),
+  s({ kind: 'PASSWORD', re: cjkNamed(CJK_PASSWORD_NAMES), fold: lower(CJK_PASSWORD_NAMES), anchor: at, at: cjkPasswordAt }),
   // a key, a secret or a token after its name the same way: 密钥为 …, 令牌是 …
   s({ kind: 'SECRET', re: cjkNamed(CJK_KEY_NAMES), fold: lower(CJK_KEY_NAMES), anchor: at, at: keyAt }),
   // A bare key must not be the suffix of projectKey; explicit credential names keep their optional key suffix.
@@ -213,7 +221,7 @@ export const rules: readonly Rule[] = [
   s({
     kind: 'SECRET',
     re: new RegExp(
-      `(?:(?:${SECRET_NAMES.join('|')})(?:[A-Za-z0-9_.-]{0,64}key| key)?|api[ ]key|access[ ]key|(?<![A-Za-z0-9_.-])key|\\bpin(?:[ ]?code)?)${QUOTE}[ \\t]*(?:[为為是][ \\t]*[:：]?|：)[ \\t]*(?:\\\\?["'“「])?(${SECRET_CH}{3,${MAX_SECRET}}[A-Za-z0-9_\\-/+=~!@#%^&*])`,
+      `(?:(?:${SECRET_NAMES.join('|')})(?:[A-Za-z0-9_.-]{0,64}key| key)?|api[ ]key|access[ ]key|(?<![A-Za-z0-9_.-])key|\\bpin(?:[ ]?code)?)${QUOTE}[ \\t]*(?:[为為是][ \\t]*[:：]?|：)[ \\t]*(?:\\\\?["'“「])?(${SECRET_VALUE_CH}{3,${MAX_SECRET}}${SECRET_VALUE_CH})`,
       'yid',
     ),
     markers: ['为', '為', '是', '：'],

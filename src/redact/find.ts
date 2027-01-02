@@ -49,10 +49,10 @@ export const MIN_SECRET_CHARS = 8
 /**
  * Whether r's value at s[a:b] is one it masks: nothing it may not touch
  * beside it, and its checks pass. The span and the value checks (length,
- * template, algorithm, `r.ok`) read `s`, the rule view; only `r.at` reads
- * `context`, which is the decoded text when `push` trimmed an escaped opening
- * quote and `s` otherwise. When they differ they are equal in length and
- * position, so an offset in one names the same place in the other.
+ * template, algorithm, `r.ok`) read `s`, the rule view; `r.at` reads
+ * `context`, which is the decoded text whenever a decoded view exists and
+ * `s` otherwise. When they differ they are equal in length and position, so
+ * an offset in one names the same place in the other.
  */
 function takes(r: Rule, s: string, a: number, b: number, context: string): boolean {
   if (b <= a) return false
@@ -95,7 +95,7 @@ function push(r: Rule, s: string, m: Indexed, out: Found[], view?: DecodedView):
     // Quoted prose is one contiguous value; do not learn only the first word of an unsupported passphrase.
     return
   }
-  if (takes(r, s, a, b, opening ? view.text : s)) out.push({ start: a, end: b, kind: r.kind, by: 'rule', ...(r.field ? { field: r.field } : {}) })
+  if (takes(r, s, a, b, view ? view.text : s)) out.push({ start: a, end: b, kind: r.kind, by: 'rule', ...(r.field ? { field: r.field } : {}) })
 }
 
 /** The values r finds in s; `lower` is lowerASCII(s), made once for all the rules. */
