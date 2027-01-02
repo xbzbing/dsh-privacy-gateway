@@ -182,14 +182,27 @@ function objectEnd(c: Ctx, i: number): number {
 const NAMED_FIELD = /(?<![A-Za-z0-9_.$-])([A-Za-z0-9_.$-]{0,64}cookies?[A-Za-z0-9_$-]{0,64})(\\?["'])?[ \t]*[:=][ \t]*/gi
 const DICT_PAIR = /\\?["']([^"'\\\n]{1,128})\\?["'][ \t]*:[ \t]*\\?["']([^"'\\\n]*)\\?["']/dg
 
-/** A field named for cookies: its last word is cookie or cookies. */
+/** Container words that may follow cookie/cookies in a cookie field: cookieJar, cookieStore, cookieHeader. */
+const COOKIE_CONTAINER_WORDS = new Set([
+  'jar', 'jars', 'store', 'stores', 'dict', 'dicts', 'map', 'maps', 'values', 'pairs', 'header', 'headers', 'bag', 'bags', 'cache', 'caches',
+])
+
+/** An all-caps constant name: COOKIE_HEADER, COOKIE_STORE. */
+const SCREAMING_SNAKE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/
+
+/** A field named for cookies: its last word is cookie/cookies, or a container word right after cookie/cookies. */
 function cookieField(name: string): boolean {
   const words = nameWords(name)
   const last = words[words.length - 1]
-  return last === 'cookie' || last === 'cookies'
+  if (last === 'cookie' || last === 'cookies') return true
+  // COOKIE_HEADER / COOKIE_STORE are constants, not cookie dicts; cookieHeader/cookieStore are the fields.
+  if (SCREAMING_SNAKE.test(name)) return false
+  if (last === undefined || !COOKIE_CONTAINER_WORDS.has(last)) return false
+  const before = words[words.length - 2]
+  return before === 'cookie' || before === 'cookies'
 }
 
-/** A field whose last word is cookie or cookies: Cookie: …, Set-Cookie: …, "cookie": "…", BAIDU_COOKIE=…, document.cookie = "…", cookies={"BDUSS": "…"}, setCookie=…. */
+/** A field whose last word is cookie/cookies, or a container word right after cookie/cookies: Cookie: …, Set-Cookie: …, "cookie": "…", BAIDU_COOKIE=…, document.cookie = "…", cookies={"BDUSS": "…"}, setCookie=…, cookieHeader=…. */
 function namedFields(c: Ctx): void {
   const s = c.s
   // a field inside the cookie string read before is one of its pairs, read already

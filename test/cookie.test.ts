@@ -110,11 +110,18 @@ test('a COOKIE_* constant holding error codes is not a cookie dict', () => {
   assert.equal(table.size, 0)
 })
 
-test('a cookie field whose last word is not cookie/cookies is not a cookie dict', () => {
-  // the trade-off recorded in docs/adr/0010: cookieJar, cookieStore, cookieValue,
-  // cookieString and cookieHeader are not read as cookie dicts
+test('a cookie container field keeps its dict masked', () => {
+  // cookie/cookies immediately followed by a closed container word is a cookie dict
   const v = 'sess-value-1234'
-  for (const name of ['cookieJar', 'cookieStore', 'cookieValue', 'cookieString', 'cookieHeader']) {
+  for (const name of ['cookieJar', 'cookieStore', 'cookieDict', 'cookieMap', 'cookieValues', 'cookiePairs', 'cookieHeader', 'cookieHeaders', 'cookieBag', 'cookieCache', 'myCookieJar']) {
+    check(`${name}={"sess": "${v}"}`, [v])
+  }
+})
+
+test('a cookie field that is not a cookie container is not a cookie dict', () => {
+  // the remaining trade-off recorded in docs/adr/0010
+  const v = 'sess-value-1234'
+  for (const name of ['cookieValue', 'cookieString', 'cookie_name', 'COOKIE_NAME_HEADER', 'COOKIE_NAME_FAILURE_CODES', 'COOKIE_ATTRIBUTES', 'COOKIE_HEADER', 'COOKIE_STORE', 'COOKIE_JAR']) {
     const { masker, table } = setup()
     const out = masker.maskText(`${name}={"sess": "${v}"}`)
     assert.equal(out.n, 0, `${name}: ${out.text}`)
