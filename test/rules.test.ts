@@ -145,6 +145,11 @@ test('CJK names for a password or a key mask what follows them', () => {
   for (const [text, v] of cases) assert.deepEqual(masked(text), [v], text)
   assert.deepEqual(masked('密钥为 2048 位'), [])
   assert.deepEqual(masked('token 是 expired'), [])
+  // an env-var name after the key word is a reference, not the key (docs/adr/0036)
+  for (const env of ['KL_QINIU_APP_KEY', 'KL_QINIU_SECRETKEY']) assert.deepEqual(masked(`主密钥 ${env}`), [], env)
+  assert.deepEqual(masked('主密钥 MY_LONG_DB_PWD'), [])
+  assert.deepEqual(masked('DB_PASSWORD=MYVERYLONGSECRET'), ['MYVERYLONGSECRET'])
+  assert.deepEqual(masked('密钥为 ABCDEFGHIJKLMNOP'), ['ABCDEFGHIJKLMNOP'])
   // a file's name after the name is the file's, not a value (docs/adr/0026)
   for (const f of ['styles.css', ['design', 'system', 'v2'].join('-') + '.css', ['model', 'int8'].join('.') + '.onnx', ['main', 'v2'].join('-') + '.ts']) {
     for (const text of [`令牌：${f}`, `密码：${f}`, `密钥为 ${f}`]) assert.deepEqual(masked(text), [], text)

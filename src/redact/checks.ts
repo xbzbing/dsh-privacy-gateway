@@ -79,6 +79,24 @@ export function keyValue(v: string): boolean {
   return hasLetter(v) && (hasDigit(v) || v.length >= 16)
 }
 
+/** Words that end an environment-variable name for a credential: KL_QINIU_APP_KEY, DB_PASSWORD. */
+const ENV_CREDENTIAL_WORDS = new Set([
+  'key', 'keys', 'pass', 'passwd', 'password', 'pwd', 'pin', 'secret', 'secrets', 'token', 'tokens', 'credential', 'credentials',
+  'secretkey', 'accesskey', 'apikey', 'privatekey', 'appkey', 'appsecret', 'clientsecret', 'authtoken', 'accesstoken', 'refreshtoken',
+])
+
+/**
+ * An upper-case environment-variable name ending in a credential word:
+ * 主密钥 KL_QINIU_APP_KEY names where the key lives, not the key itself
+ * (docs/adr/0036). A value without underscores, or with a non-credential last
+ * word, is still a value.
+ */
+export function envCredentialName(v: string): boolean {
+  if (!/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(v)) return false
+  const words = v.toLowerCase().split('_')
+  return ENV_CREDENTIAL_WORDS.has(words[words.length - 1] as string)
+}
+
 const KEY_SEPARATORS = ['为', '為', '是', '：', ':', '=', 'は', '는']
 const QUANTITY_UNITS = ['位', '比特', '字节', '字節', '个', '個', '次', '秒', '毫秒', '分钟', '分鐘', '小时', '小時', '天', '年', 'bit', 'byte', 'ms', 'sec', 'min', 'ビット', 'バイト', '비트', '바이트']
 
@@ -92,6 +110,7 @@ export function keyAt(s: string, a: number, b: number): boolean {
   // a file's name is a name in every wording: 令牌：styles.css is a design
   // token's file, not a token (docs/adr/0026)
   if (pathValue(v) || versionValue(v) || fileNameValue(v)) return false
+  if (envCredentialName(v)) return false
   if (keyValue(v)) return true
   if (v.length < 6 || !onlyOf(v, DIGITS)) return false
   const before = trimEnd(s.slice(0, a), ' \t"\'“「\\')
