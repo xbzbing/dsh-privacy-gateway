@@ -88,6 +88,40 @@ test('a dict of cookies masks a value with a brace in it', () => {
   check(`cookies={"sess": "${v}"}`, [v])
 })
 
+test('a COOKIE_* constant holding error codes is not a cookie dict', () => {
+  // COOKIE_NAME_FAILURE_CODES and COOKIE_SECURE_FAILURE_CODES close within the
+  // window but name error-code maps, not cookies; their values once entered
+  // the value table and spread as known hits (docs/adr/0010)
+  const text = [
+    'const COOKIE_NAME_FAILURE_CODES = {',
+    "  'unauthorized': 'unauthorized',",
+    "  'otp-required': 'otp-required',",
+    "  'storage-failed': 'storage-failed',",
+    '}',
+    'const COOKIE_SECURE_FAILURE_CODES = {',
+    "  'cookie-requires-tls': 'cookie-requires-tls',",
+    "  'cookie-name-change': 'cookie-name-change',",
+    '}',
+    'const COOKIE_ATTRIBUTES = { "Path": "/static-assets", "SameSite": "Lax-allow-long" }',
+  ].join('\n')
+  const { masker, table } = setup()
+  const out = masker.maskText(text)
+  assert.equal(out.n, 0, out.text)
+  assert.equal(table.size, 0)
+})
+
+test('a cookie field whose last word is not cookie/cookies is not a cookie dict', () => {
+  // the trade-off recorded in docs/adr/0010: cookieJar, cookieStore, cookieValue,
+  // cookieString and cookieHeader are not read as cookie dicts
+  const v = 'sess-value-1234'
+  for (const name of ['cookieJar', 'cookieStore', 'cookieValue', 'cookieString', 'cookieHeader']) {
+    const { masker, table } = setup()
+    const out = masker.maskText(`${name}={"sess": "${v}"}`)
+    assert.equal(out.n, 0, `${name}: ${out.text}`)
+    assert.equal(table.size, 0)
+  }
+})
+
 test('a storageState cookie object masks its value; domain, path and expires stay', () => {
   const state = JSON.stringify({ cookies: [{ name: 'connect.sid', value: SID, domain: '.x.cn', path: '/', expires: 1924905600, httpOnly: true }] }, null, 2)
   const out = check(state, [SID])
@@ -99,6 +133,8 @@ test('a storageState cookie object masks its value; domain, path and expires sta
 test('code and config naming a cookie are split pair by pair', () => {
   check(`headers = {"Cookie": "BDUSS=${BDUSS}; STOKEN=${STOKEN}"}`, [BDUSS, STOKEN])
   check(`cookies={"BDUSS": "${BDUSS}", "lang": "zh-CN"}`, [BDUSS])
+  check(`setCookie: "sess=${STOKEN}"`, [STOKEN])
+  check(`myCookie={"sess": "${STOKEN}"}`, [STOKEN])
   check(`document.cookie = "token_x=${STOKEN}"`, [STOKEN])
   check(`BAIDU_COOKIE=BDUSS=${BDUSS}`, [BDUSS])
 })

@@ -6,6 +6,7 @@
  * the model knows which cookies there are and can send just one.
  */
 import type { Found } from './ids.ts'
+import { nameWords } from './checks.ts'
 
 export interface CookieOptions {
   /** Cookie names masked wherever NAME=value is written, beside the built-in list. */
@@ -181,14 +182,25 @@ function objectEnd(c: Ctx, i: number): number {
 const NAMED_FIELD = /(?<![A-Za-z0-9_.$-])([A-Za-z0-9_.$-]{0,64}cookies?[A-Za-z0-9_$-]{0,64})(\\?["'])?[ \t]*[:=][ \t]*/gi
 const DICT_PAIR = /\\?["']([^"'\\\n]{1,128})\\?["'][ \t]*:[ \t]*\\?["']([^"'\\\n]*)\\?["']/dg
 
-/** A field whose name has cookie in it: Cookie: …, Set-Cookie: …, "cookie": "…", BAIDU_COOKIE=…, document.cookie = "…", cookies={"BDUSS": "…"}. */
+/** A field named for cookies: its last word is cookie or cookies. */
+function cookieField(name: string): boolean {
+  const words = nameWords(name)
+  const last = words[words.length - 1]
+  return last === 'cookie' || last === 'cookies'
+}
+
+/** A field whose last word is cookie or cookies: Cookie: …, Set-Cookie: …, "cookie": "…", BAIDU_COOKIE=…, document.cookie = "…", cookies={"BDUSS": "…"}, setCookie=…. */
 function namedFields(c: Ctx): void {
   const s = c.s
   // a field inside the cookie string read before is one of its pairs, read already
   let read = 0
   for (const m of s.matchAll(NAMED_FIELD)) {
     if (m.index < read) continue
-    const name = (m[1] as string).toLowerCase()
+    const raw = m[1] as string
+    // A constant such as COOKIE_NAME_FAILURE_CODES names a cookie but holds
+    // error codes, not cookies; the last word tells the two apart (docs/adr/0010).
+    if (!cookieField(raw)) continue
+    const name = raw.toLowerCase()
     const first = name.endsWith('set-cookie')
     let i = m.index + m[0].length
     if (s[i] === '{') {
