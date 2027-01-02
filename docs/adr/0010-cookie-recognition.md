@@ -48,5 +48,5 @@ magpie 没有 cookie 规则。会话 cookie 是登录凭据，常出现在 agent
 
 - cookie 字段名按 `nameWords` 的**末位词**判断：末位词是 `cookie` 或 `cookies` 才算 cookie 字段（`Cookie`、`Set-Cookie`、`cookies`、`document.cookie`、`BAIDU_COOKIE` 仍算；`COOKIE_NAME_FAILURE_CODES`、`COOKIE_SECURE_FAILURE_CODES`、`COOKIE_ATTRIBUTES` 不算）。与 ADR-0038 的「字段名末位词」判定一致。
 - 字段名后的对象仍按原来的两种读法：有 `name` 与 `value` 字段的是 cookie 对象，只脱敏 `value`；其余 `{…}` 才按 cookie 名索引的 dict 逐对取值。
-- 残余漏遮面：cookie 不是末位词的容器名（如 `cookieJar`、`cookieStore`、`cookieHeader`）下的 dict 不再脱敏；需要时把内容写成 `cookie=…`/`cookies=…`，或用 `cookieNames` 按 `名=值` 覆盖。这比把 `COOKIE_*` 常量的错误码误判进值表并扩散到所有会话的代价小。
+- 残余漏遮面：字段名末位词不是 `cookie` / `cookies` 的对象（如 `cookieJar`、`cookieStore`、`cookieValue`、`cookieString`、`cookieHeader`）都不再按 cookie 处理；需要时把内容写成 `cookie=…`/`cookies=…`，或把单个 cookie 值改成 `名=值` 并用 `cookieNames` 覆盖。这比把 `COOKIE_*` 常量的错误码误判进值表并扩散到所有会话的代价小。
 - 已进入值表的误判值仍需安装新版本并重新加载插件才会清除（ADR-0009）；已有记录与日志不重写。

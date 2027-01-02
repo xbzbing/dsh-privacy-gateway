@@ -110,6 +110,18 @@ test('a COOKIE_* constant holding error codes is not a cookie dict', () => {
   assert.equal(table.size, 0)
 })
 
+test('a cookie field whose last word is not cookie/cookies is not a cookie dict', () => {
+  // the trade-off recorded in docs/adr/0010: cookieJar, cookieStore, cookieValue,
+  // cookieString and cookieHeader are not read as cookie dicts
+  const v = 'sess-value-1234'
+  for (const name of ['cookieJar', 'cookieStore', 'cookieValue', 'cookieString', 'cookieHeader']) {
+    const { masker, table } = setup()
+    const out = masker.maskText(`${name}={"sess": "${v}"}`)
+    assert.equal(out.n, 0, `${name}: ${out.text}`)
+    assert.equal(table.size, 0)
+  }
+})
+
 test('a storageState cookie object masks its value; domain, path and expires stay', () => {
   const state = JSON.stringify({ cookies: [{ name: 'connect.sid', value: SID, domain: '.x.cn', path: '/', expires: 1924905600, httpOnly: true }] }, null, 2)
   const out = check(state, [SID])

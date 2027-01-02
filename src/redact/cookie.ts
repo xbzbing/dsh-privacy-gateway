@@ -189,7 +189,7 @@ function cookieField(name: string): boolean {
   return last === 'cookie' || last === 'cookies'
 }
 
-/** A field whose name has cookie in it: Cookie: …, Set-Cookie: …, "cookie": "…", BAIDU_COOKIE=…, document.cookie = "…", cookies={"BDUSS": "…"}. */
+/** A field whose last word is cookie or cookies: Cookie: …, Set-Cookie: …, "cookie": "…", BAIDU_COOKIE=…, document.cookie = "…", cookies={"BDUSS": "…"}, setCookie=…. */
 function namedFields(c: Ctx): void {
   const s = c.s
   // a field inside the cookie string read before is one of its pairs, read already
